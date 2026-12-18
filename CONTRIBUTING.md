@@ -10,7 +10,8 @@ cargo test
 ```
 
 Tests that need a Spanner backend skip themselves unless one is configured.
-`scripts/with-emulator.sh cargo test` runs them against a disposable emulator in Docker.
+`scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle` runs them against a
+disposable emulator in Docker. Unit and mock-server tests fail while `SPANNER_EMULATOR_HOST` is set.
 [Testing](docs/testing.md) covers the other backends and test suites.
 
 ### Checks
@@ -23,7 +24,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo build
 cargo test
 cargo test --lib --features fuzzing
-scripts/with-emulator.sh cargo test
+scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle
 ```
 
 For FFI or feature changes, also run `cargo build --no-default-features`. For rustdoc changes,

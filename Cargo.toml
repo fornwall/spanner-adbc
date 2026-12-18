@@ -9,11 +9,10 @@ exclude = [".claude"]
 name = "spanner-adbc"
 version = "0.14.0"
 edition = "2024"
-rust-version = "1.99.1"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 description = "ADBC (Arrow Database Connectivity) driver for Google Cloud Spanner"
 repository = "https://github.com/fornwall/spanner-adbc"
-homepage = "https://github.com/fornwall/spanner-adbc"
 readme = "README.md"
 keywords = ["adbc", "arrow", "spanner", "database", "gcp"]
 categories = ["database", "api-bindings"]
@@ -80,13 +79,13 @@ libc = "0.2"
 # Keep Google Cloud crates aligned with the unpublished spanner-grpc-mock.
 # Disable unused builtin-metrics (Cloud Monitoring) to reduce library size.
 # Retain the default rustls crypto provider for TLS.
-google-cloud-spanner = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88", default-features = false, features = ["default-rustls-provider"] }
+google-cloud-spanner = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857", default-features = false, features = ["default-rustls-provider"] }
 # Anonymous, ADC and explicit credentials.
-google-cloud-auth = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-auth = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Poll admin DDL operations.
-google-cloud-lro = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-lro = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Structured protobuf details in Spanner errors; already a client dependency.
-google-cloud-wkt = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-wkt = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Bridge synchronous ADBC methods to the async Spanner client.
 tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
 # Bound concurrent per-table statistics scans.
@@ -101,12 +100,12 @@ http = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 # Forward structured gRPC status details into ADBC errors.
-google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Use gRPC for DDL on every backend; Omni does not expose the SDK admin client's REST API.
-google-cloud-gax-internal = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88", features = ["_internal-grpc-client"] }
-google-cloud-spanner-admin-database-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
-google-cloud-longrunning = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
-google-cloud-rpc = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-gax-internal = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857", features = ["_internal-grpc-client"] }
+google-cloud-spanner-admin-database-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
+google-cloud-longrunning = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
+google-cloud-rpc = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Wire messages for the two DDL RPCs; already used by the Spanner client.
 prost = "0.14"
 prost-types = "0.14"
@@ -166,11 +165,11 @@ adbc_ffi = "0.25"
 # Load raw FFI functions to test invalid lifecycle operations.
 libloading = "0.9"
 # Create emulator test instances and databases; keep Google Cloud revisions aligned.
-google-cloud-spanner-admin-instance-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+google-cloud-spanner-admin-instance-v1 = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Offline benchmarks without plotters/rayon.
 criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 # Offline gRPC fault injection using the pinned client's own mock server.
-spanner-grpc-mock = { git = "https://github.com/googleapis/google-cloud-rust", rev = "02a7a23f6e2df39f68c9af709475459d062dbc88" }
+spanner-grpc-mock = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Wire messages and error details for the mock server; match the Google Cloud graph.
 tonic = "0.14"
 tonic-prost = "0.14"

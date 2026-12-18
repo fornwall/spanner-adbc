@@ -8,7 +8,7 @@ instead.
 | --- | --- | --- |
 | Unit tests and doctests | `cargo test` | |
 | Mock gRPC server | `cargo test --test mock_spanner` | [tests](../tests/mock_spanner.rs) |
-| Emulator integration | `scripts/with-emulator.sh cargo test` | [below](#backends) |
+| Emulator integration | `scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle` | [below](#backends) |
 | Omni integration | `scripts/with-omni.sh cargo test` | [below](#backends) |
 | Python package | see [below](#python-package) | [Python README](../python/README.md) |
 | Transport faults | `scripts/with-toxiproxy.sh cargo test --test resilience` | [RESILIENCE.md](../tests/RESILIENCE.md) |
@@ -20,7 +20,9 @@ instead.
 
 Unit tests cover SQL parsing, options, value conversion and transaction state. The in-process
 mock server checks what goes over the wire: gRPC errors and details, cancellation, timeouts,
-retry limits, ingest failures and request options. Neither needs a backend or credentials.
+retry limits, ingest failures and request options. Neither needs a backend or credentials, and
+both fail while `SPANNER_EMULATOR_HOST` is set, because the client then sends every request to that
+host instead of the mock server. Run them outside `scripts/with-emulator.sh`.
 
 Run the focused authentication tests with `cargo test --lib driver::credentials::tests`.
 They cover credential selection, construction, validation and error handling without a Cloud
@@ -56,7 +58,7 @@ network IP on port 9010.
 
 ### Omni
 
-`scripts/with-omni.sh` needs Docker and GNU `timeout`. It runs Omni `2026.r5.1` (set
+`scripts/with-omni.sh` needs Docker and GNU `timeout`. It runs Omni `2026.r6.2` (set
 `SPANNER_OMNI_IMAGE` to test another [release](https://docs.cloud.google.com/spanner-omni/download)),
 publishes ports 15000 to 15025 on localhost, creates `default/default/adbc-test` and removes the
 container and its storage on exit.

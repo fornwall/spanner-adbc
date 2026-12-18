@@ -417,11 +417,9 @@ fn anonymous_omni_refuses_a_quota_project() {
     ] {
         let mut db = omni_database(endpoint);
         db.quota_project = Some("my-billing-project".into());
-        // Omni ignores `SPANNER_EMULATOR_HOST`, so `connect` fails the same way in CI.
         for error in [
             db.resolve_target(None).unwrap_err(),
-            db.resolve_target(Some("localhost:9010")).unwrap_err(),
-            db.connect().unwrap_err(),
+            db.connect_with(None).unwrap_err(),
         ] {
             assert_eq!(error.status, Status::InvalidState, "{endpoint}");
             assert!(error.message.contains("Spanner Omni"), "{}", error.message);
@@ -431,6 +429,12 @@ fn anonymous_omni_refuses_a_quota_project() {
                 error.message
             );
             assert!(error.message.contains("anonymously"), "{}", error.message);
+        }
+        // `SPANNER_EMULATOR_HOST` turns Omni into emulator mode, which refuses it too.
+        let error = db.resolve_target(Some("localhost:9010")).unwrap_err();
+        assert_eq!(error.status, Status::InvalidState, "{endpoint}");
+        for needle in ["SPANNER_EMULATOR_HOST", OPTION_QUOTA_PROJECT] {
+            assert!(error.message.contains(needle), "{}", error.message);
         }
 
         // Explicit credentials carry the quota project.

@@ -34,6 +34,8 @@ and run commands from the repository root.
   [Python setup](docs/testing.md#python-package).
 - `scripts/with-emulator.sh <cmd>` and `scripts/with-omni.sh <cmd>` provision a disposable
   backend, run the command and remove their containers.
+- `SPANNER_EMULATOR_HOST` overrides every endpoint, so unit and mock-server tests fail while it is
+  set. Under `with-emulator.sh`, run only `--test integration --test ffi_lifecycle`.
 - Rust tests use `SPANNER_OMNI_ENDPOINT`, then `SPANNER_EMULATOR_HOST`, then
   `SPANNER_GCP_DATABASE` (`project.instance.database`, with ADC). Without a target, integration
   tests skip; `ADBC_TEST_REQUIRE_TARGET=1` makes a missing target fail instead.

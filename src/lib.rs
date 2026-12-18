@@ -124,18 +124,18 @@ pub mod bench_support {
 }
 
 /// Database option: the gRPC endpoint, such as an emulator's `localhost:9010`. A bare `host:port`
-/// gets `http://`, and every scheme but `https://` connects over plaintext. Unset or `""` uses
-/// `SPANNER_EMULATOR_HOST` if set, else the production service.
+/// gets `http://`, and every scheme but `https://` connects over plaintext. Unset or `""` uses the
+/// production service. `SPANNER_EMULATOR_HOST` replaces it when set.
 pub const OPTION_ENDPOINT: &str = "spanner.endpoint";
 
-/// Database option: `true` connects with anonymous credentials, as the emulator expects. A
-/// non-blank `SPANNER_EMULATOR_HOST` also turns it on. Connecting fails without an endpoint, or
-/// with a credential option or [`OPTION_QUOTA_PROJECT`] set.
+/// Database option: `true` connects with anonymous credentials, as the emulator expects.
+/// `SPANNER_EMULATOR_HOST` also turns it on, and a blank value fails connecting. Connecting fails
+/// without an endpoint, or with a credential option or [`OPTION_QUOTA_PROJECT`] set.
 pub const OPTION_EMULATOR: &str = "spanner.emulator";
 
 /// Database option: `cloud` (the default) or `omni`. Omni needs an explicit [`OPTION_ENDPOINT`],
 /// can't be combined with [`OPTION_EMULATOR`], and connects anonymously unless a credential
-/// option is set.
+/// option is set. `SPANNER_EMULATOR_HOST` still replaces its endpoint.
 pub const OPTION_INSTANCE_TYPE: &str = "spanner.instance_type";
 
 /// Database option: the path of a JSON credential file, such as a service-account key (dbt's

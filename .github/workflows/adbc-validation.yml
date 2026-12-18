@@ -57,7 +57,7 @@ jobs:
       - name: Install Rust toolchain (nightly, for the -Zsanitizer=address cdylib)
         # rust-src lets -Zbuild-std instrument the standard library.
         if: matrix.toolchain == 'nightly'
-        uses: dtolnay/rust-toolchain@2c76c034f9e32a5d6e2c104dc4df23a22476db04 # nightly branch, 2026-10-16
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
           toolchain: nightly
           components: rust-src
@@ -67,15 +67,15 @@ jobs:
         if: matrix.rust-sanitize != ''
         uses: KyleMayes/install-llvm-action@ebc0426251bc40c7cd31162802432c68818ab8f0 # v2.0.9
         with:
-          version: "23.1.5"
+          version: "23.1.8"
           # The action's bundled release list predates LLVM 23.
-          force-url: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-Linux-X64.tar.xz
+          force-url: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.8/LLVM-23.1.8-Linux-X64.tar.xz
           directory: ${{ runner.temp }}/llvm
           env: true
 
       - name: Install CMake
         run: |
-          pipx install cmake==4.4.4
+          pipx install cmake==4.5.1
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

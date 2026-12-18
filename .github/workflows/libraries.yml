@@ -153,7 +153,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # The image digest covers both architectures; Rust still follows rust-toolchain.toml.
-      # Image: rust:1.99.1-alpine3.24.
+      # Image: rust:1.100.1-alpine3.25.
       - name: Build shared library (Alpine/musl)
         run: |
           set -euo pipefail
@@ -161,7 +161,7 @@ jobs:
             -v "$PWD":/work -w /work \
             -e CARGO_TARGET_DIR=/work/target \
             -e RUSTFLAGS="-C target-feature=-crt-static" \
-            rust@sha256:27cd9befd4a05d6f6eb407c3e28365f5092f008bfc5946207cca76ae5179ef23 \
+            rust@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 \
             sh -euc '
               apk add --no-cache build-base cmake perl git
               cargo build --release --features strip-logging
@@ -329,7 +329,7 @@ jobs:
 
       - name: Publish release assets
         # SHA-pinned because this action publishes release assets with contents: write.
-        uses: softprops/action-gh-release@efb35369e0ad2afab669f228072c1b0d510eae64 # v3.0.3
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           files: dist/*
           generate_release_notes: true
@@ -345,7 +345,7 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           # This Python version only packages binaries; wheels use the py3-none ABI tag.
-          python-version: "3.15.2"
+          python-version: "3.15.3"
 
       - name: Install build tooling
         # The build uses the bdist_wheel command bundled with setuptools.

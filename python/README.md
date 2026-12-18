@@ -73,7 +73,8 @@ with spanner.connect(
 ```
 
 To use the [emulator][emulator], set `SPANNER_EMULATOR_HOST`, or set `DatabaseOptions.EMULATOR`
-to `"true"` and `DatabaseOptions.ENDPOINT` to its `host:port`. For Spanner Omni, set
+to `"true"` and `DatabaseOptions.ENDPOINT` to its `host:port`. `SPANNER_EMULATOR_HOST` replaces
+any configured endpoint. For Spanner Omni, set
 `DatabaseOptions.INSTANCE_TYPE` to `"omni"` and `DatabaseOptions.ENDPOINT` to the server.
 [Authentication][auth] covers the credential options and when the driver connects anonymously.
 

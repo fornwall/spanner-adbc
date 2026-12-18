@@ -253,12 +253,7 @@ fn struct_fields(
     st.fields
         .iter()
         .map(|f| {
-            let field_type = f
-                .r#type
-                .as_deref()
-                .cloned()
-                .map(Type::from)
-                .unwrap_or_default();
+            let field_type = f.r#type.as_deref().cloned().map_or_default(Type::from);
             arrow_field_at(&f.name, &field_type, precision, depth + 1)
         })
         .collect()

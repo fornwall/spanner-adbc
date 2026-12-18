@@ -203,6 +203,7 @@ impl MockStatement {
         use crate::ffi::database::database_init;
         use crate::ffi::handle::new_handle;
 
+        crate::mock_server::assert_no_emulator_host();
         let mut mock = MockSpanner::new();
         mock.expect_create_session().returning(|request| {
             Ok(tonic::Response::new(v1::Session {

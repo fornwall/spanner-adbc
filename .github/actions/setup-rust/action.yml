@@ -28,7 +28,7 @@ runs:
 
     - name: Install Rust toolchain
       # A SHA-pinned rust-toolchain action requires an explicit toolchain input.
-      uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable branch, 2026-10-16
+      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
       with:
         toolchain: ${{ steps.version.outputs.channel }}
         components: ${{ inputs.components }}

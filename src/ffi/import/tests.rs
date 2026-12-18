@@ -327,10 +327,10 @@ fn a_nested_column_that_disagrees_with_the_bound_schema_is_an_error_not_a_panic(
     assert!(reader.next().is_none());
 }
 
-/// Validation can panic as well as import: Arrow expects a fixed-size list's value count to fit in
-/// a `usize`. The panic must not reach `with_state`, where it would poison the statement.
+/// A fixed-size list whose value count overflows a `usize` must fail the import without a panic
+/// reaching `with_state`, where it would poison the statement.
 #[test]
-fn a_panic_during_validation_is_an_error() {
+fn a_fixed_size_list_whose_value_count_overflows_is_an_error() {
     use arrow_schema::Field;
 
     let rows = 1 << 40;
@@ -347,5 +347,6 @@ fn a_panic_during_validation_is_an_error() {
     let (mut values, mut schema) = to_ffi(&unsafe { builder.build_unchecked() }).unwrap();
 
     let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
-    assert!(failure.message.contains("integer overflow"), "{failure}");
+    let message = failure.message.to_lowercase();
+    assert!(message.contains("integer overflow"), "{failure}");
 }

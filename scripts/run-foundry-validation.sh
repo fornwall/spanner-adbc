@@ -23,7 +23,7 @@ esac
 cd "$REPO_ROOT"
 
 # Pin the upstream query corpus and test behavior for reproducible runs.
-VALIDATION_REF="${ADBC_VALIDATION_REF:-5db1f44782f4868c5ae9e89d6ac9812ca6e1758c}"
+VALIDATION_REF="${ADBC_VALIDATION_REF:-e679886ef6a1d3d9ed7f57922b6d44e96c0aff37}"
 VALIDATION_REPO="${ADBC_VALIDATION_REPO:-adbc-drivers/validation}"
 
 if [ "${1:-}" = --no-prepare ]; then

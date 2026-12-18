@@ -6,7 +6,9 @@ all-features = true
 [advisories]
 # Fail on security vulnerabilities; warn on yanked dependencies.
 yanked = "warn"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono has no maintained release, and arrow-array depends on it" },
+]
 
 [licenses]
 # aws-lc-sys requires ISC, Apache-2.0, MIT and BSD-3-Clause together.

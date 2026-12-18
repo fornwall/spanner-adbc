@@ -147,9 +147,9 @@ pub(crate) fn connect_with_retry<D: Database>(database: &D) -> D::ConnectionType
     panic!("create connection failed after retries: {last_err:?}");
 }
 
-/// The cdylib that `cargo build` puts in `target/<profile>/`, one level above the test binary, or
-/// `None` to skip. Panics instead under `ADBC_TEST_REQUIRE_TARGET`, so CI cannot pass the C ABI
-/// tests without running them.
+/// The cdylib that `cargo build` puts in `target/<profile>/`, or `None` to skip. Panics instead
+/// under `ADBC_TEST_REQUIRE_TARGET`, so CI cannot pass the C ABI tests without running them.
+/// Cargo's build directory layout decides how deep below that directory the test binary sits.
 pub(crate) fn cdylib_path() -> Option<PathBuf> {
     let name = if cfg!(target_os = "windows") {
         "spanner_adbc.dll"
@@ -158,14 +158,19 @@ pub(crate) fn cdylib_path() -> Option<PathBuf> {
     } else {
         "libspanner_adbc.so"
     };
-    let path = std::env::current_exe().ok()?.parent()?.parent()?.join(name);
-    if path.exists() {
-        return Some(path);
+    let exe = std::env::current_exe().ok()?;
+    let found = exe
+        .ancestors()
+        .skip(1)
+        .map(|dir| dir.join(name))
+        .find(|path| path.exists());
+    if found.is_some() {
+        return found;
     }
     assert!(
         !require_target(),
-        "ADBC_TEST_REQUIRE_TARGET is set but {} is not built; run `cargo build` first",
-        path.display()
+        "ADBC_TEST_REQUIRE_TARGET is set but no {name} is built above {}; run `cargo build` first",
+        exe.display()
     );
     None
 }

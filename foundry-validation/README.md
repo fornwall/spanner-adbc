@@ -15,8 +15,8 @@ scripts/run-foundry-validation.sh --no-prepare  # reuse that build and Python en
 ```
 
 You need Python 3.13+ with pip (required by the
-[pinned suite](https://github.com/adbc-drivers/validation/blob/5db1f44782f4868c5ae9e89d6ac9812ca6e1758c/pyproject.toml)),
-Rust, git and curl, plus Docker for the emulator. CI uses Python 3.15.2 with dependency wheels.
+[pinned suite](https://github.com/adbc-drivers/validation/blob/e679886ef6a1d3d9ed7f57922b6d44e96c0aff37/pyproject.toml)),
+Rust, git and curl, plus Docker for the emulator. CI uses Python 3.15.3 with dependency wheels.
 `PYTHON` selects the interpreter. The
 [script](../scripts/run-foundry-validation.sh) builds the driver, installs the pinned suite if
 needed, sets up the target database and runs pytest. `ADBC_VALIDATION_REF` and

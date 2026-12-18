@@ -288,6 +288,7 @@ fn ensure_scheme_adds_http_only_without_a_scheme() {
 /// `spanner://host:port/...` form must reach the host as plaintext.
 #[test]
 fn a_uri_host_authority_endpoint_is_dialed() {
+    crate::mock_server::assert_no_emulator_host();
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     listener.set_nonblocking(true).unwrap();
@@ -315,7 +316,7 @@ fn a_uri_host_authority_endpoint_is_dialed() {
     }
 }
 
-/// Dialing `""` would fail with `Internal` and hide `SPANNER_EMULATOR_HOST`.
+/// Dialing `""` would fail with `Internal`.
 #[test]
 fn a_blank_endpoint_unsets_it() {
     let mut db = new_database();
@@ -332,10 +333,24 @@ fn a_blank_endpoint_unsets_it() {
         assert_eq!(target.endpoint.as_deref(), Some("http://localhost:9010"));
         assert!(target.emulator);
         assert_eq!(db.resolve_target(None).unwrap().endpoint, None);
-        // The client ignores a blank variable too.
-        let target = db.resolve_target(Some(blank)).unwrap();
-        assert_eq!(target.endpoint, None);
-        assert!(!target.emulator);
+    }
+}
+
+/// The client refuses a blank variable, so report it before fetching credentials.
+#[test]
+fn a_blank_emulator_host_is_rejected() {
+    let mut db = new_database();
+    set(&mut db, ADBC_OPTION_URI, URI);
+    for blank in ["", "  ", "/"] {
+        let error = db.resolve_target(Some(blank)).unwrap_err();
+        assert_eq!(error.status, Status::InvalidState);
+        assert!(
+            error
+                .message
+                .contains("SPANNER_EMULATOR_HOST is set but blank"),
+            "{}",
+            error.message
+        );
     }
 }
 
@@ -437,6 +452,7 @@ fn connect_in_background(db: Arc<SpannerDatabase>) -> std::sync::mpsc::Receiver<
 }
 
 fn database_with_connect_timeout(endpoint_port: u16, seconds: &str) -> SpannerDatabase {
+    crate::mock_server::assert_no_emulator_host();
     let mut db = new_database();
     set(
         &mut db,
@@ -533,9 +549,28 @@ fn the_timeout_error_can_tell_an_endpoint_from_the_environment() {
             .endpoint_from_env
     );
     set(&mut db, OPTION_ENDPOINT, "localhost:9010");
-    assert!(
-        !db.resolve_target(Some("localhost:9010"))
-            .unwrap()
-            .endpoint_from_env
+    assert!(!db.resolve_target(None).unwrap().endpoint_from_env);
+}
+
+/// The client sends every request to `SPANNER_EMULATOR_HOST` when it is set, so the admin client
+/// must resolve to the same host.
+#[test]
+fn the_emulator_host_replaces_a_configured_endpoint() {
+    let mut db = new_database();
+    set(&mut db, ADBC_OPTION_URI, URI);
+    set(&mut db, OPTION_ENDPOINT, "https://spanner.example.com");
+    let target = db.resolve_target(Some(" emulator:9010/ ")).unwrap();
+    assert_eq!(target.endpoint.as_deref(), Some("http://emulator:9010"));
+    assert!(target.endpoint_from_env);
+    assert!(target.emulator);
+    assert_eq!(
+        db.resolve_target(None).unwrap().endpoint.as_deref(),
+        Some("https://spanner.example.com")
     );
+
+    set(&mut db, OPTION_ENDPOINT, "http://localhost:15000");
+    set(&mut db, OPTION_INSTANCE_TYPE, "omni");
+    let target = db.resolve_target(Some("emulator:9010")).unwrap();
+    assert_eq!(target.endpoint.as_deref(), Some("http://emulator:9010"));
+    assert!(target.emulator);
 }

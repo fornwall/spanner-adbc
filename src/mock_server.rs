@@ -99,9 +99,9 @@ impl MockServer {
     }
 }
 
-/// A database in emulator mode, which skips credentials and TLS. The explicit endpoint overrides
-/// any ambient `SPANNER_EMULATOR_HOST`.
+/// A database in emulator mode, which skips credentials and TLS.
 pub(crate) fn emulator_database(endpoint: &str) -> SpannerDatabase {
+    assert_no_emulator_host();
     SpannerDriver::try_new()
         .unwrap()
         .new_database_with_opts([
@@ -110,6 +110,16 @@ pub(crate) fn emulator_database(endpoint: &str) -> SpannerDatabase {
             (OPTION_EMULATOR.into(), "true".into()),
         ])
         .unwrap()
+}
+
+/// The client sends every request to `SPANNER_EMULATOR_HOST` when it is set, so a test that dials
+/// its own endpoint would reach that host instead.
+pub(crate) fn assert_no_emulator_host() {
+    assert!(
+        std::env::var_os("SPANNER_EMULATOR_HOST").is_none(),
+        "SPANNER_EMULATOR_HOST would replace this test's endpoint; run unit and mock-server tests \
+         without it"
+    );
 }
 
 impl Drop for MockServer {

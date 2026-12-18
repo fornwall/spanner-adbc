@@ -190,8 +190,7 @@ impl SpannerDatabase {
 
     /// Build the client stack from the current options, within [`OPTION_RPC_TIMEOUT_CONNECT`].
     ///
-    /// Outside Omni, a non-blank `SPANNER_EMULATOR_HOST` enables emulator mode and supplies the
-    /// endpoint unless one was set explicitly.
+    /// `SPANNER_EMULATOR_HOST` enables emulator mode and replaces any configured endpoint.
     pub(crate) fn connect(&self) -> Result<Connected> {
         self.connect_with(std::env::var("SPANNER_EMULATOR_HOST").ok().as_deref())
     }
@@ -213,7 +212,12 @@ impl SpannerDatabase {
         // Named in the timeout error, since a stray `SPANNER_EMULATOR_HOST` is a common cause.
         let target = match &endpoint {
             Some(endpoint) if endpoint_from_env => {
-                format!("{database} at {endpoint} (from SPANNER_EMULATOR_HOST)")
+                let overrides = if self.endpoint.is_some() {
+                    ", which overrides spanner.endpoint"
+                } else {
+                    ""
+                };
+                format!("{database} at {endpoint} (from SPANNER_EMULATOR_HOST{overrides})")
             }
             Some(endpoint) => format!("{database} at {endpoint}"),
             None => format!("{database} at the default Spanner endpoint"),
@@ -327,11 +331,18 @@ impl SpannerDatabase {
                 ));
             }
         }
-        if !omni && let Some(host) = emulator_host.filter(|host| !host.trim().is_empty()) {
-            if endpoint.is_none() {
-                endpoint = Some(host.to_owned());
-                endpoint_from_env = true;
+        // The client lets the variable replace the endpoint, credentials and TLS of every instance
+        // type, so resolve it the same way to send DDL to the same host as queries.
+        if let Some(host) = emulator_host {
+            let host = host.trim().trim_end_matches('/');
+            if host.is_empty() {
+                return Err(invalid_state(
+                    "SPANNER_EMULATOR_HOST is set but blank; set it to the emulator's host:port \
+                     or unset it",
+                ));
             }
+            endpoint = Some(host.to_owned());
+            endpoint_from_env = true;
             emulator = true;
         }
         // tonic cannot dial a bare `host:port`, such as a URI authority or the variable above.

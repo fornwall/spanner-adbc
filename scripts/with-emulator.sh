@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a command against a disposable Cloud Spanner emulator.
-# Usage: scripts/with-emulator.sh cargo test
+# Usage: scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle
 set -euo pipefail
 
 IMAGE="${SPANNER_EMULATOR_IMAGE:-gcr.io/cloud-spanner-emulator/emulator}"

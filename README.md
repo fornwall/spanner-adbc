@@ -65,8 +65,8 @@ The database option `uri` selects the database and backend:
 | Spanner Omni | `spanner://localhost:15000/projects/default/instances/default/databases/<d>?spanner.instance_type=omni` |
 
 A `host:port` authority sets `spanner.endpoint` and connects over plaintext. For TLS, set
-`spanner.endpoint` to an `https://` URL instead. If `SPANNER_EMULATOR_HOST` is set, the Cloud
-Spanner form connects to that emulator. See [connection URIs](docs/options.md#connection-uris).
+`spanner.endpoint` to an `https://` URL instead. If `SPANNER_EMULATOR_HOST` is set, every form
+connects to that emulator instead. See [connection URIs](docs/options.md#connection-uris).
 
 Other options can be set on the database, connection or statement. Driver options start with
 `spanner.` and standard ADBC options with `adbc.`. The [option reference](docs/options.md) lists
