@@ -4,6 +4,7 @@
 //! driver code use [`catch`]; [`super::handle`] poisons the states locked by a panicking call.
 //! Entry points without panic containment say why they cannot panic in a `Guard-exempt:` comment.
 
+use std::alloc::Layout;
 use std::any::Any;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::AssertUnwindSafe;
@@ -101,17 +102,23 @@ pub(crate) unsafe fn optional_str_list<'a>(
         .map(Some)
 }
 
-/// Borrow a pointer/length byte argument. A null pointer is accepted only with a zero length.
+/// Borrow a pointer/length argument. A null pointer is accepted only with a zero length.
 ///
 /// # Safety
-/// `ptr` must be null or point to `len` initialized bytes that outlive `'a`.
-pub(crate) unsafe fn byte_slice<'a>(ptr: *const u8, len: usize, name: &str) -> Result<&'a [u8]> {
+/// `ptr` must be null or point to `len` initialized values that outlive `'a`.
+pub(crate) unsafe fn slice<'a, T>(ptr: *const T, len: usize, name: &str) -> Result<&'a [T]> {
     if ptr.is_null() {
         if len == 0 {
             return Ok(&[]);
         }
         return Err(invalid_argument(format!(
             "{name} must not be null for a length of {len}"
+        )));
+    }
+    // Too large for any allocation, like the -1 that marks a NUL-terminated string in other C APIs.
+    if Layout::array::<T>(len).is_err() {
+        return Err(invalid_argument(format!(
+            "{name} cannot have a length of {len}"
         )));
     }
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })

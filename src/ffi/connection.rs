@@ -13,7 +13,7 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 
 use super::abi::{AdbcConnection, AdbcDatabase, AdbcError, AdbcStatusCode};
 use super::guard::{
-    byte_slice, catch, optional_str, optional_str_list, required_output, required_str, write_out,
+    catch, optional_str, optional_str_list, required_output, required_str, slice, write_out,
 };
 use super::handle::{FfiHandle, Staged, finish, object, with_state};
 use super::stream::{export_reader, export_schema};
@@ -110,13 +110,12 @@ pub(super) unsafe extern "C" fn connection_get_info(
     unsafe {
         with_stream(connection, out, error, |state| {
             // Null requests all supported codes; an empty non-null array requests none.
-            let codes = (!info_codes.is_null()).then(|| {
-                std::slice::from_raw_parts(info_codes, info_codes_length)
-                    .iter()
-                    .copied()
-                    .map(InfoCode::from)
-                    .collect::<HashSet<_>>()
-            });
+            let codes: Option<HashSet<_>> = if info_codes.is_null() {
+                None
+            } else {
+                let codes = slice(info_codes, info_codes_length, "info_codes")?;
+                Some(codes.iter().copied().map(InfoCode::from).collect())
+            };
             state.ready(KIND)?.get_info(codes)
         })
     }
@@ -264,7 +263,7 @@ pub(super) unsafe extern "C" fn connection_read_partition(
 ) -> AdbcStatusCode {
     unsafe {
         with_stream(connection, out, error, |state| {
-            let partition = byte_slice(
+            let partition = slice(
                 serialized_partition,
                 serialized_length,
                 "serialized_partition",

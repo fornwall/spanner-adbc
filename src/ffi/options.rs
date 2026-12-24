@@ -8,7 +8,7 @@ use adbc_core::error::Result;
 use adbc_core::options::OptionValue;
 
 use super::abi::{AdbcError, AdbcStatusCode};
-use super::guard::{byte_slice, required_str, write_bytes, write_out, write_string};
+use super::guard::{required_str, slice, write_bytes, write_out, write_string};
 use super::handle::{FfiHandle, Staged, finish, with_state};
 use crate::error::not_found;
 
@@ -111,7 +111,7 @@ pub(super) unsafe extern "C" fn set_option_bytes<H: FfiHandle<State: OptionTarge
     length: usize,
     error: *mut AdbcError,
 ) -> AdbcStatusCode {
-    let value = unsafe { byte_slice(value, length, "value") }.map(OptionValue::from);
+    let value = unsafe { slice(value, length, "value") }.map(OptionValue::from);
     unsafe { set_option(handle, key, value, error) }
 }
 

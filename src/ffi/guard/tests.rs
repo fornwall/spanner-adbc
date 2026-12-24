@@ -140,17 +140,28 @@ fn optional_str_list_reads_until_the_null_terminator() {
 }
 
 #[test]
-fn byte_slice_accepts_null_only_when_empty() {
+fn slice_accepts_null_only_when_empty() {
     assert_eq!(
-        unsafe { byte_slice(std::ptr::null(), 0, "plan") }.unwrap(),
+        unsafe { slice::<u8>(std::ptr::null(), 0, "plan") }.unwrap(),
         b""
     );
-    assert!(unsafe { byte_slice(std::ptr::null(), 1, "plan") }.is_err());
+    assert!(unsafe { slice::<u8>(std::ptr::null(), 1, "plan") }.is_err());
     let data = [1_u8, 2, 3];
     assert_eq!(
-        unsafe { byte_slice(data.as_ptr(), data.len(), "plan") }.unwrap(),
+        unsafe { slice(data.as_ptr(), data.len(), "plan") }.unwrap(),
         &data
     );
+}
+
+#[test]
+fn slice_refuses_a_length_no_allocation_can_have() {
+    let data = [1_u32];
+    // -1 from C, and a count whose size in bytes is too large.
+    for len in [usize::MAX, isize::MAX as usize / 2] {
+        let error = unsafe { slice(data.as_ptr(), len, "info_codes") }.unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        assert!(error.message.contains("info_codes"), "{}", error.message);
+    }
 }
 
 #[test]

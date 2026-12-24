@@ -12,7 +12,7 @@ use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 
 use super::abi::{AdbcConnection, AdbcError, AdbcPartitions, AdbcStatement, AdbcStatusCode};
-use super::guard::{byte_slice, catch, required_output, required_str, write_out};
+use super::guard::{catch, required_output, required_str, slice, write_out};
 use super::handle::{Exported, FfiHandle, finish, object, populate, require_empty, with_state};
 use super::import::{BoundStreamReader, import_batch};
 use super::stream::{export_reader, export_schema};
@@ -94,7 +94,7 @@ pub(super) unsafe extern "C" fn statement_set_substrait_plan(
 ) -> AdbcStatusCode {
     unsafe {
         with_state(statement, error, |state| {
-            state.set_substrait_plan(byte_slice(plan, length, "plan")?)
+            state.set_substrait_plan(slice(plan, length, "plan")?)
         })
     }
 }
