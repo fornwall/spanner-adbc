@@ -13,9 +13,9 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 
 use super::abi::{AdbcConnection, AdbcDatabase, AdbcError, AdbcStatusCode};
 use super::guard::{
-    byte_slice, optional_str, optional_str_list, required_output, required_str, write_out,
+    byte_slice, catch, optional_str, optional_str_list, required_output, required_str, write_out,
 };
-use super::handle::{FfiHandle, Staged, install_cancel_handle, lock_state, with_state};
+use super::handle::{FfiHandle, Staged, finish, object, with_state};
 use super::stream::{export_reader, export_schema};
 use crate::connection::SpannerConnection;
 use crate::error::invalid_argument;
@@ -41,20 +41,22 @@ pub(super) unsafe extern "C" fn connection_init(
     database: *mut AdbcDatabase,
     error: *mut AdbcError,
 ) -> AdbcStatusCode {
-    unsafe {
-        with_state(connection, error, |state| {
-            let options = state.pending(KIND)?;
-            // Before the lock, which another call holds while it connects.
-            let called = Instant::now();
-            let mut database = lock_state(database)?;
-            let database = database.ready(super::database::KIND)?;
-            let ready = database.new_connection_since(called, options.to_vec())?;
-            // Install cancellation before publishing a state that can start operations.
-            install_cancel_handle(connection, ready.get_cancel_handle());
-            *state = State::Ready(ready);
-            Ok(())
-        })
-    }
+    let outcome = catch(|| {
+        let connection = unsafe { object(connection) }?;
+        let mut state = connection.lock()?;
+        let options = state.pending(KIND)?;
+        let database = unsafe { object(database) }?;
+        // Before the lock, which another call holds while it connects.
+        let called = Instant::now();
+        let mut database = database.lock()?;
+        let database = database.ready(super::database::KIND)?;
+        let ready = database.new_connection_since(called, options.to_vec())?;
+        // Install cancellation before publishing a state that can start operations.
+        connection.install_cancel_handle(ready.get_cancel_handle());
+        *state = State::Ready(ready);
+        Ok(())
+    });
+    unsafe { finish(outcome, error) }
 }
 
 /// Export the stream `f` returns, refusing a missing `out` before any work the caller could not

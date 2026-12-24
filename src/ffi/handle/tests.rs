@@ -1,7 +1,6 @@
 use std::sync::Arc;
-use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::channel;
 
 use super::*;
 use crate::ffi::test_support::null;
@@ -22,15 +21,25 @@ impl FfiHandle for Counter {
 }
 
 impl Counter {
-    fn new() -> Self {
+    fn empty() -> Self {
         Self {
-            private_data: Exported::into_private_data(0_u32),
+            private_data: null(),
         }
+    }
+
+    fn new() -> Self {
+        let mut handle = Self::empty();
+        assert_eq!(
+            unsafe { new_handle(&raw mut handle, null()) },
+            ADBC_STATUS_OK
+        );
+        handle
     }
 
     fn with_cancel(cancel: impl CancelHandle + 'static) -> Self {
         let mut handle = Self::new();
-        unsafe { install_cancel_handle(&raw mut handle, Box::new(cancel)) };
+        let object = unsafe { object(&raw mut handle) }.unwrap();
+        object.install_cancel_handle(Box::new(cancel));
         handle
     }
 }
@@ -119,7 +128,8 @@ fn a_panicking_call_also_poisons_borrowed_handles() {
 
     let status = unsafe {
         with_state(&raw mut connection, null(), |state| {
-            let mut borrowed = lock_state(borrowed)?;
+            let borrowed = object(borrowed)?;
+            let mut borrowed = borrowed.lock()?;
             *state = 1;
             *borrowed = 1;
             panic!("panic while initializing from a borrowed database");
@@ -140,62 +150,88 @@ fn a_panicking_call_also_poisons_borrowed_handles() {
         };
         assert_eq!(status, AdbcStatusCode::from(Status::Internal), "{kind}");
         assert!(!called, "must not reuse the poisoned {kind}");
-        assert_eq!(
-            unsafe { lock_state(handle) }.unwrap_err().status,
-            Status::Internal,
-        );
         assert_eq!(unsafe { release_handle(handle, null()) }, ADBC_STATUS_OK);
         assert!(unsafe { *Counter::private_data(handle) }.is_null());
     }
 }
 
-/// A cancel handle that blocks in `try_cancel` until the test resumes it.
-struct BlockingCancel {
-    entered: Sender<()>,
-    resume: StdMutex<Receiver<()>>,
-}
-
-impl CancelHandle for BlockingCancel {
-    fn try_cancel(&self) -> Result<()> {
-        self.entered.send(()).expect("test channel");
-        self.resume
-            .lock()
-            .expect("test mutex")
-            .recv()
-            .expect("test channel");
-        Ok(())
-    }
-}
-
-/// Once cancellation holds an owned reference, `Release` must not free the object under it.
 #[test]
-fn a_release_during_a_cancel_does_not_free_the_object_under_it() {
-    let (entered_sender, entered_receiver) = channel::<()>();
+fn an_object_refused_by_a_populated_handle_is_dropped() {
+    let refused = Arc::new(AtomicBool::new(false));
+    let object = Exported::new(0);
+    object.install_cancel_handle(Box::new(RecordingCancel(refused.clone())));
+
+    let mut handle = Counter::new();
+    let error = unsafe { populate(&raw mut handle, object) }.unwrap_err();
+    assert_eq!(error.status, Status::InvalidState);
+    assert_eq!(Arc::strong_count(&refused), 1, "leaked");
+}
+
+/// A call that a `Release` overlaps keeps a live object, which goes away when the call returns.
+#[test]
+fn a_release_during_a_call_leaves_the_object_to_that_call() {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    // The object owns the only other reference to `cancelled`.
+    let mut handle = Counter::with_cancel(RecordingCancel(cancelled.clone()));
+    let (started_sender, started_receiver) = channel::<()>();
     let (resume_sender, resume_receiver) = channel::<()>();
-    let mut handle = Counter::with_cancel(BlockingCancel {
-        entered: entered_sender,
-        resume: StdMutex::new(resume_receiver),
-    });
 
     let address = (&raw mut handle) as usize;
-    let canceller = std::thread::spawn(move || unsafe { cancel(address as *mut Counter, null()) });
-    // The cancel is now inside `try_cancel`.
-    entered_receiver.recv().expect("test channel");
+    let worker = std::thread::spawn(move || unsafe {
+        with_state(address as *mut Counter, null(), |state| {
+            started_sender.send(()).expect("test channel");
+            resume_receiver.recv().expect("test channel");
+            *state = 1;
+            Ok(())
+        })
+    });
+    started_receiver.recv().unwrap();
 
     assert_eq!(
         unsafe { release_handle(&raw mut handle, null()) },
         ADBC_STATUS_OK
     );
     assert!(handle.private_data.is_null());
+    assert_eq!(Arc::strong_count(&cancelled), 2, "freed during the call");
 
-    // Finishing the cancel frees the object.
-    resume_sender.send(()).expect("test channel");
-    assert_eq!(canceller.join().expect("cancel thread"), ADBC_STATUS_OK);
+    resume_sender.send(()).unwrap();
+    assert_eq!(worker.join().unwrap(), ADBC_STATUS_OK);
+    assert_eq!(Arc::strong_count(&cancelled), 1, "leaked after the call");
+}
 
-    assert_eq!(
-        unsafe { cancel(&raw mut handle, null()) },
-        AdbcStatusCode::from(Status::InvalidState)
-    );
+/// adbc.h lets `Cancel` and the option getters overlap any other call, including `Release`.
+#[test]
+fn calls_racing_a_release_find_a_live_object_or_none() {
+    const ROUNDS: usize = if cfg!(miri) { 100 } else { 20_000 };
+
+    let mut handle = Counter::empty();
+    let address = (&raw mut handle) as usize;
+    let done = AtomicBool::new(false);
+    let recycled = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                unsafe { cancel(address as *mut Counter, null()) };
+            }
+        });
+        scope.spawn(|| {
+            while !done.load(Ordering::Relaxed) {
+                unsafe {
+                    with_state(address as *mut Counter, null(), |state| {
+                        *state += 1;
+                        Ok(())
+                    })
+                };
+            }
+        });
+        let handle = address as *mut Counter;
+        let recycled = (0..ROUNDS).all(|_| unsafe {
+            new_handle(handle, null()) == ADBC_STATUS_OK
+                && release_handle(handle, null()) == ADBC_STATUS_OK
+        });
+        done.store(true, Ordering::Relaxed);
+        recycled
+    });
+    assert!(recycled);
 }
 
 #[test]
@@ -288,7 +324,7 @@ fn concurrent_dispatches_serialize_instead_of_racing() {
         worker.join().unwrap();
     }
 
-    let total = *unsafe { lock_state(&raw mut handle) }.unwrap();
+    let total = *unsafe { object(&raw mut handle) }.unwrap().lock().unwrap();
     assert_eq!(total, u32::try_from(THREADS).unwrap() * CALLS);
 }
 
@@ -310,9 +346,7 @@ fn cancel_without_an_installed_handle_is_an_invalid_state() {
         unsafe { cancel::<Counter>(null(), null()) },
         AdbcStatusCode::from(Status::InvalidState)
     );
-    let mut empty = Counter {
-        private_data: null(),
-    };
+    let mut empty = Counter::empty();
     assert_eq!(
         unsafe { cancel(&raw mut empty, null()) },
         AdbcStatusCode::from(Status::InvalidState)
@@ -323,12 +357,6 @@ fn cancel_without_an_installed_handle_is_an_invalid_state() {
         unsafe { cancel(&raw mut handle, null()) },
         AdbcStatusCode::from(Status::InvalidState)
     );
-
-    let cancelled = Arc::new(AtomicBool::new(false));
-    let cancel_handle = Box::new(RecordingCancel(cancelled.clone()));
-    unsafe { install_cancel_handle(&raw mut handle, cancel_handle) };
-    assert_eq!(unsafe { cancel(&raw mut handle, null()) }, ADBC_STATUS_OK);
-    assert!(cancelled.load(Ordering::SeqCst));
 }
 
 /// A Python worker forked while another thread was connecting hung on the database's lock.
@@ -354,22 +382,30 @@ fn a_forked_child_ignores_what_the_parents_threads_hold() {
         }
     }
 
-    let mut handle = Handle(Exported::into_private_data(State(std::process::id())));
-    let locked = unsafe { lock_state(&raw mut handle) }.unwrap();
-    let child = unsafe { libc::fork() };
-    if child == 0 {
-        unsafe {
-            // Ends a child that hangs.
-            libc::alarm(60);
-            let refused = with_state(&raw mut handle, null(), |_| Ok(()))
-                == AdbcStatusCode::from(Status::InvalidState);
-            let released = release_handle(&raw mut handle, null()) == ADBC_STATUS_OK;
-            libc::_exit(if refused && released { 0 } else { 2 });
+    let mut handle = Handle(null());
+    let exported = Exported::new(State(std::process::id()));
+    unsafe { populate(&raw mut handle, exported) }.unwrap();
+    let object = unsafe { object(&raw mut handle) }.unwrap();
+    let state = object.lock().unwrap();
+    for during_a_lookup in [false, true] {
+        let slot = during_a_lookup.then(|| unsafe { Slot::lock(&raw mut handle) });
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            unsafe {
+                // Ends a child that hangs.
+                libc::alarm(60);
+                let refused = with_state(&raw mut handle, null(), |_| Ok(()))
+                    == AdbcStatusCode::from(Status::InvalidState);
+                let released = release_handle(&raw mut handle, null()) == ADBC_STATUS_OK;
+                let empty = require_empty(&raw mut handle).is_ok();
+                libc::_exit(if refused && released && empty { 0 } else { 2 });
+            }
         }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+        assert_eq!(status, 0, "during a lookup: {during_a_lookup}");
+        drop(slot);
     }
-    let mut status = 0;
-    assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
-    assert_eq!(status, 0);
-    drop(locked);
+    drop(state);
     unsafe { release_handle(&raw mut handle, null()) };
 }

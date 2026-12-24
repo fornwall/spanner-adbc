@@ -13,9 +13,7 @@ use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 
 use super::abi::{AdbcConnection, AdbcError, AdbcPartitions, AdbcStatement, AdbcStatusCode};
 use super::guard::{byte_slice, catch, required_output, required_str, write_out};
-use super::handle::{
-    Exported, FfiHandle, finish, install_cancel_handle, lock_state, unpopulated, with_state,
-};
+use super::handle::{Exported, FfiHandle, finish, object, populate, require_empty, with_state};
 use super::import::{BoundStreamReader, import_batch};
 use super::stream::{export_reader, export_schema};
 use crate::statement::SpannerStatement;
@@ -56,13 +54,16 @@ pub(super) unsafe extern "C" fn statement_new(
 ) -> AdbcStatusCode {
     // A panic here poisons the borrowed connection; the statement has no state yet.
     let outcome = catch(|| {
-        let slot = unsafe { unpopulated(statement) }?;
-        let mut connection = unsafe { lock_state(connection) }?;
-        let state = connection.ready(super::connection::KIND)?.new_statement()?;
+        unsafe { require_empty(statement) }?;
+        let connection = unsafe { object(connection) }?;
+        let state = connection
+            .lock()?
+            .ready(super::connection::KIND)?
+            .new_statement()?;
         let cancel = state.get_cancel_handle();
-        *slot = Exported::into_private_data(state);
-        unsafe { install_cancel_handle(statement, cancel) };
-        Ok(())
+        let exported = Exported::new(state);
+        exported.install_cancel_handle(cancel);
+        unsafe { populate(statement, exported) }
     });
     unsafe { finish(outcome, error) }
 }

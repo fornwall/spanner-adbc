@@ -173,9 +173,13 @@ fn the_vtable_slots_do_what_their_names_say() {
         },
         ADBC_STATUS_OK
     );
-    let state = unsafe { handle::lock_state(&raw mut database) }.unwrap();
-    let buffered = state.pending(database::KIND).unwrap().to_vec();
-    drop(state);
+    let object = unsafe { handle::object(&raw mut database) }.unwrap();
+    let buffered = object
+        .lock()
+        .unwrap()
+        .pending(database::KIND)
+        .unwrap()
+        .to_vec();
     assert_eq!(buffered.len(), 4);
     assert!(matches!(&buffered[0].1, OptionValue::String(v) if v == "http://127.0.0.1:1"));
     assert_eq!(buffered[1].0, OptionDatabase::Uri);
@@ -241,9 +245,13 @@ fn the_vtable_slots_do_what_their_names_say() {
         },
         ADBC_STATUS_OK
     );
-    let state = unsafe { handle::lock_state(&raw mut connection) }.unwrap();
-    let buffered = state.pending(connection::KIND).unwrap().to_vec();
-    drop(state);
+    let object = unsafe { handle::object(&raw mut connection) }.unwrap();
+    let buffered = object
+        .lock()
+        .unwrap()
+        .pending(connection::KIND)
+        .unwrap()
+        .to_vec();
     assert_eq!(buffered.len(), 4);
     assert_eq!(buffered[0].0, OptionConnection::AutoCommit);
     assert!(matches!(&buffered[0].1, OptionValue::String(v) if v == "true"));

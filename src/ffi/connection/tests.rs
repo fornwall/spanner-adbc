@@ -32,8 +32,8 @@ fn drop_pending(connection: &mut AdbcConnection) {
 
 /// The options buffered by a pending connection.
 fn buffered(connection: &mut AdbcConnection) -> Vec<(OptionConnection, OptionValue)> {
-    let state = unsafe { lock_state(&raw mut *connection) }.unwrap();
-    state.pending(KIND).unwrap().to_vec()
+    let object = unsafe { object(&raw mut *connection) }.unwrap();
+    object.lock().unwrap().pending(KIND).unwrap().to_vec()
 }
 
 #[test]
@@ -425,10 +425,7 @@ fn init_against_an_allocated_but_uninitialized_database_is_refused() {
     assert!(message.contains("database"), "{message}");
 
     // The connection stays pending, so `Init` can be retried.
-    assert!(matches!(
-        &*unsafe { lock_state(&raw mut connection) }.unwrap(),
-        State::Pending(_)
-    ));
+    assert!(buffered(&mut connection).is_empty());
 
     assert_eq!(
         unsafe { release_handle(&raw mut database, null()) },

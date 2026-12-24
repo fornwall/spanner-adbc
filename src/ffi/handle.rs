@@ -1,14 +1,12 @@
 //! The object behind each handle's `private_data`, and how entry points reach it.
 //!
-//! Each handle owns an [`Arc<Exported<S>>`]. Calls serialize on its state mutex, and a panic
-//! poisons every state the panicking call locked. [`cancel`] avoids that lock so it can interrupt
-//! a blocked call.
-//!
-//! Callers must not overlap `Release` with any other call, including `Cancel`: reading
-//! `private_data` and taking a reference are not atomic. Once taken, the cancel reference keeps
-//! the state alive until cancellation returns.
+//! `private_data` owns a reference to an [`Exported`], and every call takes another, so a
+//! `Release` that overlaps other calls leaves the object to the last of them. Calls serialize on
+//! the state mutex, and a panic poisons every state the panicking call locked. [`cancel`] avoids
+//! that lock so it can interrupt a blocked call.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use adbc_core::CancelHandle;
@@ -66,17 +64,13 @@ impl<K, S> Staged<K, S> {
     }
 }
 
-/// What a handle's `private_data` points to.
-///
-/// The caller may share the handle between threads, so everything is reached through
-/// `&Exported<S>` and interior mutability. A `&mut` to the whole struct would alias when calls
-/// overlap, which adbc.h permits for `Cancel` and the option getters.
-pub(crate) struct Exported<S> {
+/// What a handle's `private_data` points to, shared by the threads using the handle.
+pub(super) struct Exported<H: FfiHandle> {
     /// Set once the state is initialized. Kept outside `state` so [`cancel`] works while another
     /// call holds the state lock.
     cancel: OnceLock<Box<dyn CancelHandle>>,
-    /// Taken by every call except [`cancel`].
-    state: Mutex<S>,
+    /// Locked by every call except [`cancel`].
+    state: Mutex<H::State>,
     /// The process that created the handle. A thread that only exists there may hold any lock
     /// behind it, so a forked child refuses calls on the handle and releases it without a drop.
     pid: u32,
@@ -84,25 +78,78 @@ pub(crate) struct Exported<S> {
 
 // Raw pointers bypass `Send`/`Sync` checks at call sites. Fail to compile if a new field makes
 // sharing a handle between threads unsound.
-fn _exported_is_shareable<S: Send>(exported: &Exported<S>) -> &(dyn Send + Sync) {
+fn _exported_is_shareable<H: FfiHandle>(exported: &Exported<H>) -> &(dyn Send + Sync) {
     exported
 }
 
-// `S: Send` because the caller may use the object from several threads; the mutex prevents
-// concurrent access, so `S: Sync` is not needed.
-impl<S: Send> Exported<S> {
-    pub(crate) fn into_private_data(state: S) -> *mut c_void {
-        Arc::into_raw(Arc::new(Self {
+impl<H: FfiHandle> Exported<H> {
+    pub(super) fn new(state: H::State) -> Self {
+        Self {
             cancel: OnceLock::new(),
             state: Mutex::new(state),
             pid: std::process::id(),
-        }))
-        .cast::<c_void>()
-        .cast_mut()
+        }
     }
 
+    /// Install the cancel handle of a newly initialized state, which happens at most once.
+    pub(super) fn install_cancel_handle(&self, cancel: Box<dyn CancelHandle>) {
+        let _ = self.cancel.set(cancel);
+    }
+
+    /// Lock the state, refusing one poisoned by a panic, including one in another handle's call
+    /// that borrowed it: `AdbcConnectionInit` borrows its database and `AdbcStatementNew` its
+    /// connection.
+    pub(super) fn lock(&self) -> Result<MutexGuard<'_, H::State>> {
+        self.state.lock().map_err(|_| poisoned(H::KIND))
+    }
+}
+
+/// A handle's `private_data`, locked while a call reads or replaces it.
+///
+/// adbc.h lets `Cancel` and the option getters overlap any other call, including `Release`, so
+/// reading the pointer and taking a reference to the object must be one step.
+struct Slot<'a, H: FfiHandle> {
+    field: &'a AtomicPtr<Exported<H>>,
+    /// Null in an empty handle, otherwise from [`Arc::into_raw`], or odd if a thread of the parent
+    /// had locked the handle at a fork.
+    object: *const Exported<H>,
+    /// The current process.
+    pid: u32,
+}
+
+impl<H: FfiHandle> Slot<'_, H> {
+    /// Lock the handle's field, or return `None` for a null handle.
+    ///
+    /// # Safety
+    /// `handle` must be null or point to a valid ABI struct that outlives the lock.
+    unsafe fn lock(handle: *mut H) -> Option<Self> {
+        if handle.is_null() {
+            return None;
+        }
+        let field = unsafe { AtomicPtr::from_ptr(H::private_data(handle).cast()) };
+        let pid = std::process::id();
+        // Odd, unlike any object's address, and different in a forked child, which must not wait for
+        // a thread of its parent.
+        let locked = std::ptr::without_provenance_mut(((pid as usize) << 1) | 1);
+        loop {
+            let object = field.swap(locked, Ordering::Acquire);
+            if object != locked {
+                return Some(Self { field, object, pid });
+            }
+            std::thread::yield_now();
+        }
+    }
+
+    /// Whether this process inherited the handle through a fork.
     fn forked(&self) -> bool {
-        std::process::id() != self.pid
+        self.object.addr() % 2 == 1
+            || unsafe { self.object.as_ref() }.is_some_and(|object| object.pid != self.pid)
+    }
+}
+
+impl<H: FfiHandle> Drop for Slot<'_, H> {
+    fn drop(&mut self) {
+        self.field.store(self.object.cast_mut(), Ordering::Release);
     }
 }
 
@@ -122,43 +169,33 @@ fn poisoned(kind: &str) -> Error {
     )
 }
 
-/// The object behind `handle`, or `InvalidState` for a null handle, an unpopulated slot or an
-/// object from before a fork.
+/// A reference to the object behind `handle`, or `InvalidState` if it has none or was inherited
+/// through a fork.
 ///
 /// # Safety
 /// `handle` must be null or point to a valid ABI struct.
-unsafe fn object<H: FfiHandle>(handle: *mut H) -> Result<*const Exported<H::State>> {
-    if handle.is_null() {
-        return Err(uninitialized(H::KIND));
+pub(super) unsafe fn object<H: FfiHandle>(handle: *mut H) -> Result<Arc<Exported<H>>> {
+    let slot = unsafe { Slot::lock(handle) }
+        .filter(|slot| !slot.object.is_null())
+        .ok_or_else(|| uninitialized(H::KIND))?;
+    if slot.forked() {
+        return Err(forked_err());
     }
-    let object: *const Exported<H::State> = unsafe { *H::private_data(handle) }.cast_const().cast();
-    match unsafe { object.as_ref() } {
-        None => Err(uninitialized(H::KIND)),
-        Some(exported) if exported.forked() => Err(forked_err()),
-        Some(_) => Ok(object),
-    }
+    // The handle keeps its own reference; this adds one.
+    Ok(unsafe {
+        Arc::increment_strong_count(slot.object);
+        Arc::from_raw(slot.object)
+    })
 }
 
-/// The `private_data` field of `handle`, rejecting a null pointer as a bad argument. A null field
-/// is instead an object used out of order.
+/// Lock a handle that `New` may populate. A populated one is refused, as overwriting it would leak
+/// its object; ADBC requires a zero-initialized struct.
 ///
 /// # Safety
-/// `handle` must be null or point to a valid ABI struct that outlives `'a`.
-unsafe fn slot<'a, H: FfiHandle>(handle: *mut H) -> Result<&'a mut *mut c_void> {
-    if handle.is_null() {
-        return Err(missing_argument(H::KIND));
-    }
-    Ok(unsafe { &mut *H::private_data(handle) })
-}
-
-/// The empty `private_data` field that a `New` call populates. A populated handle is refused, as
-/// overwriting it would leak its object; ADBC requires a zero-initialized struct.
-///
-/// # Safety
-/// `handle` must be null or point to a valid ABI struct that outlives `'a`.
-pub(super) unsafe fn unpopulated<'a, H: FfiHandle>(handle: *mut H) -> Result<&'a mut *mut c_void> {
-    let slot = unsafe { slot(handle) }?;
-    if !slot.is_null() {
+/// `handle` must be null or point to a valid ABI struct that outlives the lock.
+unsafe fn lock_empty<'a, H: FfiHandle>(handle: *mut H) -> Result<Slot<'a, H>> {
+    let slot = unsafe { Slot::lock(handle) }.ok_or_else(|| missing_argument(H::KIND))?;
+    if !slot.object.is_null() {
         return Err(invalid_state(format!(
             "{} already holds a driver object; release it before creating another, and pass a \
              zero-initialized struct to a first one",
@@ -168,17 +205,22 @@ pub(super) unsafe fn unpopulated<'a, H: FfiHandle>(handle: *mut H) -> Result<&'a
     Ok(slot)
 }
 
-/// Lock the state behind `handle`, refusing a state poisoned by a panic, including one in another
-/// handle's call that borrowed it. `AdbcConnectionInit` borrows its database this way and
-/// `AdbcStatementNew` its connection, which must serialize with calls on the borrowed object.
+/// Refuse a handle that [`populate`] would, before creating an object for it.
 ///
 /// # Safety
-/// `handle` must be null or point to a valid ABI struct, and the guard must not outlive it.
-pub(super) unsafe fn lock_state<'a, H: FfiHandle>(
-    handle: *mut H,
-) -> Result<MutexGuard<'a, H::State>> {
-    let exported = unsafe { &*object(handle)? };
-    exported.state.lock().map_err(|_| poisoned(H::KIND))
+/// `handle` must be null or point to a valid ABI struct.
+pub(super) unsafe fn require_empty<H: FfiHandle>(handle: *mut H) -> Result<()> {
+    unsafe { lock_empty(handle) }.map(drop)
+}
+
+/// Give an empty handle its object.
+///
+/// # Safety
+/// `handle` must be null or point to a valid ABI struct.
+pub(super) unsafe fn populate<H: FfiHandle>(handle: *mut H, object: Exported<H>) -> Result<()> {
+    let mut slot = unsafe { lock_empty(handle) }?;
+    slot.object = Arc::into_raw(Arc::new(object));
+    Ok(())
 }
 
 /// Run `f` against the state behind `handle`, containing panics and reporting errors through
@@ -192,8 +234,9 @@ where
     F: FnOnce(&mut H::State) -> Result<()>,
 {
     let outcome = catch(|| {
-        let mut state = unsafe { lock_state(handle) }?;
+        let object = unsafe { object(handle) }?;
         // The guard must unwind before `catch` handles a panic so the mutex records poisoning.
+        let mut state = object.lock()?;
         f(&mut state)
     });
     unsafe { finish(outcome, error) }
@@ -209,33 +252,11 @@ pub(super) unsafe extern "C" fn cancel<H: FfiHandle>(
     handle: *mut H,
     error: *mut AdbcError,
 ) -> AdbcStatusCode {
-    let outcome = catch(|| {
-        let pointer = unsafe { object(handle) }?;
-        // Owned, so a `Release` after this point cannot free the object mid-cancel. The handle
-        // keeps its own count; this adds one for the `Arc`.
-        let exported = unsafe {
-            Arc::increment_strong_count(pointer);
-            Arc::from_raw(pointer)
-        };
-        match exported.cancel.get() {
-            Some(cancel) => cancel.try_cancel(),
-            None => Err(uninitialized(H::KIND)),
-        }
+    let outcome = catch(|| match unsafe { object(handle) }?.cancel.get() {
+        Some(cancel) => cancel.try_cancel(),
+        None => Err(uninitialized(H::KIND)),
     });
     unsafe { finish(outcome, error) }
-}
-
-/// Install the cancel handle of a newly initialized state, which happens at most once.
-///
-/// # Safety
-/// `handle` must point to a valid ABI struct holding an object.
-pub(super) unsafe fn install_cancel_handle<H: FfiHandle>(
-    handle: *mut H,
-    cancel: Box<dyn CancelHandle>,
-) {
-    if let Ok(object) = unsafe { object(handle) } {
-        let _ = unsafe { &*object }.cancel.set(cancel);
-    }
 }
 
 /// `AdbcDatabaseNew`/`AdbcConnectionNew`. Statements have no `Init` and are built by
@@ -252,35 +273,32 @@ pub(super) unsafe extern "C" fn new_handle<H: FfiHandle>(
 where
     H::State: Default,
 {
-    let outcome = unsafe { unpopulated(handle) }
-        .map(|slot| *slot = Exported::into_private_data(H::State::default()));
+    let outcome = unsafe { populate(handle, Exported::new(H::State::default())) };
     unsafe { finish(outcome, error) }
 }
 
-/// Every `*Release`. Drops the handle's reference and nulls the slot, so a second release is an
-/// error instead of a double free. An in-flight [`cancel`] can defer destruction until it returns.
+/// Every `*Release`. Empties the handle, so a second release is an error instead of a double free.
+/// Calls still running on other threads keep the object until they return.
 ///
 /// # Safety
-/// `handle` must be null or point to a valid ABI struct, and no other call on the object may be
-/// in flight.
+/// `handle` must be null or point to a valid ABI struct.
 pub(super) unsafe extern "C" fn release_handle<H: FfiHandle>(
     handle: *mut H,
     error: *mut AdbcError,
 ) -> AdbcStatusCode {
-    let outcome = unsafe { slot(handle) }.and_then(|slot| {
-        let taken = std::mem::replace(slot, std::ptr::null_mut());
-        if taken.is_null() {
+    let outcome = catch(|| {
+        let mut slot = unsafe { Slot::lock(handle) }.ok_or_else(|| missing_argument(H::KIND))?;
+        let forked = slot.forked();
+        let object = std::mem::replace(&mut slot.object, std::ptr::null());
+        // Unlock before dropping driver state, which runs arbitrary code such as closing clients.
+        drop(slot);
+        if object.is_null() {
             return Err(uninitialized(H::KIND));
         }
-        // Dropping driver state runs arbitrary code, such as closing clients.
-        catch(|| {
-            let exported =
-                unsafe { Arc::from_raw(taken.cast_const().cast::<Exported<H::State>>()) };
-            if exported.forked() {
-                std::mem::forget(exported);
-            }
-            Ok(())
-        })
+        if !forked {
+            drop(unsafe { Arc::from_raw(object) });
+        }
+        Ok(())
     });
     unsafe { finish(outcome, error) }
 }
