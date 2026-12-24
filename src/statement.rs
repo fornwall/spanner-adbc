@@ -923,9 +923,9 @@ fn check_batch(statements: &[&str]) -> Result<()> {
 fn check_partitioned_dml(sql: &str, autocommit: bool, bound_rows: usize) -> Result<()> {
     if !autocommit {
         return Err(invalid_state(
-            "option spanner.dml.partitioned is set, but the connection is in a manual transaction: \
-             partitioned DML is its own transaction type and cannot join one. Commit (or re-enable \
-             adbc.connection.autocommit) first, or unset the option",
+            "option spanner.dml.partitioned is set, but autocommit is off: partitioned DML is its \
+             own transaction type and cannot join a manual transaction. Enable \
+             adbc.connection.autocommit, or unset the option",
         ));
     }
     if crate::sql::is_dml_returning(sql) {

@@ -19,9 +19,12 @@ fn partitioned_dml_rejects_what_it_cannot_express() {
     let sql = "UPDATE Singers SET Active = true WHERE Active = false";
     let error = check_partitioned_dml(sql, false, 0).unwrap_err();
     assert_eq!(error.status, Status::InvalidState);
+    // Committing leaves autocommit off, so it is no remedy.
     assert!(
         error.message.contains("spanner.dml.partitioned")
-            && error.message.contains("manual transaction"),
+            && error.message.ends_with(
+                "manual transaction. Enable adbc.connection.autocommit, or unset the option"
+            ),
         "{}",
         error.message
     );
