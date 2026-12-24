@@ -193,6 +193,32 @@ fn then_return_ignores_case_expression_branches() {
 }
 
 #[test]
+fn then_return_ignores_reserved_words_used_as_names() {
+    // The emulator returns rows for each of these. Taking a name for `CASE` would hide the clause,
+    // and the statement would run without returning its rows.
+    for sql in [
+        "UPDATE t SET a = t.case WHERE true THEN RETURN a",
+        "UPDATE t SET a = 1 WHERE t . /* c */ CASE = 1 THEN RETURN a",
+        "UPDATE t SET a = @case WHERE true THEN RETURN a",
+        "UPDATE t SET a = @ case WHERE true THEN RETURN a",
+        // A trailing decimal point does not make a name of the next word.
+        "UPDATE t SET a = 1 WHERE f < 1.THEN RETURN a",
+        "UPDATE t SET f = CASE WHEN true THEN 1. END WHERE true THEN RETURN a",
+    ] {
+        assert!(is_dml_returning(sql), "should detect: {sql}");
+    }
+    // It returns none for these.
+    for sql in [
+        "UPDATE t SET a = CASE WHEN b THEN t.end WHEN c THEN return END WHERE true",
+        "UPDATE t SET a = CASE WHEN a < @end THEN return END WHERE true",
+        "UPDATE t SET a = (SELECT t.then return FROM t LIMIT 1) WHERE true",
+        "UPDATE t SET a = t.then + return WHERE true",
+    ] {
+        assert!(!is_dml_returning(sql), "should not detect: {sql}");
+    }
+}
+
+#[test]
 fn lexer_partitions_input_byte_for_byte() {
     for sql in [
         r#"SELECT r'''a\''' /* c */ FROM `t` -- x

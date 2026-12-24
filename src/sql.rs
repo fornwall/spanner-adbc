@@ -32,22 +32,27 @@ pub(crate) fn is_dml(sql: &str) -> bool {
 pub(crate) fn is_dml_returning(sql: &str) -> bool {
     let mut previous_was_then = false;
     let mut case_depth = 0usize;
-    for lexeme in lex(sql) {
-        match lexeme {
-            Lexeme::Word(word) => {
-                if previous_was_then && case_depth == 0 && word.eq_ignore_ascii_case("RETURN") {
-                    return true;
-                }
-                previous_was_then = word.eq_ignore_ascii_case("THEN");
-                if word.eq_ignore_ascii_case("CASE") {
-                    case_depth += 1;
-                } else if word.eq_ignore_ascii_case("END") {
-                    case_depth = case_depth.saturating_sub(1);
-                }
+    let mut lexemes = significant_lexemes(sql);
+    while let Some(lexeme) = lexemes.next() {
+        let Lexeme::Word(word) = lexeme else {
+            previous_was_then = false;
+            // After `.` or `@` a reserved word is a name, as in `t.case` and `@end`.
+            if matches!(lexeme, Lexeme::Other('.' | '@')) {
+                lexemes.next_if(|next| matches!(next, Lexeme::Word(_)));
             }
-            // A literal between the keywords breaks the clause; comments and punctuation don't.
-            Lexeme::Quoted(_) => previous_was_then = false,
-            Lexeme::Comment(_) | Lexeme::Other(_) => {}
+            continue;
+        };
+        if previous_was_then && case_depth == 0 && word.eq_ignore_ascii_case("RETURN") {
+            return true;
+        }
+        previous_was_then = word.eq_ignore_ascii_case("THEN");
+        if word.eq_ignore_ascii_case("CASE") {
+            case_depth += 1;
+        } else if word.eq_ignore_ascii_case("END") {
+            case_depth = case_depth.saturating_sub(1);
+        } else if word.starts_with(|c: char| c.is_ascii_digit()) {
+            // The point in `1.` does not make a name of the next word.
+            lexemes.next_if_eq(&Lexeme::Other('.'));
         }
     }
     false
