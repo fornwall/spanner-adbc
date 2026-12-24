@@ -221,11 +221,8 @@ impl SpannerStatement {
             let mutations = self.build_range_mutations(&target, 0..self.bound_rows())?;
             let mut txn = lock_txn(&self.txn);
             if !txn.autocommit() {
-                // `buffer_mutation` re-checks the kind, since a concurrent statement may have
-                // fixed it while unlocked; a rejection fails the first call, buffering nothing.
-                for mutation in mutations {
-                    txn.buffer_mutation(mutation)?;
-                }
+                // This re-checks the kind, which a concurrent statement may have fixed meanwhile.
+                txn.buffer(Vec::new(), mutations)?;
                 return Ok(None);
             }
             // Autocommit was enabled (committing the manual transaction) while building; fall

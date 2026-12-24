@@ -40,22 +40,27 @@ impl TxnKind {
     }
 }
 
+/// The writes a commit applies atomically.
+#[derive(Debug, Clone)]
+pub(super) struct Writes {
+    /// Built statements, so parameterized DML keeps its bound values.
+    pub(super) statements: Vec<SpannerSql>,
+    /// Spanner applies these at commit, after every statement, whatever the issue order.
+    pub(super) mutations: Vec<Mutation>,
+}
+
 /// A manual transaction's kind and payload. Keeping the payload in the variant makes a read-only
 /// snapshot and buffered DML mutually exclusive.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug)]
 pub(super) enum ManualTxn {
     /// No statement has fixed the kind yet.
-    #[default]
     Unset,
     /// Shared by every query in the transaction. The `Arc` lets a statement execute on it without
     /// holding the [`SharedTxn`] lock; dropping it ends the transaction.
     Read(Arc<MultiUseReadOnlyTransaction>),
-    /// Holds built statements, so parameterized DML keeps its bound values.
-    /// Spanner applies `mutations` at commit, after every statement, whatever the issue order.
-    Dml {
-        statements: Vec<SpannerSql>,
-        mutations: Vec<Mutation>,
-    },
+    /// Never empty. The `Arc` lets a commit apply the writes without copying them or holding the
+    /// [`SharedTxn`] lock.
+    Dml(Arc<Writes>),
 }
 
 impl ManualTxn {
@@ -63,18 +68,7 @@ impl ManualTxn {
         match self {
             ManualTxn::Unset => None,
             ManualTxn::Read(_) => Some(TxnKind::Read),
-            ManualTxn::Dml { .. } => Some(TxnKind::Dml),
-        }
-    }
-
-    /// Whether a commit has anything to apply.
-    fn has_pending_work(&self) -> bool {
-        match self {
-            ManualTxn::Unset | ManualTxn::Read(_) => false,
-            ManualTxn::Dml {
-                statements,
-                mutations,
-            } => !statements.is_empty() || !mutations.is_empty(),
+            ManualTxn::Dml(_) => Some(TxnKind::Dml),
         }
     }
 }
@@ -166,92 +160,43 @@ impl TxnState {
         }
     }
 
-    /// Buffer DML for the next commit.
-    pub(crate) fn buffer_dml(&mut self, new: Vec<SpannerSql>) -> Result<()> {
+    /// Buffer DML and bulk-ingest mutations, which count as DML, for the next commit.
+    pub(crate) fn buffer(
+        &mut self,
+        statements: Vec<SpannerSql>,
+        mutations: Vec<Mutation>,
+    ) -> Result<()> {
         self.check_kind_allowed(TxnKind::Dml)?;
-        if new.is_empty() {
+        if statements.is_empty() && mutations.is_empty() {
             return Ok(());
         }
-        match &mut self.txn {
-            ManualTxn::Dml { statements, .. } => statements.extend(new),
-            txn => {
-                *txn = ManualTxn::Dml {
-                    statements: new,
-                    mutations: Vec::new(),
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Buffer a bulk-ingest mutation for the next commit. Ingest counts as DML.
-    pub(crate) fn buffer_mutation(&mut self, mutation: Mutation) -> Result<()> {
-        self.check_kind_allowed(TxnKind::Dml)?;
-        match &mut self.txn {
-            ManualTxn::Dml { mutations, .. } => mutations.push(mutation),
-            txn => {
-                *txn = ManualTxn::Dml {
-                    statements: Vec::new(),
-                    mutations: vec![mutation],
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// Switch to autocommit and take the manual transaction for the caller to commit.
-    ///
-    /// The buffer methods check the mode under the same lock, so the taken state is complete.
-    /// Flipping after the commit instead would strand DML buffered while it ran.
-    pub(super) fn enter_autocommit(&mut self) -> ManualTxn {
-        self.autocommit = true;
-        std::mem::take(&mut self.txn)
-    }
-
-    /// Undo [`Self::enter_autocommit`] after a failed commit, keeping the transaction replayable.
-    /// Nothing buffers in autocommit mode, so the current state is still `Unset`.
-    pub(super) fn restore_manual(&mut self, work: ManualTxn) {
-        self.autocommit = false;
-        debug_assert!(matches!(self.txn, ManualTxn::Unset));
-        self.txn = work;
-    }
-
-    /// Remove the `applied` work after a commit. Work buffered while the commit ran sits behind
-    /// it and stays pending; if nothing remains, the state resets and the next statement picks a
-    /// fresh kind.
-    pub(super) fn finish_commit(&mut self, applied: &ManualTxn) {
-        if let (
-            ManualTxn::Dml {
+        if let ManualTxn::Dml(writes) = &mut self.txn {
+            // Copies the writes only while a commit is applying them.
+            let writes = Arc::make_mut(writes);
+            writes.statements.extend(statements);
+            writes.mutations.extend(mutations);
+        } else {
+            self.txn = ManualTxn::Dml(Arc::new(Writes {
                 statements,
                 mutations,
-            },
-            ManualTxn::Dml {
-                statements: applied_statements,
-                mutations: applied_mutations,
-            },
-        ) = (&mut self.txn, applied)
-        {
-            statements.drain(..applied_statements.len());
-            mutations.drain(..applied_mutations.len());
+            }));
         }
-        if !self.txn.has_pending_work() {
+        Ok(())
+    }
+
+    /// Remove the `applied` writes after their commit. Writes buffered while it ran sit behind
+    /// them and stay pending; without any, the next statement picks a fresh kind.
+    pub(super) fn finish_commit(&mut self, applied: &Arc<Writes>) {
+        if let ManualTxn::Dml(writes) = &mut self.txn
+            && !Arc::ptr_eq(writes, applied)
+        {
+            let writes = Arc::make_mut(writes);
+            writes.statements.drain(..applied.statements.len());
+            writes.mutations.drain(..applied.mutations.len());
+        } else {
             self.txn = ManualTxn::Unset;
         }
     }
-}
-
-/// Enforce `adbc.connection.readonly` on commit, including the commit done by enabling
-/// autocommit. Only pending writes are rejected, so ending a query or empty transaction still
-/// works. The caller keeps the buffer, so clearing the flag and committing again applies it.
-pub(super) fn check_commit_writable(read_only: bool, work: &ManualTxn) -> Result<()> {
-    if read_only && work.has_pending_work() {
-        return Err(invalid_state(
-            "cannot commit buffered DML: the connection is read-only. The buffered work is kept \
-             and stays replayable: clear adbc.connection.readonly and commit again to apply it, \
-             or roll back to discard it.",
-        ));
-    }
-    Ok(())
 }
 
 /// A handle to a connection's transaction state, shared with its statements.

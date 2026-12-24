@@ -33,8 +33,8 @@ because the Google Cloud client can't keep a read/write transaction open between
   to 80,000 mutations, including index entries, and 100 MiB. Use autocommit for large loads.
 - `THEN RETURN` and partitioned DML need autocommit.
 
-Turning autocommit back on commits pending work. If that fails, the connection stays in manual
-mode.
+Turning autocommit back on commits pending work, and statements on other threads wait for that
+commit. If it fails, the connection stays in manual mode.
 
 ## DDL
 

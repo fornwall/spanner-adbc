@@ -33,7 +33,7 @@ impl SpannerStatement {
         {
             let mut txn = lock_txn(&self.txn);
             if !txn.autocommit() {
-                txn.buffer_dml(statements)?;
+                txn.buffer(statements, Vec::new())?;
                 return Ok(None);
             }
         }

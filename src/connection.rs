@@ -37,7 +37,7 @@ use crate::metadata::{
 };
 use exec::{isolation_to_adbc_string, parse_isolation_level};
 pub(crate) use exec::{run_batch_txn, runner_builder, write_mutations_txn};
-use txn::{ManualTxn, check_commit_writable};
+use txn::{ManualTxn, Writes};
 pub(crate) use txn::{SharedTxn, TxnKind, TxnState, lock_txn};
 
 /// An ADBC connection to a Spanner database.
@@ -104,26 +104,24 @@ impl SpannerConnection {
         crate::metadata::database_catalog(&self.database)
     }
 
-    /// Apply a manual transaction's buffered DML and mutations atomically. Read-only and empty
-    /// transactions have nothing to apply. On failure the caller keeps the buffer, so the commit
-    /// can be retried.
-    fn apply_manual_txn(&self, work: &ManualTxn) -> Result<()> {
-        check_commit_writable(self.config.is_read_only(), work)?;
-        let ManualTxn::Dml {
-            statements,
-            mutations,
-        } = work
-        else {
-            return Ok(());
-        };
-        self.cancel.begin_operation();
+    /// Apply a manual transaction's writes atomically. The caller keeps them buffered on failure
+    /// (e.g. ABORTED once the runner's retries run out), so a retried commit replays them and a
+    /// rollback can still discard them.
+    fn apply_writes(&self, writes: &Writes) -> Result<()> {
+        if self.config.is_read_only() {
+            return Err(invalid_state(
+                "cannot commit buffered DML: the connection is read-only. The buffered work is \
+                 kept and stays replayable: clear adbc.connection.readonly and commit again to \
+                 apply it, or roll back to discard it.",
+            ));
+        }
         run_batch_txn(
             &self.runtime,
             &self.client,
-            &self.cancel.current(),
+            &self.cancel.begin_operation(),
             &self.config,
-            statements,
-            mutations,
+            &writes.statements,
+            &writes.mutations,
             // Not the transaction's last request: Spanner applies the mutations at commit.
             false,
         )
@@ -139,25 +137,17 @@ impl Optionable for SpannerConnection {
         match &key {
             OptionConnection::AutoCommit => {
                 let enable = crate::options::bool_option(value, key.as_ref())?;
-                // Enabling autocommit commits the active manual transaction. `enter_autocommit`
-                // flips the mode and takes the state under one lock, so concurrent statements
-                // cannot strand work behind the flip. Like a failed `commit`, a failed apply keeps
-                // the work: `restore_manual` puts it back.
-                let pending = {
-                    let mut st = lock_txn(&self.txn);
-                    if enable && !st.autocommit {
-                        Some(st.enter_autocommit())
-                    } else {
-                        st.autocommit = enable;
-                        None
+                let mut st = lock_txn(&self.txn);
+                if enable {
+                    // Enabling autocommit commits the manual transaction. Statements on other
+                    // threads wait for the lock, so none commits ahead of the buffered writes or
+                    // runs in a mode that a failed commit doesn't switch to.
+                    if let ManualTxn::Dml(writes) = &st.txn {
+                        self.apply_writes(writes)?;
                     }
-                };
-                if let Some(work) = pending
-                    && let Err(e) = self.apply_manual_txn(&work)
-                {
-                    lock_txn(&self.txn).restore_manual(work);
-                    return Err(e);
+                    st.txn = ManualTxn::Unset;
                 }
+                st.autocommit = enable;
             }
             OptionConnection::ReadOnly => self.config.read_only.store(
                 crate::options::bool_option(value, key.as_ref())?,
@@ -390,20 +380,22 @@ impl Connection for SpannerConnection {
     }
 
     fn commit(&mut self) -> Result<()> {
-        // Apply a clone and clear the buffer only after success. After a failed apply (e.g.
-        // ABORTED once the runner's retries run out), a retried commit replays the work instead of
-        // reporting success with nothing written, and rollback can still discard it.
-        let work = {
-            let st = lock_txn(&self.txn);
+        let writes = {
+            let mut st = lock_txn(&self.txn);
             if st.autocommit {
                 return Err(invalid_state(
                     "commit invoked with autocommit enabled; no active transaction",
                 ));
             }
-            st.txn.clone()
+            let ManualTxn::Dml(writes) = &st.txn else {
+                st.txn = ManualTxn::Unset;
+                return Ok(());
+            };
+            writes.clone()
         };
-        self.apply_manual_txn(&work)?;
-        lock_txn(&self.txn).finish_commit(&work);
+        // Unlocked, so that statements on other threads can buffer more writes meanwhile.
+        self.apply_writes(&writes)?;
+        lock_txn(&self.txn).finish_commit(&writes);
         Ok(())
     }
 

@@ -13,7 +13,7 @@
 //! swallows unmet expectations, so tests count calls themselves.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use adbc_core::error::{Error, Result as AdbcResult, Status as AdbcStatus};
@@ -1825,6 +1825,70 @@ fn read_only_connection_rejects_the_commit_of_buffered_dml() {
 
     assert_eq!(dml_sqls(), [UPDATE]);
     assert_eq!(commits.lock().unwrap().len(), 1);
+}
+
+/// Enabling autocommit commits the pending work first. DML on another thread waits for that commit,
+/// then runs in autocommit mode, or joins the manual transaction if the commit was cancelled.
+/// Releasing a statement or reader doesn't wait.
+#[test]
+fn dml_waits_while_enabling_autocommit_commits_the_pending_work() {
+    const LATE: &str = "UPDATE MockTable SET c = 'late' WHERE TRUE";
+    for cancel in [false, true] {
+        let (arrived, commit_arrived) = mpsc::channel();
+        // Commits are answered once `answer` is dropped.
+        let (answer, answers) = mpsc::channel::<()>();
+        let mut mock = MockSpanner::new();
+        serve_queries(&mut mock, &["v1"]);
+        let batch_dml = serve_batch_dml(&mut mock);
+        serve_commits_with(&mut mock, move |_| {
+            arrived.send(()).unwrap();
+            let _ = answers.recv();
+            commit_ok()
+        });
+        let server = MockServer::serve(mock);
+        let batches = || {
+            let requests = batch_dml.lock().unwrap();
+            let sqls = |r: &v1::ExecuteBatchDmlRequest| {
+                r.statements.iter().map(|s| s.sql.clone()).collect()
+            };
+            requests.iter().map(sqls).collect::<Vec<Vec<String>>>()
+        };
+
+        let mut connection = server.connect();
+        let mut released = prepare(&mut connection, SELECT);
+        let reader = released.execute().unwrap();
+        disable_autocommit(&mut connection);
+        update(&mut connection, UPDATE);
+        let mut late = prepare(&mut connection, LATE);
+        let handle = connection.get_cancel_handle();
+        let (switched, late) = std::thread::scope(|scope| {
+            let switch =
+                scope.spawn(|| connection.set_option(OptionConnection::AutoCommit, true.into()));
+            commit_arrived.recv().unwrap();
+            let late = scope.spawn(move || late.execute_update());
+            std::thread::sleep(Duration::from_millis(100));
+            assert_eq!(batches(), [[UPDATE]], "the DML overtook the commit");
+            drop((reader, released));
+            if cancel {
+                handle.try_cancel().unwrap();
+            } else {
+                drop(answer);
+            }
+            (switch.join().unwrap(), late.join().unwrap())
+        });
+
+        let mode = connection.get_option_string(OptionConnection::AutoCommit);
+        if cancel {
+            assert_eq!(switched.unwrap_err().status, AdbcStatus::Cancelled);
+            assert_eq!((mode.unwrap().as_str(), late.unwrap()), ("false", None));
+            connection.commit().unwrap();
+            assert_eq!(batches(), [vec![UPDATE], vec![UPDATE, LATE]]);
+        } else {
+            switched.unwrap();
+            assert_eq!((mode.unwrap().as_str(), late.unwrap()), ("true", Some(1)));
+            assert_eq!(batches(), [[UPDATE], [LATE]]);
+        }
+    }
 }
 
 const READ_TIMESTAMP_RFC3339: &str = "2026-07-07T00:00:00Z";
