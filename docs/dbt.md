@@ -1,13 +1,12 @@
 # dbt
 
-There is no dbt adapter for Spanner that uses this driver. Installing the Python package or the
-shared library doesn't give dbt a `type: spanner` profile. This page records what an adapter
-built on the driver would have to handle.
+There is no dbt adapter for Spanner that uses this driver. This page records what one would have to
+handle.
 
 ## Where an adapter would live
 
 dbt 1 adapters are Python packages that implement dbt's adapter interface. One could use the
-driver through `spanner_adbc.dbapi`, but this repository doesn't provide one.
+driver through `spanner_adbc.dbapi`.
 
 dbt 2 ([dbt-labs/dbt][dbt], in Rust) reaches warehouses through ADBC drivers in its `dbt-adbc`
 crate. Its [`Backend`][backend] enum lists the supported databases, which don't include Spanner,
@@ -33,8 +32,8 @@ crates differ from dbt's.
 | Ingest supports all four modes; tables it creates get a hidden `rowid` key | Create keyed tables with DDL first, then ingest with `append`. |
 | Autocommit ingest commits in chunks | A seed isn't atomic; load it into a staging table and publish it afterwards. |
 
-See [transactions](transactions.md), the [ADBC interface](adbc.md), [options](options.md) and
-[known limitations](limitations.md) for the details.
+See [transactions](transactions.md), the [ADBC interface](adbc.md) and [options](options.md) for the
+details.
 
 ## Spanner SQL for materializations
 

@@ -85,7 +85,7 @@ method, the default on Linux before Python 3.14, connect in each worker; see
 [adc]: https://docs.cloud.google.com/docs/authentication/application-default-credentials
 [emulator]: https://docs.cloud.google.com/spanner/docs/emulator
 [auth]: https://github.com/fornwall/spanner-adbc/blob/main/README.md#authentication
-[fork]: https://github.com/fornwall/spanner-adbc/blob/main/docs/limitations.md#forked-processes
+[fork]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#adbc-support
 
 ## Options
 

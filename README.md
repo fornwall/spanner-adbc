@@ -42,17 +42,14 @@ and partitioned reads.
 ## Shared library
 
 Other ADBC clients load the driver as a shared library: `libspanner_adbc.so` on Linux,
-`libspanner_adbc.dylib` on macOS or `spanner_adbc.dll` on Windows. Its entrypoint is
-`AdbcSpannerInit`, with `AdbcDriverInit` as a fallback.
+`libspanner_adbc.dylib` on macOS or `spanner_adbc.dll` on Windows. The entrypoint is
+`AdbcSpannerInit`.
 
-Download it from a [release](https://github.com/fornwall/spanner-adbc/releases) or the
-[shared libraries workflow](https://github.com/fornwall/spanner-adbc/actions/workflows/libraries.yml),
-or build it with `cargo build --release --features strip-logging`, which writes it to
-`target/release/`. The `strip-logging` feature, which the release workflow also enables, compiles
-out dependency logging that a loaded library can't surface; without it, the library is larger but
-behaves the same. To load it by
-name (`driver="spanner"`), point the library paths in [spanner.toml](spanner.toml) at it and
-install the file as a [driver manifest](https://arrow.apache.org/adbc/current/format/driver_manifests.html).
+Download it from a [release](https://github.com/fornwall/spanner-adbc/releases), or build it into
+`target/release/` with `cargo build --release --features strip-logging`. The feature leaves out
+dependency logging, which a loaded library has no way to show. To load the driver by name
+(`driver="spanner"`), set the library paths in [spanner.toml](spanner.toml) and install the file as
+a [driver manifest](https://arrow.apache.org/adbc/current/format/driver_manifests.html).
 
 ## Connecting
 
@@ -64,96 +61,56 @@ The database option `uri` selects the database and backend:
 | Emulator | `spanner://localhost:9010/projects/<p>/instances/<i>/databases/<d>?spanner.emulator=true` |
 | Spanner Omni | `spanner://localhost:15000/projects/default/instances/default/databases/<d>?spanner.instance_type=omni` |
 
-A `host:port` authority sets `spanner.endpoint` and connects over plaintext. For TLS, set
-`spanner.endpoint` to an `https://` URL instead. If `SPANNER_EMULATOR_HOST` is set, every form
-connects to that emulator instead. See [connection URIs](docs/options.md#connection-uris).
+A `host:port` in the URI connects over plaintext. For TLS, set `spanner.endpoint` to an `https://` URL
+instead. If the `SPANNER_EMULATOR_HOST` environment variable is set, every connection goes to that
+emulator.
 
-Other options can be set on the database, connection or statement. Driver options start with
-`spanner.` and standard ADBC options with `adbc.`. The [option reference](docs/options.md) lists
-every option with its type and default.
+The [option reference](docs/options.md) lists the options for databases, connections and statements.
 
 ### Authentication
 
 Cloud Spanner connections use [Application Default Credentials](https://docs.cloud.google.com/docs/authentication/application-default-credentials)
-(ADC). For local development, create ADC with:
+(ADC). For local development, create them with:
 
 ```sh
 gcloud auth application-default login
 ```
 
-`gcloud auth login` sets up the CLI's credentials separately. On Google Cloud, ADC can use the
-service account attached to the compute resource. Outside Google Cloud, point
-`GOOGLE_APPLICATION_CREDENTIALS` at a Workload Identity Federation configuration or another
-supported credential JSON file. These database options select credentials explicitly:
+The `spanner.auth.*` options select a credential JSON file or string, an access token or a service
+account to impersonate instead; see [authentication](docs/options.md#authentication).
 
-| Option | Credentials |
-| --- | --- |
-| `spanner.auth.keyfile` | A service account, authorized user, impersonated service account or external account JSON file |
-| `spanner.auth.keyfile_json` | The same JSON, as a string |
-| `spanner.auth.access_token` | A bearer token, sent as is and never refreshed |
-| `spanner.auth.impersonate.target_principal` | A service account to impersonate, with the keyfile or ADC as base credentials |
-
-ADC, keyfile and impersonated credentials refresh their tokens automatically. A static access
-token must be replaced by the caller when it expires. Impersonation requires the source identity
-to have `iam.serviceAccounts.getAccessToken` on the target, for example through
-`roles/iam.serviceAccountTokenCreator`, and the target needs access to the
-Spanner database. See [authentication details](docs/options.md#authentication) for federation,
-delegation and token lifetimes.
-
-`spanner.auth.quota_project` sets the project billed for quota. URIs are often logged, so the
-driver rejects `keyfile_json` and `access_token` as URI query parameters.
-
-The emulator connects without credentials and rejects credential options. Omni and plaintext
-endpoints (any scheme but `https://`) ignore ADC and only send credentials you set explicitly,
-which a plaintext endpoint sends unencrypted. See [anonymous connections](docs/options.md#anonymous-connections).
+The emulator connects without credentials. So do Omni and plaintext endpoints, unless you set
+credentials explicitly, which a plaintext endpoint sends unencrypted; see
+[anonymous connections](docs/options.md#anonymous-connections).
 
 ## Features
 
-- Streaming queries, returned in Arrow batches of up to 8192 rows and prefetched in the
-  background. See [execution](docs/adbc.md#execution).
-- DML and DDL, including `;`-separated batches of one kind. DML batches are atomic, and
-  autocommit DML supports `THEN RETURN`.
-- Parameter binding from Arrow data to GoogleSQL `@name` parameters, by position or by name.
-  See [parameters](docs/adbc.md#parameters-and-ingest).
-- Bulk ingest in all four ADBC modes.
-- Manual transactions. See [transactions](docs/transactions.md#adbc-transactions).
-- Partitioned queries, optionally on [Data Boost](https://docs.cloud.google.com/spanner/docs/databoost/databoost-overview)
-  (Cloud Spanner only).
-- Result and parameter schemas from the query plan, without running the query.
-- Metadata through `get_objects()`, `get_table_schema()`, `get_statistics()` and the other ADBC
-  metadata calls. See [metadata](docs/adbc.md#metadata-and-planning).
-- Cancellation of running calls and result fetches, and per-operation timeouts.
-- Spanner-specific options such as stale reads, isolation level, request priority and tags,
-  directed reads, retries, partitioned DML and BatchWrite ingest.
-- Change streams through ordinary SQL: DDL to create them and `READ_<stream>` queries to read
-  them.
-
-[ADBC support](docs/adbc.md#adbc-support) lists the supported ADBC versions and features.
+- Queries that stream Arrow batches, with later batches fetched in the background.
+- DML and DDL, alone or in `;`-separated batches, and DML with `THEN RETURN`.
+- [Parameters](docs/adbc.md#parameters) bound from Arrow data, by position or by name.
+- [Bulk ingest](docs/adbc.md#bulk-ingest) in all four ADBC modes.
+- [Manual transactions](docs/transactions.md#manual-transactions) and isolation levels.
+- [Partitioned queries](docs/adbc.md#partitioned-queries), optionally on Data Boost.
+- [Metadata](docs/adbc.md#metadata), statistics, and the schemas of results and parameters without
+  running the query.
+- Cancellation, timeouts and retry limits.
+- Stale and directed reads, request priorities and tags, partitioned DML and BatchWrite through
+  [options](docs/options.md).
+- Change streams through SQL: DDL creates them and `READ_<stream>` queries read them.
 
 ## Limitations
 
-- A manual transaction either runs queries or buffers writes until commit. It can't mix the
-  two, so there is no read-your-writes.
-- DDL runs immediately, even inside a manual transaction, and rollback can't undo it. A
-  multi-statement DDL batch is not atomic: if it fails partway, earlier statements can stay applied.
-- A batch can't mix queries, DML and DDL. `THEN RETURN` needs autocommit and a single statement.
-- Large autocommit ingests commit in chunks, so a failed ingest can leave rows behind.
-  BatchWrite ingest can partially succeed even within a chunk. A manual transaction commits all
-  its writes at once, so it is capped at Spanner's 80,000 mutations per commit.
-- `bind_stream()` reads all input into memory before executing. For large loads, ingest
-  bounded batches with separate calls in append mode.
-- Tables created by ingest get Spanner's
-  [hidden `rowid`](https://docs.cloud.google.com/spanner/docs/primary-key-default-value#tables-without-primary-keys)
-  as primary key. To choose the key, create the table yourself and ingest in `append` mode.
-- Partition descriptors contain the SQL and session and transaction IDs. They are not
-  authenticated and run with the reading connection's credentials, so only accept them from
-  trusted sources.
-- The catalog is the connected database's ID and can't be changed. The current schema is always
-  `""`, so use qualified names for named schemas.
-- Substrait plans, incremental partitioning and temporary ingest tables are not supported.
-
-[Known limitations](docs/limitations.md) describes restrictions of the pinned Google Cloud
-client.
+- A manual transaction either runs queries or buffers writes until commit, so queries can't see
+  pending writes. See [transactions](docs/transactions.md#manual-transactions).
+- DDL runs immediately, even in a manual transaction, and can't be rolled back.
+- A large autocommit ingest commits in chunks, so a failed one can leave rows behind. See
+  [bulk ingest](docs/adbc.md#bulk-ingest).
+- `bind_stream()` reads all of its input into memory.
+- Tables created by ingest have a hidden primary key. To choose the key, create the table yourself.
+- Partition descriptors aren't authenticated, so only accept them from trusted sources. See
+  [partitioned queries](docs/adbc.md#partitioned-queries).
+- The current catalog and schema can't be changed. Use qualified names for named schemas.
+- Substrait plans, incremental partitioning and temporary ingest tables aren't supported.
 
 ## Type mapping
 
@@ -169,29 +126,24 @@ client.
 | `STRING` / `UUID` / `INTERVAL` | `Utf8` |
 | `JSON` | `Utf8` with the [`arrow.json`](https://arrow.apache.org/docs/format/CanonicalExtensions.html#json) extension |
 | `ARRAY<T>` | `List<T>` |
-| `STRUCT<...>` | `Struct<...>` |
-| `ENUM` | `Int64` ordinal |
-| `PROTO` | `Binary` serialized bytes |
+| `STRUCT<...>` | `Struct<...>`, keeping duplicate and empty field names |
+| `ENUM` | `Int64` ordinal; `CAST(... AS STRING)` returns the name |
+| `PROTO` | `Binary` serialized bytes; `CAST(... AS STRING)` returns text |
 
-Nanosecond timestamps only cover the years 1677 to 2262, and reading a value outside that range
-fails. Set `spanner.max_timestamp_precision=microseconds` to read Spanner's full range (years 1
-to 9999) at microsecond precision. See [timestamp precision](docs/options.md#timestamp-precision).
-
-Binding and ingest accept most Arrow types and widen narrow ones. Some Spanner types, such as
-`JSON`, `UUID` and `ENUM`, need a cast or an extension type on the parameter. See
-[bound types](docs/adbc.md#bound-types).
+Reading a timestamp outside the years 1677 to 2262 fails unless
+[`spanner.max_timestamp_precision`](docs/options.md#timestamp-precision) is `microseconds`.
+[Bound types](docs/adbc.md#bound-types) lists what parameters and ingest accept.
 
 ## Rust
 
-The crate isn't on crates.io because it depends on a git revision of the Google Cloud crates.
-To use it, add it as a git dependency and use the same `adbc_core` release as this repository's
-[Cargo.toml](Cargo.toml). ADBC and Arrow come from crates.io.
-[Dependency pins](CONTRIBUTING.md#dependency-pins) explains why the pin exists.
-Leave the `strip-logging` feature off, since Cargo would apply it to
-every crate in your build and silence their logging.
+The crate isn't on crates.io, because it depends on
+[a git revision of the Google Cloud crates](CONTRIBUTING.md#dependency-pins). Add it as a git
+dependency, with the `adbc_core` release from [Cargo.toml](Cargo.toml). Leave the `strip-logging`
+feature off: Cargo would apply it to every crate in your build.
 
-The ADBC Rust traits are synchronous. From async code, call the driver inside
-`tokio::task::spawn_blocking`; see [synchronous calls from Tokio](docs/limitations.md#synchronous-calls-from-tokio).
+The ADBC traits are synchronous. From async code, use the driver, including reading its results,
+inside `tokio::task::spawn_blocking` or on a dedicated thread. A direct call blocks its worker
+thread on a multi-thread runtime and panics on a current-thread one.
 
 ## Contributing
 

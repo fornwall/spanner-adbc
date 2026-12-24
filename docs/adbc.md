@@ -1,20 +1,11 @@
 # ADBC interface
 
-How `spanner-adbc` maps the [ADBC API](https://arrow.apache.org/adbc/current/format/specification.html)
-onto Spanner. See the [README](../README.md) for usage, [options](options.md) for configuration
-and [transactions](transactions.md) for transaction rules.
+How the driver maps [ADBC](https://arrow.apache.org/adbc/current/format/specification.html) onto
+Spanner. [Options](options.md) and [transactions](transactions.md) have their own pages.
 
 ## ADBC support
 
-The driver implements ADBC API 1.1.0, as defined by the `adbc.h` of the arrow-adbc release
-in [Cargo.toml](../Cargo.toml). `AdbcSpannerInit` and the fallback `AdbcDriverInit` fill
-in a 1.0.0 or 1.1.0 driver table and return `NOT_IMPLEMENTED` for any other version, so a driver
-manager can retry with an older one. `get_info` reports `DriverAdbcVersion` as 1.1.0
-(`1001000`).
-
-Every entry of the driver table is set, including the 1.1.0 additions: typed option getters and
-setters, cancellation, `ExecuteSchema`, statistics and error details. These parts of the
-specification are not supported:
+The driver implements ADBC 1.1.0 and accepts 1.0.0 callers. These parts are not supported:
 
 | Feature | Behavior |
 | --- | --- |
@@ -23,196 +14,117 @@ specification are not supported:
 | Progress reporting | `adbc.statement.exec.progress` and `adbc.statement.exec.max_progress` return `NotFound`. |
 | Temporary ingest tables | `adbc.ingest.temporary=true` returns `NotImplemented`. |
 | Changing the current catalog or schema | Only the current values are accepted; see [catalogs](#catalogs). |
-| `username` and `password` | Return `NotImplemented`; use the [authentication options](options.md#database-options). |
+| `username` and `password` | Return `NotImplemented`; see [authentication](options.md#authentication). |
 
-The driver also supports `adbc.statement.bind_by_name`, which the Python DBAPI sets when
-parameters are passed as a mapping.
-
-## Objects and loading
-
-| Object | Responsibility | Source |
-| --- | --- | --- |
-| `SpannerDriver` | Owns the Tokio runtime shared by its databases, connections and statements. | [driver.rs](../src/driver.rs) |
-| `SpannerDatabase` | Stores endpoint, database and credential options; lazily caches the client stack. | [driver.rs](../src/driver.rs) |
-| `SpannerConnection` | Owns transaction state and metadata operations. Connections from one database share its client stack. | [connection.rs](../src/connection.rs) |
-| `SpannerStatement` | Configures SQL or bulk ingest, binds data and executes work. | [statement.rs](../src/statement.rs) |
-
-Rust callers start with `SpannerDriver::try_new()`. The ADBC methods are synchronous; for async
-callers, see [synchronous calls from Tokio](limitations.md#synchronous-calls-from-tokio).
-
-Other languages load the shared library through an ADBC driver manager. The C ABI shares one
-driver and runtime across the process, and once a driver is initialized the library stays loaded
-until the process exits, so its runtime threads and open streams never outlive its code. It lives
-in [src/ffi/](../src/ffi), which holds all of the crate's `unsafe` code; building with
-`--no-default-features` leaves it out.
-
-```python
-import adbc_driver_manager
-
-db = adbc_driver_manager.AdbcDatabase(
-    driver="/path/to/libspanner_adbc.so",
-    entrypoint="AdbcSpannerInit",
-    uri="spanner:///projects/p/instances/i/databases/d",
-)
-```
-
-The [Python package](../python/README.md) bundles the library and adds a DBAPI interface.
-
-A database does no network I/O until its first connection, which builds the credentials,
-channels and multiplexed session. Later connections reuse them until a
-[database option](options.md#database-options) changes.
+A process that loads the shared library runs one driver and keeps the library loaded until it
+exits. After a `fork()`, databases, connections and statements from the parent fail with
+`InvalidState` in the child; create a new database there.
 
 ## Execution
 
-```rust
-let mut statement = connection.new_statement()?;
-statement.set_sql_query("SELECT SingerId, FirstName FROM Singers")?;
-for batch in statement.execute()? {
-    println!("{} rows", batch?.num_rows());
-}
-```
-
-Queries return a streaming `RecordBatchReader`. Execution fetches the first chunk to learn the
-schema, and a background task prefetches later chunks as the reader advances. Each chunk stops
-at `spanner.rows_per_batch` rows (default 8192) or roughly 32 MiB of decoded Spanner data,
-whichever comes first. This is a memory estimate: a single large row can exceed it, and Arrow
-conversion allocates additional memory.
-
-Both execution methods accept queries, DML, DDL and bulk ingest:
+`execute()` and `execute_update()` both accept any statement:
 
 | Work | `execute()` | `execute_update()` |
 | --- | --- | --- |
-| Query | Arrow result stream | Drains and discards rows; returns `None`. |
+| Query | Arrow result stream | Discards the rows; returns `None`. |
 | Plain DML | Empty result stream | Affected-row count in autocommit; `None` when buffered. |
-| DML with `THEN RETURN` | Returned rows, materialized before commit completes | Discards returned rows; returns the affected-row count. |
+| DML with `THEN RETURN` | Returned rows, read into memory before the commit | Discards the rows; returns the affected-row count. |
 | DDL | Empty result stream | `None` |
 | Bulk ingest | Empty result stream | Ingested-row count in autocommit; `None` when buffered. |
 
-Through the C ABI, `AdbcStatementExecuteQuery` sets `rows_affected` to the `execute_update()`
-count, or -1 for `None`, whether or not the caller requests a result stream. The Python DBAPI
-requests one for every `execute`, so `cursor.rowcount` reports DML counts too.
+In C, `AdbcStatementExecuteQuery` reports the same count with or without a result stream, and -1
+for `None`.
 
-[sql.rs](../src/sql.rs) classifies SQL by its first keyword and splits `;`-separated batches. A
-DML batch must contain only DML and runs atomically through `ExecuteBatchDml`. A DDL batch must
-contain only DDL and goes through the Database Admin API. DML with `THEN RETURN` needs autocommit
-and can't be part of a batch. Autocommit is the default; see
-[transactions](transactions.md#adbc-transactions) for manual mode.
+A query's `execute()` returns once the first batch has arrived, and later batches are fetched in
+the background. A `;`-separated batch must be all DML, which runs atomically, or all DDL. DML with
+`THEN RETURN` must be the only statement and needs autocommit.
 
-### Result types
+`prepare()` doesn't contact Spanner, so errors in the SQL appear at execution.
 
-The [README](../README.md#type-mapping) has the type table. In addition:
+Cancelling stops the current call and the fetching of its results. A commit or schema change that
+was under way may still be applied.
 
-- SQL `NULL` becomes an Arrow null. A malformed non-null value is an error.
-- Struct fields are matched by position, so duplicate and empty field names survive.
-- JSON fields carry the `arrow.json` extension, including JSON elements of arrays.
-- Timestamps are nanoseconds by default, which limits their range. See
-  [timestamp precision](options.md#timestamp-precision).
+## Parameters
 
-## Parameters and ingest
-
-`bind` takes an Arrow batch. `bind_stream` takes a reader but collects all of its batches in
-memory before executing; for large loads, ingest bounded batches in separate autocommit calls
-in append mode. An execution consumes the bound data, so bind again before the next one.
-
-SQL parameters are bound positionally by default: the first column binds to the first distinct
-`@name` parameter in the SQL, and so on. With `adbc.statement.bind_by_name=true`, column names
-are matched to parameter names instead, case-insensitively as in Spanner. GoogleSQL has no `?`
-placeholders. Binding several rows runs the statement once per row, and a query's runs share one
-snapshot.
-
-For ingest, `adbc.ingest.target_table` selects the table and `adbc.ingest.mode` decides whether
-to create or replace it. Each row becomes an insert mutation. Autocommit ingest commits in
-chunks, so a large ingest is not atomic; in a manual transaction all mutations wait for one
-commit. The driver converts every bound value first and rejects nulls in non-nullable fields, so
-a bad value fails before any DDL runs or any chunk commits. In manual mode, `append` and
-`create_append` check the table and its columns before buffering, so a missing table returns
-`NotFound` and an unknown column `AlreadyExists` at execution rather than at commit.
-
-Creating or replacing the table is DDL and happens immediately, even in manual mode. Its columns
-come from the Arrow schema, with non-nullable fields as `NOT NULL` columns. The table declares no
-primary key, so Spanner adds a
-[hidden row ID](https://docs.cloud.google.com/spanner/docs/primary-key-default-value#tables-without-primary-keys).
-To choose the key, create the table yourself and ingest in `append` mode.
-
-The driver checks table, schema and column names before sending anything. It rejects names
-containing a backtick, a backslash or a control character, because Spanner's DDL parser doesn't
-honour escapes inside backtick-quoted identifiers.
-
-Setting SQL clears the ingest target table, schema and catalog, and setting a target table clears
-the SQL. `prepare()` only checks that one of them is set; Spanner plans the SQL when it runs.
+Parameters use the GoogleSQL `@name` syntax; there are no `?` placeholders. The first bound column
+goes to the first distinct parameter in the SQL, and so on. With `adbc.statement.bind_by_name=true`,
+columns go to the parameters with their names instead, ignoring case. Several rows run the statement
+once per row. Each execution consumes the bound data.
 
 ### Bound types
 
-Parameters and ingested columns keep their Arrow type:
-
 - `UInt8`, `UInt16` and `UInt32` widen to `INT64`, and `Float16` to `FLOAT32`. `FixedSizeBinary`
-  maps to `BYTES`. Dictionary-encoded columns and list elements, such as Polars categoricals,
-  bind as their values. `LargeList` and `FixedSizeList`, such as embedding vectors, bind as
-  `ARRAY` like `List`.
-- `UInt64`, structs and nested lists are not supported.
-- `Null` and `List(Null)` parameters bind untyped and take their type from the SQL, such as an
-  insert into an `ARRAY` column, `IN UNNEST(@p)` or `CAST(@p AS ARRAY<STRING>)`. Where the SQL
-  gives none, Spanner assumes `INT64`, so cast the parameter or pass a typed Arrow array.
-- `Date64` values must be whole days (multiples of 86,400,000 ms). Use an Arrow timestamp to keep
-  a time of day.
-- `Decimal128` values of any scale keep their value (`99` at scale `-2` is `9900`), and read back
-  with scale 9. A value with more than 29 integer digits, or a nonzero digit past the ninth
-  fractional one, fails with `InvalidArguments` instead of being rounded.
-- Timestamps of any unit keep their precision, and a timestamp without a time zone is taken as
-  UTC. `spanner.max_timestamp_precision` only affects reads.
-- Strings tagged with the `arrow.json` extension bind and ingest as `JSON`. For an untagged
-  string, write `PARSE_JSON(@p)` in the SQL.
-- `ENUM`, `PROTO`, `INTERVAL` and `UUID` have no Arrow extension type, so parameters bind as their
-  storage type (`Int64`, `Binary` or `Utf8`). Cast them to the intended SQL type. Ingest creates
-  columns with the storage type.
+  maps to `BYTES`. Dictionaries, such as Polars categoricals, bind as their values. `LargeList` and
+  `FixedSizeList`, such as embedding vectors, bind as `ARRAY` like `List`.
+- `Null` and `List(Null)` take their type from the SQL, such as an insert into an `ARRAY` column,
+  `IN UNNEST(@p)` or `CAST(@p AS ARRAY<STRING>)`. Where the SQL gives none, Spanner assumes `INT64`.
+- `Date64` values must be whole days. Use a timestamp to keep a time of day.
+- `Decimal128` of any scale binds as `NUMERIC`. A value that needs more than 29 integer or 9
+  fractional digits fails with `InvalidArguments` instead of being rounded.
+- Timestamps of any unit keep their precision. Without a time zone they are taken as UTC.
+- Strings with the `arrow.json` extension bind as `JSON`. For other strings, write
+  `PARSE_JSON(@p)` in the SQL.
+- `ENUM`, `PROTO`, `INTERVAL` and `UUID` have no Arrow type of their own. Bind an `Int64`, `Binary`
+  or `Utf8` and cast it in the SQL.
+- Other types, such as `UInt64`, `Decimal256`, times, durations, structs and nested lists, are
+  rejected.
 
-To read `ENUM` or `PROTO` values as text, use `CAST(col AS STRING)`; otherwise decode the proto
-bytes with your own descriptors.
+## Bulk ingest
 
-## Metadata and planning
+Set `adbc.ingest.target_table`, pick an [`adbc.ingest.mode`](options.md#statement-only-options) and
+bind the rows. Columns are matched by name and accept the [bound types](#bound-types).
+
+- In autocommit mode, rows commit in chunks of at most 20,000 values and about 4 MiB, or less when
+  indexes push a chunk over Spanner's mutation limit. An ingest that fits in one chunk is atomic.
+  When a later chunk fails, the earlier ones stay committed, and the error says how many rows that
+  is.
+- In a [manual transaction](transactions.md#manual-transactions), all rows wait for one commit.
+- `bind_stream` reads its whole input into memory, so split a larger load into several ingests in
+  `append` mode.
+- All values are checked before the table is created or replaced and before any row is written.
+- A created table has the columns of the Arrow schema, `NOT NULL` for non-nullable fields, and
+  Spanner's [hidden `rowid`](https://docs.cloud.google.com/spanner/docs/primary-key-default-value#tables-without-primary-keys)
+  as primary key. To choose the key, create the table yourself and use `append`.
+- A missing table returns `NotFound`. A table that already exists in `create` mode, or that
+  doesn't match the bound columns, returns `AlreadyExists`.
+- Table, schema and column names can't contain a backtick, backslash or control character.
+
+## Metadata
 
 | Method | Result |
 | --- | --- |
-| `get_info` | Driver and vendor metadata. Codes without a value, such as the vendor version, are null; unknown codes are omitted. |
-| `get_objects` | Catalogs, schemas, tables, columns and constraints from `INFORMATION_SCHEMA`, without the checks Spanner lists for NOT NULL columns. The `xdbc_*` column fields carry the Spanner type, nullability, `DEFAULT` expression and whether the column is generated or an identity column. |
-| `get_table_schema` | A table's columns as Arrow fields, non-nullable for `NOT NULL` columns. A missing table returns `NotFound`. |
+| `get_info` | Driver and vendor metadata. The vendor version is null: Spanner reports none. |
+| `get_objects` | Catalogs, schemas, tables, columns and constraints. The `xdbc_*` fields carry a column's Spanner type, nullability, `DEFAULT` expression and whether it is generated or an identity column. |
+| `get_table_schema` | A table's columns, non-nullable for `NOT NULL` ones. A missing table returns `NotFound`. |
 | `get_table_types` | `BASE TABLE`, `SYNONYM` and `VIEW`. |
-| `get_statistics` | Exact row, distinct and null counts from one aggregate scan per table, even when approximate statistics are requested. |
-| `get_statistic_names` | An empty, typed result: the driver defines no statistics of its own. |
-| `get_parameter_schema` | The SQL's parameters in order, typed by their bound columns or else a best-effort PLAN probe. Unresolved types are Arrow `Null`. |
-| `execute_schema` | The result schema from a PLAN probe. DML and DDL are rejected. |
+| `get_statistics` | Exact row, distinct and null counts. Scans each matching table in full, even when approximate statistics are requested. |
+| `get_parameter_schema` | The SQL's parameters in order, with the types of the bound columns or those Spanner infers. Unknown types are `Null`. |
+| `execute_schema` | A query's result schema, without running it. |
 
 ### Catalogs
 
-The catalog is the database ID, `<d>` in `projects/<p>/instances/<i>/databases/<d>`. Metadata
-results, `adbc.connection.catalog` and foreign-key references all use this name. Catalog filters
-must match it, and an empty catalog filter matches nothing. `get_table_schema` and the ingest
-catalog option take an exact name; `get_objects` and `get_statistics` accept patterns.
+The only catalog is the database ID, `<d>` in `projects/<p>/instances/<i>/databases/<d>`. The
+current schema is always `""`, the default schema, so use qualified names for tables in named
+schemas. Setting either to another value returns `NotImplemented`.
 
-`adbc.connection.db_schema` is `""`. Named schemas work through qualified names and appear in
-metadata, but you can't select one as the current schema. Setting either option to another value
-returns `NotImplemented`.
+## Partitioned queries
 
-## Partitioning and cancellation
+`execute_partitions` splits a query into descriptors, and `read_partition` runs one of them, on any
+connection to the database. Spanner only partitions [some queries](https://docs.cloud.google.com/spanner/docs/reads#read_data_in_parallel),
+and picks the size and number of partitions.
 
-`execute_partitions` returns descriptors for a root-partitionable query, and `read_partition`
-runs one and streams its rows. Partitioning accepts at most one row of bound parameters and
-always uses its own batch read-only transaction. `read_partition` takes the timestamp precision,
-retry settings and query and fetch timeouts from the reading connection, so match its precision
-to the producing statement's.
-
-Descriptors contain the SQL and the session and transaction IDs, and are not authenticated.
-Only accept them from trusted sources.
-
-Cancelling interrupts the handle's current blocking call and stays in effect for that
-operation, including later result fetches. The next operation starts uncancelled. Cancelling an
-idle handle succeeds; the driver doesn't track whether an operation is running. It only stops the
-wait for a commit or schema change, which may still be applied.
+- Descriptors contain the SQL and aren't authenticated, and they run with the reading connection's
+  credentials. Only accept them from trusted sources.
+- The partitions share a snapshot of their own, even in a manual query transaction. In a manual
+  write transaction, partitioning fails.
+- At most one row of parameters can be bound.
+- The reading connection's timeouts, retry settings and `spanner.max_timestamp_precision` apply. Use
+  the same precision on both sides, so that the schemas match.
 
 ## Errors
 
-[error.rs](../src/error.rs) maps each gRPC status code to an ADBC status, and the message
-starts with the code, as in `Spanner error: NOT_FOUND: Table not found: Singers`.
+Messages start with the gRPC code, as in `Spanner error: NOT_FOUND: Table not found: Singers`. The
+code decides the ADBC status:
 
 | gRPC code | ADBC status |
 | --- | --- |
@@ -230,18 +142,11 @@ starts with the code, as in `Spanner error: NOT_FOUND: Table not found: Singers`
 | `UNKNOWN` | `Unknown` |
 | `INTERNAL` | `Internal` |
 
-Errors without a gRPC status become `Unauthenticated` for credential failures, `Timeout` for
-client deadlines, `IO` for connection and transport failures and `Internal` otherwise.
+Constraint violations are `Integrity`, whatever their code: duplicate keys, and NOT NULL, foreign
+key, CHECK and missing parent row errors, which the driver recognizes by message. Errors without a
+gRPC code are `Unauthenticated` for credentials, `Timeout` for the driver's deadlines, `IO` for lost
+connections and otherwise `Internal`.
 
-Constraint violations become `Integrity`, which Python raises as `IntegrityError`. Spanner reports
-a duplicate primary or unique index key as `ALREADY_EXISTS`. NOT NULL, foreign key, CHECK and
-missing parent row violations share their codes with unrelated errors, so the driver recognizes
-them by message. Bulk ingest returns `AlreadyExists` only for a table that exists or doesn't match
-the bound schema, as ADBC requires.
-
-Rust callers and callers with a 1.0.0 `AdbcError` get the numeric gRPC code in `vendor_code`. A
-1.1.0 `AdbcError` keeps `vendor_code` at `ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA`, so those callers
-get the code as the error detail `spanner.vendor_code`, a decimal string. Each
-`google.rpc.Status` detail, such as `ErrorInfo` or `RetryInfo`, becomes an error detail keyed by
-its lowercased type name (for example `google.rpc.retryinfo`) with its ProtoJSON encoding as the
-value.
+The numeric gRPC code is the error's `vendor_code` in Rust and for ADBC 1.0.0 callers, and the error
+detail `spanner.vendor_code` for 1.1.0 callers. `google.rpc.Status` details, such as `RetryInfo`,
+become error details named by their lowercased type (`google.rpc.retryinfo`) with ProtoJSON values.

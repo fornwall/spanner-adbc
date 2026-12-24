@@ -33,7 +33,7 @@
 //! The ADBC traits are synchronous, and each call blocks on the driver's own Tokio runtime. From
 //! async code, call the driver inside `tokio::task::spawn_blocking` or on another thread; a call
 //! on a current-thread runtime's own thread panics. See
-//! [synchronous calls from Tokio](https://github.com/fornwall/spanner-adbc/blob/main/docs/limitations.md#synchronous-calls-from-tokio).
+//! [synchronous calls from Tokio](https://github.com/fornwall/spanner-adbc/blob/main/README.md#rust).
 //!
 //! ## Example
 //!
