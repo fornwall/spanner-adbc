@@ -58,7 +58,7 @@ network IP on port 9010.
 
 ### Omni
 
-`scripts/with-omni.sh` needs Docker and GNU `timeout`. It runs Omni `2026.r6.2` (set
+`scripts/with-omni.sh` needs Docker and GNU `timeout`. It runs Omni `2026.r6.3` (set
 `SPANNER_OMNI_IMAGE` to test another [release](https://docs.cloud.google.com/spanner-omni/download)),
 publishes ports 15000 to 15025 on localhost, creates `default/default/adbc-test` and removes the
 container and its storage on exit.

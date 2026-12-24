@@ -161,7 +161,7 @@ jobs:
             -v "$PWD":/work -w /work \
             -e CARGO_TARGET_DIR=/work/target \
             -e RUSTFLAGS="-C target-feature=-crt-static" \
-            rust@sha256:68c96a48cf7f805dc474b7f73379b03b79753d9894bf35d2fbdfa5c59b06e8b0 \
+            rust@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 \
             sh -euc '
               apk add --no-cache build-base cmake perl git
               cargo build --release --features strip-logging
@@ -329,7 +329,7 @@ jobs:
 
       - name: Publish release assets
         # SHA-pinned because this action publishes release assets with contents: write.
-        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
+        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
         with:
           files: dist/*
           generate_release_notes: true
