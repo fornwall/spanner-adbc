@@ -1,6 +1,6 @@
 //! DML execution: manual-transaction buffering, autocommit, `THEN RETURN` and partitioned DML.
 
-use adbc_core::error::{Error, Result};
+use adbc_core::error::{Error, Result, Status};
 use google_cloud_spanner::statement::Statement as SpannerSql;
 use google_cloud_spanner::transaction::{BeginTransactionOption, ReadWriteTransaction};
 
@@ -168,6 +168,7 @@ impl SpannerStatement {
                 .await
                 .map_err(from_spanner)
         })
+        .map_err(note_partitioned_dml_failure)
     }
 }
 
@@ -185,4 +186,22 @@ fn note_dml_failure(error: Error) -> Error {
         return error;
     };
     annotate(error, |message| format!("{message} ({note})"))
+}
+
+/// Spanner stops partitioned DML at the first error but keeps the partitions that already
+/// committed, so warn about them unless the status means it refused to run the statement.
+fn note_partitioned_dml_failure(error: Error) -> Error {
+    match error.status {
+        Status::InvalidArguments
+        | Status::NotFound
+        | Status::NotImplemented
+        | Status::Unauthenticated
+        | Status::Unauthorized => error,
+        _ => annotate(error, |message| {
+            format!(
+                "{message} (some partitions may already have committed, so executing it again \
+                 could apply it to their rows twice)"
+            )
+        }),
+    }
 }

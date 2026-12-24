@@ -635,6 +635,34 @@ fn bound_dml_returning_and_partitioned_preserve_parameters() {
     assert_eq!(requests.lock().unwrap().len(), 2);
 }
 
+/// Spanner stops at an error but keeps the partitions that already committed, so the error says so
+/// unless Spanner refused to run the statement.
+#[test]
+fn failed_partitioned_dml_says_partitions_may_have_committed() {
+    for (code, may_have_run) in [
+        // A unique index violation, found while running.
+        (tonic::Code::AlreadyExists, true),
+        (tonic::Code::Internal, true),
+        (tonic::Code::InvalidArgument, false),
+        (tonic::Code::PermissionDenied, false),
+    ] {
+        let mut mock = MockSpanner::new();
+        serve_begin_transaction(&mut mock);
+        mock.expect_execute_streaming_sql()
+            .returning(move |_| Err(tonic::Status::new(code, "mock failure")));
+        let server = MockServer::serve(mock);
+        let mut statement = prepare(&mut server.connect(), UPDATE);
+        configure(&mut statement, &[(OPTION_DML_PARTITIONED, "true")]);
+        let error = statement.execute_update().unwrap_err();
+        assert_eq!(error.vendor_code, code as i32, "{error}");
+        assert_eq!(
+            error.message.contains("partitions may already have"),
+            may_have_run,
+            "{error}"
+        );
+    }
+}
+
 #[test]
 fn bound_returning_dml_commits_with_the_explicit_transaction_id() {
     let requests = Log::default();
