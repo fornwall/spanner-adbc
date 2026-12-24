@@ -248,7 +248,7 @@ impl SpannerStatement {
 
     /// Check an `append` or `create_append` target for what ADBC requires: `NotFound` for a missing
     /// table and `AlreadyExists` for a bound column it lacks. The other modes just created the
-    /// table from this schema. If the probe fails, the ingest proceeds.
+    /// table from this schema. If the probe fails other than by a cancel, the ingest proceeds.
     fn check_append_target(&self, table: &str, schema: &Schema) -> Result<()> {
         if !matches!(
             self.ingest_mode,
@@ -264,6 +264,7 @@ impl SpannerStatement {
                     Status::NotFound,
                 ));
             }
+            Err(error) if error.status == Status::Cancelled => return Err(error),
             Err(_) => return Ok(()),
         };
         let mut names = schema.fields().iter().map(|field| field.name());
