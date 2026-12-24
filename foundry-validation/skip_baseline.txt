@@ -11,18 +11,6 @@ tests/test_connection.py::TestConnection::test_get_table_schema_catalog[spanner:
 tests/test_connection.py::TestConnection::test_set_current_catalog[spanner:emulator]  # not implemented
 tests/test_connection.py::TestConnection::test_set_current_schema[spanner:emulator]  # not implemented
 tests/test_ingest.py::TestIngest::test_catalog[spanner:emulator]  # not implemented
-tests/test_ingest.py::TestIngest::test_create[spanner:emulator:ingest/time_ms]  # Spanner has no TIME-of-day type
-tests/test_ingest.py::TestIngest::test_create[spanner:emulator:ingest/time_ns]  # Spanner has no TIME-of-day type
-tests/test_ingest.py::TestIngest::test_create[spanner:emulator:ingest/time_s]  # Spanner has no TIME-of-day type
-tests/test_ingest.py::TestIngest::test_create[spanner:emulator:ingest/time_us]  # Spanner has no TIME-of-day type
 tests/test_ingest.py::TestIngest::test_replace_catalog[spanner:emulator:ingest/string]  # not implemented
 tests/test_ingest.py::TestIngest::test_temporary[spanner:emulator:ingest/string]  # not implemented
 tests/test_ingest.py::TestIngest::test_temporary_get_objects[spanner:emulator:ingest/string]  # not implemented
-tests/test_query.py::TestQuery::test_execute_schema[spanner:emulator:type/select/time]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_get_table_schema[spanner:emulator:type/select/time]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/bind/time_ms]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/bind/time_ns]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/bind/time_s]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/bind/time_us]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/literal/time]  # Spanner has no TIME-of-day type
-tests/test_query.py::TestQuery::test_query[spanner:emulator:type/select/time]  # Spanner has no TIME-of-day type

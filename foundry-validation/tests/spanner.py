@@ -1,5 +1,6 @@
 # Spanner dialect and capability overrides for https://github.com/adbc-drivers/validation.
 import os
+import re
 from pathlib import Path
 
 from adbc_drivers_validation import model, quirks
@@ -8,6 +9,15 @@ from adbc_drivers_validation import model, quirks
 # Cover variable-width, fixed-width, decimal and timestamp conversion in both
 # dictionary and stream paths without multiplying every test by every type.
 BIND_VARIANT_TYPES = {"string", "large_string", "binary", "int64", "decimal", "timestamp_us"}
+
+# Spanner has no TIME type, and only one integer and one TIMESTAMP type. These cases can't run,
+# or would create the same column as int64, timestamp6tz, timestamp9tz or timestamptz.
+EXCLUDED_QUERIES = re.compile(
+    r".*/time(_[mun]?s)?"
+    r"|type/(literal|select)/int(16|32)"
+    r"|type/literal/timestamp"
+    r"|type/select/timestamp(\d|[0-578]tz)"
+)
 
 
 class SpannerQuirks(model.DriverQuirks):
@@ -61,6 +71,13 @@ class SpannerQuirks(model.DriverQuirks):
     @property
     def queries_paths(self) -> tuple[Path]:
         return (Path(__file__).parent.parent / "queries" / "spanner",)
+
+    @property
+    def query_set(self) -> model.QuerySet:
+        queries = super().query_set.queries
+        return model.QuerySet(
+            {name: queries[name] for name in queries if not EXCLUDED_QUERIES.fullmatch(name)}
+        )
 
     def bind_parameter(self, index: int) -> str:
         # Spanner has only named parameters; the driver binds column pN to @pN.

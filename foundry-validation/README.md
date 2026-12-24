@@ -23,9 +23,10 @@ library isn't in `target/debug/`.
 
 ## Adaptations
 
-- [`tests/spanner.py`](tests/spanner.py) declares the driver's capabilities and SQL dialect.
-- [`queries/spanner/`](queries/spanner/) overrides upstream queries. The `.txtcase` files hold the
-  expected schemas and the reasons for skips.
+- [`tests/spanner.py`](tests/spanner.py) declares the driver's capabilities and SQL dialect, and
+  leaves out upstream cases for types Spanner doesn't have.
+- [`queries/spanner/`](queries/spanner/) overrides upstream queries. The `.txtcase` files hold only
+  what differs.
 - [`tests/test_ingest.py`](tests/test_ingest.py) and [`tests/test_query.py`](tests/test_query.py)
   add dictionaries, long values and streams of several batches to the upstream tests.
 
@@ -41,6 +42,3 @@ full run and review the diff:
 ```sh
 FOUNDRY_UPDATE_SKIP_BASELINE=1 scripts/run-foundry-validation.sh
 ```
-
-A case skipped in its `.txtcase` file never runs, so nothing reports when it would pass. Review
-those reasons when the driver gains features.
