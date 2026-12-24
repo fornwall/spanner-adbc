@@ -1,7 +1,7 @@
 name: Resilience (fault injection)
 
 # Exercise cancellation and recovery through a Toxiproxy transport-fault proxy.
-# Spanner status-code faults such as ABORTED are covered separately; see tests/RESILIENCE.md.
+# Spanner status-code faults such as ABORTED are covered separately; see docs/testing.md.
 on:
   push:
     branches: [main]

@@ -5,7 +5,7 @@
 //! ```
 //!
 //! Tests skip unless `TOXIPROXY_URL` and `SPANNER_EMULATOR_HOST` are set. See
-//! `tests/RESILIENCE.md` for coverage and limitations.
+//! `docs/testing.md` for what they need.
 
 use std::process::Command;
 use std::sync::mpsc;
