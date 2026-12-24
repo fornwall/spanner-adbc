@@ -26,8 +26,7 @@ Plain `spanner-adbc` installs only the low-level ADBC API.
 
 ## Quickstart
 
-Connect to an existing GoogleSQL database using [Application Default Credentials][adc]. This
-query needs no tables:
+Connect to an existing database using [Application Default Credentials][adc]:
 
 ```python
 import spanner_adbc.dbapi as spanner
@@ -39,10 +38,11 @@ with spanner.connect(uri) as conn:
         print(cur.fetch_arrow_table())
 ```
 
-Parameters use the GoogleSQL `@name` syntax, and `?` placeholders are rejected. A dict binds
-parameters by name. A tuple binds them in the order they first appear in the SQL.
+Parameters use the GoogleSQL `@name` syntax, not `?`. A dict binds them by name, and a tuple in the
+order they first appear in the SQL.
 
-The later table examples use this sample table:
+The examples below use this table. Create and fill it with `autocommit=True`, in two calls, because
+one call can't mix DDL and DML.
 
 ```sql
 CREATE TABLE Singers (
@@ -52,14 +52,9 @@ CREATE TABLE Singers (
 INSERT INTO Singers (SingerId, FirstName) VALUES (1, 'Alice'), (2, 'Bob');
 ```
 
-Run the `CREATE TABLE` and `INSERT` separately with `autocommit=True`; the driver doesn't accept
-DDL and DML in the same call.
-
 ## Connecting
 
-The driver uses [Application Default Credentials][adc] unless `db_kwargs` sets other
-credentials. The option enums name every key, and raw strings such as `"spanner.endpoint"` work
-too:
+To use other credentials than the default ones, set an [authentication option][auth]:
 
 ```python docs-test: skip
 import spanner_adbc.dbapi as spanner
@@ -72,30 +67,23 @@ with spanner.connect(
     ...
 ```
 
-To use the [emulator][emulator], set `SPANNER_EMULATOR_HOST`, or set `DatabaseOptions.EMULATOR`
-to `"true"` and `DatabaseOptions.ENDPOINT` to its `host:port`. `SPANNER_EMULATOR_HOST` replaces
-any configured endpoint. For Spanner Omni, set
-`DatabaseOptions.INSTANCE_TYPE` to `"omni"` and `DatabaseOptions.ENDPOINT` to the server.
-[Authentication][auth] covers the credential options and when the driver connects anonymously.
+To use the [emulator][emulator], set `SPANNER_EMULATOR_HOST` to its `host:port`, or put the address
+in the URI: `spanner://localhost:9010/projects/p/instances/i/databases/d?spanner.emulator=true`.
+For Spanner Omni, use `?spanner.instance_type=omni` with the server's address.
 
-Connections don't carry over into a forked process. With `multiprocessing`'s `fork` start
-method, the default on Linux before Python 3.14, connect in each worker; see
-[forked processes][fork].
+Connections don't work in a forked process. With `multiprocessing`'s `fork` start method, the
+default on Linux before Python 3.14, connect in each worker.
 
 [adc]: https://docs.cloud.google.com/docs/authentication/application-default-credentials
 [emulator]: https://docs.cloud.google.com/spanner/docs/emulator
-[auth]: https://github.com/fornwall/spanner-adbc/blob/main/README.md#authentication
-[fork]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#adbc-support
+[auth]: https://github.com/fornwall/spanner-adbc/blob/main/docs/options.md#authentication
 
 ## Options
 
-`connect(uri, db_kwargs, conn_kwargs, *, autocommit=False)` takes database and connection
-options, and `conn.cursor(adbc_stmt_kwargs=...)` takes statement options. `DatabaseOptions`,
-`ConnectionOptions` and `StatementOptions` list the keys. They are `StrEnum`s, so members work as
-dictionary keys, but the typed driver manager getters, such as `get_option_int`, need `.value`.
-Use string values in `db_kwargs` and `conn_kwargs` for compatibility with driver manager 1.8.
-The `autocommit` keyword overrides `ConnectionOptions.AUTOCOMMIT` in `conn_kwargs`.
-The [option reference][options] lists types, defaults and accepted values.
+`connect(uri, db_kwargs, conn_kwargs, *, autocommit=False)` takes database and connection options,
+and `conn.cursor(adbc_stmt_kwargs=...)` takes statement options. The [option reference][options]
+describes them. `DatabaseOptions`, `ConnectionOptions` and `StatementOptions` name the keys, and
+plain strings such as `"spanner.endpoint"` work too. Pass the values as strings.
 
 ```python
 import spanner_adbc.dbapi as spanner
@@ -114,16 +102,15 @@ with spanner.connect(
 
 ## Transactions
 
-Following DBAPI, connections start with `autocommit=False`. Manual transactions differ from most
-databases:
+Following DBAPI, connections start with `autocommit=False`. [Manual transactions][transactions]
+differ from most databases:
 
 - A transaction runs either queries or writes, whichever comes first. Mixing them raises
-  `ProgrammingError` until you commit or roll back. Queries share one snapshot, and there is no
-  read-your-writes.
-- DML is buffered and runs at `commit()`, so errors such as a duplicate key come from
-  `commit()`, and `rowcount` is -1. A failed commit keeps the buffered writes. If a commit times
-  out or loses its connection, it may already have applied; use `rollback()` to discard the
-  buffer before deciding whether to retry the work.
+  `ProgrammingError` until you commit or roll back.
+- Writes are buffered until `commit()`. Queries can't see them, `rowcount` is -1, and errors such as
+  a duplicate key come from `commit()`.
+- A failed commit keeps the buffered writes. If it timed out or lost its connection, it may already
+  have applied, so check before you commit again. `rollback()` discards the buffer.
 - Closing the connection, including leaving its `with` block, discards uncommitted writes.
 - DDL runs immediately, and rollback can't undo it.
 - `THEN RETURN` and partitioned DML need `autocommit=True`.
@@ -146,34 +133,21 @@ with spanner.connect("spanner:///projects/p/instances/i/databases/d") as conn:
         cur.execute("DROP TABLE AdbcExample")
 ```
 
-See [transactions](https://github.com/fornwall/spanner-adbc/blob/main/docs/transactions.md) for
-the details.
+[transactions]: https://github.com/fornwall/spanner-adbc/blob/main/docs/transactions.md
 
 ## Errors
 
-Errors are the PEP 249 exceptions that `adbc_driver_manager.dbapi` raises for each ADBC status,
-also exported by `spanner_adbc.dbapi`. [Errors][errors] lists the status for each Spanner error
-code, and `exc.details` includes the numeric code as `spanner.vendor_code`.
+The driver raises the PEP 249 exceptions, which `spanner_adbc.dbapi` exports. [Errors][errors] lists
+the ADBC status for each Spanner error code, and `exc.details` has the numeric code as
+`spanner.vendor_code`.
 
 [errors]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#errors
 
 ## DataFrames
 
-`fetch_arrow_table()` and `fetch_df()` load the whole result into memory, and
-`fetch_record_batch()` streams it while the cursor is open. With Polars 2.0, `fetch_polars()`
-returns a struct `Series` rather than a DataFrame, so use `pl.from_arrow(cur.fetch_arrow_table())`
-or `pl.read_database()` instead.
-
-```python
-import spanner_adbc.dbapi as spanner
-
-with spanner.connect("spanner:///projects/p/instances/i/databases/d") as conn:
-    with conn.cursor() as cur:
-        cur.execute("SELECT SingerId, FirstName FROM Singers")
-        with cur.fetch_record_batch() as reader:
-            for batch in reader:
-                print(batch.num_rows)
-```
+`fetch_arrow_table()` and `fetch_df()` load the whole result into memory. `fetch_record_batch()`
+returns a reader that streams it while the cursor is open. With Polars 2.0, `fetch_polars()` returns
+a struct `Series`, so use `pl.from_arrow(cur.fetch_arrow_table())` or `pl.read_database()` instead.
 
 pandas and Polars accept the connection directly:
 
@@ -190,32 +164,18 @@ with spanner.connect("spanner:///projects/p/instances/i/databases/d", autocommit
     df.write_database("SingersCopy", connection=conn, if_table_exists="append")
 ```
 
-pandas can't pass `params` to an ADBC connection, so bind parameters with `cur.execute()` and
-`cur.fetch_df()` instead. `pd.read_sql_table()` and `to_sql(if_exists="replace")` fail because
-pandas quotes table names with `"`, which GoogleSQL reads as a string. Polars'
-`read_database_uri()` doesn't work either, since it looks for a module named
-`adbc_driver_spanner`. Both libraries write through [bulk ingest](#bulk-ingest), so use
-autocommit for large writes. In manual mode, end a read with `conn.rollback()` before writing.
+Both libraries write through [bulk ingest](#bulk-ingest), so use autocommit for large writes. In
+manual mode, end a read with `conn.rollback()` before writing. These don't work:
+
+- `params` in pandas. Use `cur.execute()` and `cur.fetch_df()` instead.
+- `pd.read_sql_table()` and `to_sql(if_exists="replace")`, because pandas quotes table names with
+  `"`, which GoogleSQL reads as a string.
+- Polars' `read_database_uri()`, which looks for a module named `adbc_driver_spanner`.
 
 Results follow the [type mapping][types]. Polars 2.0 reads JSON columns as
-`Extension('arrow.json', String)`. Spanner allows duplicate `STRUCT` field names: pandas and
-DuckDB keep only the last field of each name, and Polars raises `DuplicateError` when unnesting
-such a struct. pyarrow and Polars infer `List(Null)` for `[]` and `[None]`, which bind
-[untyped][bound].
-
-DuckDB can query fetched Arrow data in-process:
-
-```python
-import duckdb
-import spanner_adbc.dbapi as spanner
-
-with spanner.connect("spanner:///projects/p/instances/i/databases/d") as conn:
-    with conn.cursor() as cur:
-        cur.execute("SELECT SingerId, FirstName FROM Singers")
-        singers = cur.fetch_arrow_table()
-
-print(duckdb.sql("SELECT COUNT(*) FROM singers").fetchall())
-```
+`Extension('arrow.json', String)`. If a `STRUCT` has duplicate field names, pandas and DuckDB keep
+only the last field of each name, and Polars raises `DuplicateError` when unnesting it. pyarrow and
+Polars infer `List(Null)` for `[]` and `[None]`, which bind [untyped][bound].
 
 [types]: https://github.com/fornwall/spanner-adbc/blob/main/README.md#type-mapping
 [bound]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#bound-types
@@ -237,19 +197,20 @@ with spanner.connect("spanner:///projects/p/instances/i/databases/d", autocommit
 ```
 
 The modes are `create` (the default), `append`, `create_append` and `replace`. Tables that ingest
-creates have Spanner's hidden `rowid` as primary key, so create the table yourself to choose the
-key.
+creates get a hidden primary key, so create the table yourself to choose the key.
 
-With `autocommit=True`, ingest commits in chunks, so a failed load can leave rows behind. In
-manual mode, ingest returns -1 and the rows apply at `commit()` in one commit, which Spanner caps
-at 80,000 mutations: one per cell, plus index entries. Use autocommit for large loads, including
-pandas' `to_sql()` and Polars' `write_database()`.
+All of `data` is read into memory first. With `autocommit=True`, rows then commit in chunks, so a
+failed load can leave rows behind. In manual mode, all rows go into one commit, which Spanner limits
+to 80,000 mutations: one per value, plus index entries. Use autocommit for large loads. See
+[bulk ingest][ingest] for the details.
+
+[ingest]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#bulk-ingest
 
 ## Partitioned reads
 
 `adbc_execute_partitions()` splits a query into partitions that any connection can read with
 `adbc_read_partition()`, in parallel if you like. On Cloud Spanner, set
-`StatementOptions.DATA_BOOST` to `"true"` on the partitioning cursor to read them on
+`StatementOptions.DATA_BOOST` to `"true"` on the partitioning cursor to read them with
 [Data Boost](https://docs.cloud.google.com/spanner/docs/databoost/databoost-overview).
 
 ```python
@@ -265,10 +226,11 @@ with spanner.connect("spanner:///projects/p/instances/i/databases/d") as conn:
             table = cur.fetch_arrow_table()
 ```
 
-Spanner only partitions some queries, such as simple scans; see
-[reading data in parallel](https://docs.cloud.google.com/spanner/docs/reads#read_data_in_parallel).
-Only read partitions from trusted sources: they aren't authenticated, as the
-[limitations](https://github.com/fornwall/spanner-adbc/blob/main/README.md#limitations) explain.
+Spanner only partitions [some queries](https://docs.cloud.google.com/spanner/docs/reads#read_data_in_parallel),
+such as simple scans. Partitions [aren't authenticated][partitions], so only read them from trusted
+sources.
+
+[partitions]: https://github.com/fornwall/spanner-adbc/blob/main/docs/adbc.md#partitioned-queries
 
 ## Loading by name
 
@@ -288,11 +250,10 @@ with adbc_driver_manager.dbapi.connect(
     ...
 ```
 
-From version 1.11.0, `driver` can be left out, and the driver manager picks the driver from the
-URI scheme. The manifest goes in `<sys.prefix>/etc/adbc/drivers` in a virtual environment and in
-the user configuration directory otherwise, and `python -m spanner_adbc.manifest path` prints
-where. It records the library's absolute path, so install it again after upgrading or moving the
-environment. Use `install --dir` to write it into a directory on `ADBC_DRIVER_PATH` instead.
+From version 1.11.0, `driver` can be left out, and the driver manager picks the driver from the URI
+scheme. The manifest contains the library's absolute path, so install it again after upgrading or
+moving the environment. `python -m spanner_adbc.manifest path` prints where it goes, and
+`install --dir` puts it into another directory, such as one on `ADBC_DRIVER_PATH`.
 
 [manifests]: https://arrow.apache.org/adbc/current/format/driver_manifests.html
 
@@ -306,8 +267,7 @@ environment. Use `install --dir` to write it into a directory on `ADBC_DRIVER_PA
 | macOS 10.15+ x86-64 | `macosx_10_15_x86_64` |
 | Windows x86-64 and arm64 | `win_amd64`, `win_arm64` |
 
-On other systems, build the library and package it yourself. The Python build doesn't compile
-Rust; it packages the one library staged in `python/spanner_adbc/`, such as
+On other systems, build the library, copy it into the package and install that. The library is
 `libspanner_adbc.so` on Linux:
 
 ```sh
@@ -315,9 +275,6 @@ cargo build --release --features strip-logging
 cp target/release/libspanner_adbc.so python/spanner_adbc/
 pip install './python[dbapi]'
 ```
-
-The release wheels use the `strip-logging` feature too; without it, the library is larger but
-behaves the same.
 
 See [CONTRIBUTING.md](https://github.com/fornwall/spanner-adbc/blob/main/CONTRIBUTING.md) for
 development and releases.
