@@ -1,6 +1,6 @@
 //! The [`OPTION_DIRECTED_READ`](crate::OPTION_DIRECTED_READ) replica selection, whose grammar
-//! is documented on that constant. Spanner rejects directed reads in read/write transactions, so
-//! it is applied only to read-only queries.
+//! is in `docs/options.md`. Spanner rejects directed reads in read/write transactions, so it is
+//! applied only to read-only queries.
 
 use adbc_core::error::Result;
 use google_cloud_spanner::model::DirectedReadOptions;

@@ -1,41 +1,6 @@
-//! # spanner-adbc
-//!
-//! An [ADBC](https://arrow.apache.org/adbc/) (Arrow Database Connectivity) driver for
-//! [Google Cloud Spanner](https://cloud.google.com/spanner), built on the `google-cloud-spanner`
-//! client and the [`adbc_core`] traits. Query results are returned as Arrow
+//! An [ADBC](https://arrow.apache.org/adbc/) driver for
+//! [Google Cloud Spanner](https://cloud.google.com/spanner). Query results are returned as Arrow
 //! [`RecordBatch`](arrow_array::RecordBatch)es.
-//!
-//! The driver follows the standard ADBC object hierarchy:
-//!
-//! ```text
-//! SpannerDriver ──> SpannerDatabase ──> SpannerConnection ──> SpannerStatement
-//! ```
-//!
-//! ## Configuration
-//!
-//! Every level is configured through ADBC options, and statements inherit the options of their
-//! connection. See [docs/options.md](https://github.com/fornwall/spanner-adbc/blob/main/docs/options.md)
-//! for the reference. The standard [`OptionDatabase::Uri`](adbc_core::options::OptionDatabase::Uri)
-//! option selects the database with a `spanner://` URI, whose query parameters can set other
-//! database options:
-//!
-//! ```text
-//! spanner:///projects/<p>/instances/<i>/databases/<d>?spanner.emulator=true
-//! ```
-//!
-//! ## Transactions
-//!
-//! Connections start in autocommit mode. [`SpannerConnection`] describes manual transactions,
-//! which hold either queries or buffered writes.
-//!
-//! ## Async callers
-//!
-//! The ADBC traits are synchronous, and each call blocks on the driver's own Tokio runtime. From
-//! async code, call the driver inside `tokio::task::spawn_blocking` or on another thread; a call
-//! on a current-thread runtime's own thread panics. See
-//! [synchronous calls from Tokio](https://github.com/fornwall/spanner-adbc/blob/main/README.md#rust).
-//!
-//! ## Example
 //!
 //! ```no_run
 //! use adbc_core::{Driver, Database, Connection, Statement};
@@ -59,6 +24,17 @@
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Databases, connections and statements are configured with ADBC options. The `OPTION_*` constants
+//! name the driver's own, and
+//! [docs/options.md](https://github.com/fornwall/spanner-adbc/blob/main/docs/options.md) describes
+//! every option.
+//!
+//! Connections start in autocommit mode. [`SpannerConnection`] describes manual transactions.
+//!
+//! The ADBC traits are synchronous. From async code, use the driver, including reading its results,
+//! inside `tokio::task::spawn_blocking` or on a dedicated thread. A call on a current-thread
+//! runtime's own thread panics.
 
 // Other crate-wide lints live in `[lints.rust]` in Cargo.toml; these two depend on features.
 // Unsafe code is confined to the C ABI layer and the test-only ASan canary.
@@ -123,221 +99,150 @@ pub mod bench_support {
     }
 }
 
-/// Database option: the gRPC endpoint, such as an emulator's `localhost:9010`. A bare `host:port`
-/// gets `http://`, and every scheme but `https://` connects over plaintext. Unset or `""` uses the
-/// production service. `SPANNER_EMULATOR_HOST` replaces it when set.
+/// Database option: the gRPC endpoint URL. Unset means the production service. `https://` uses
+/// TLS; any other scheme, or a bare `host:port`, is plaintext.
 pub const OPTION_ENDPOINT: &str = "spanner.endpoint";
 
-/// Database option: `true` connects with anonymous credentials, as the emulator expects.
-/// `SPANNER_EMULATOR_HOST` also turns it on, and a blank value fails connecting. Connecting fails
-/// without an endpoint, or with a credential option or [`OPTION_QUOTA_PROJECT`] set.
+/// Database option: `true` connects anonymously to the emulator at [`OPTION_ENDPOINT`] or
+/// `SPANNER_EMULATOR_HOST`. Setting that variable also turns this on.
 pub const OPTION_EMULATOR: &str = "spanner.emulator";
 
-/// Database option: `cloud` (the default) or `omni`. Omni needs an explicit [`OPTION_ENDPOINT`],
-/// can't be combined with [`OPTION_EMULATOR`], and connects anonymously unless a credential
-/// option is set. `SPANNER_EMULATOR_HOST` still replaces its endpoint.
+/// Database option: `cloud` (the default) or `omni`, which needs an [`OPTION_ENDPOINT`] and
+/// connects anonymously unless a credential option is set.
 pub const OPTION_INSTANCE_TYPE: &str = "spanner.instance_type";
 
-/// Database option: the path of a JSON credential file, such as a service-account key (dbt's
-/// `keyfile`). [`OPTION_KEYFILE_JSON`] takes precedence. Unlike it, a path can be read back and
-/// set in a URI.
+/// Database option: the path of a credential JSON file, such as a service account key.
 pub const OPTION_KEYFILE: &str = "spanner.auth.keyfile";
 
-/// Database option: an inline JSON credential, such as a service-account key (dbt's
-/// `keyfile_json`). Write-only: getting it returns
-/// [`Status::NotFound`](adbc_core::error::Status::NotFound), and a URI can't set it.
+/// Database option: inline credential JSON, used instead of [`OPTION_KEYFILE`] if both are set. It
+/// can't be read back or set in a URI.
 pub const OPTION_KEYFILE_JSON: &str = "spanner.auth.keyfile_json";
 
-/// Database option: a service account to impersonate, like gcloud's
-/// `--impersonate-service-account`. The keyfile or Application Default Credentials mint
-/// short-lived tokens for it.
+/// Database option: the email of a service account to impersonate, with the keyfile or Application
+/// Default Credentials as source credentials.
 pub const OPTION_IMPERSONATE_TARGET_PRINCIPAL: &str = "spanner.auth.impersonate.target_principal";
 
-/// Database option: a comma-separated delegation chain of service accounts for
-/// [`OPTION_IMPERSONATE_TARGET_PRINCIPAL`]. Each needs the Token Creator role on the next, and
-/// the last on the target. Accepts emails, unique IDs or `projects/-/serviceAccounts/...` names.
+/// Database option: the delegation chain to [`OPTION_IMPERSONATE_TARGET_PRINCIPAL`], as
+/// comma-separated emails or unique IDs.
 pub const OPTION_IMPERSONATE_DELEGATES: &str = "spanner.auth.impersonate.delegates";
 
-/// Database option: comma-separated OAuth 2.0 scopes for the impersonated token. Defaults to
+/// Database option: the comma-separated OAuth scopes of the impersonated token. Defaults to
 /// `cloud-platform`.
 pub const OPTION_IMPERSONATE_SCOPES: &str = "spanner.auth.impersonate.scopes";
 
-/// Database option: the impersonated token's lifetime in whole seconds, from 1 to 43200.
-/// Defaults to 3600; longer lifetimes require an IAM organization policy allowing the extension.
+/// Database option: the lifetime of the impersonated token in whole seconds, from 1 to 43200.
+/// Defaults to 3600.
 pub const OPTION_IMPERSONATE_LIFETIME: &str = "spanner.auth.impersonate.lifetime";
 
-/// Database option: an OAuth 2.0 access token, sent as a bearer token and never refreshed. It
-/// can't be combined with a keyfile, inline JSON, impersonation or emulator mode, and is
-/// write-only like [`OPTION_KEYFILE_JSON`].
+/// Database option: an OAuth access token, which the driver never refreshes. It can't be read back,
+/// set in a URI, or combined with a keyfile, inline JSON or impersonation.
 pub const OPTION_ACCESS_TOKEN: &str = "spanner.auth.access_token";
 
-/// Database option: the project billed for API quota, sent as `x-goog-user-project` like gcloud's
-/// `--billing-project`; `""` unsets it. With Application Default Credentials,
-/// `GOOGLE_CLOUD_QUOTA_PROJECT` takes precedence. Anonymous connections reject it.
+/// Database option: the project charged for quota. With Application Default Credentials,
+/// `GOOGLE_CLOUD_QUOTA_PROJECT` takes precedence.
 pub const OPTION_QUOTA_PROJECT: &str = "spanner.auth.quota_project";
 
-/// Database option: the deadline in seconds for building the client stack on the first
-/// connection, including session creation, which otherwise retries without limit while the
-/// endpoint is unreachable. Defaults to 30; `0` disables it and `""` restores the default.
+/// Database option: the deadline in seconds for building the client on the first connection.
+/// Defaults to 30; `0` disables it.
 pub const OPTION_RPC_TIMEOUT_CONNECT: &str = "spanner.rpc.timeout_seconds.connect";
 
-/// Statement option: the maximum number of rows in each Arrow
-/// [`RecordBatch`](arrow_array::RecordBatch) that `execute` returns, a positive integer that
-/// defaults to 8192. Streamed batches are also capped by size.
+/// Statement option: the maximum number of rows per Arrow
+/// [`RecordBatch`](arrow_array::RecordBatch). Defaults to 8192.
 pub const OPTION_ROWS_PER_BATCH: &str = "spanner.rows_per_batch";
 
 /// Statement option: `true` runs the partitions of
 /// [`Statement::execute_partitions`](adbc_core::Statement::execute_partitions) on
-/// [Data Boost](https://docs.cloud.google.com/spanner/docs/databoost/databoost-overview). Each
-/// partition descriptor carries the setting. Omni doesn't support it.
+/// [Data Boost](https://docs.cloud.google.com/spanner/docs/databoost/databoost-overview).
 pub const OPTION_DATA_BOOST: &str = "spanner.data_boost";
 
-/// Statement option: `true` binds each Arrow column to the `@name` parameter with its name,
-/// case-insensitively, like the SQLite driver's option
-/// ([apache/arrow-adbc#3362](https://github.com/apache/arrow-adbc/issues/3362)). The default,
-/// `false`, binds the nth column to the nth distinct parameter in query order.
+/// Statement option: `true` binds each Arrow column to the `@name` parameter with its name, ignoring
+/// case, instead of by position.
 pub const OPTION_BIND_BY_NAME: &str = "adbc.statement.bind_by_name";
 
-/// Statement option: `true` sends autocommit bulk ingest through Spanner's non-atomic BatchWrite
-/// RPC instead of a write-only transaction. Manual-mode ingest ignores it. Request tags, the
-/// commit delay and commit statistics don't apply to BatchWrite.
+/// Statement option: `true` ingests with BatchWrite, which isn't atomic and can apply a row more than
+/// once. Manual transactions ignore it.
 pub const OPTION_INGEST_BATCH_WRITE: &str = "spanner.ingest.batch_write";
 
-/// Statement option: `true` runs DML as
-/// [Partitioned DML](https://docs.cloud.google.com/spanner/docs/dml-partitioned), which avoids the
-/// per-commit mutation limit. Partitions commit separately and may be applied more than once, so
-/// the statement must be idempotent, and the row count is a lower bound. It needs autocommit and
-/// one statement without `THEN RETURN`.
+/// Statement option: `true` runs an idempotent `UPDATE` or `DELETE` as
+/// [partitioned DML](https://docs.cloud.google.com/spanner/docs/dml-partitioned), which isn't atomic
+/// and reports a lower bound for the row count.
 pub const OPTION_DML_PARTITIONED: &str = "spanner.dml.partitioned";
 
-/// Connection and statement option: the
-/// [read bound](https://docs.cloud.google.com/spanner/docs/timestamp-bounds) for read-only
-/// queries. Unset or `""` means a strong read. The forms are:
-///
-/// - `exact:<duration>`: read exactly `<duration>` in the past.
-/// - `max:<duration>`: Spanner picks a timestamp at most `<duration>` old.
-/// - `read:<rfc3339>`, or a bare `<rfc3339>`: read at that timestamp.
-/// - `min:<rfc3339>`: Spanner picks that timestamp or a later one.
-///
-/// A duration is a non-negative number with an optional unit, `s` (the default), `ms`,
-/// `us`/`µs`, `ns`, `m` or `h`, as in `exact:2.5s` or `max:500ms`. Spanner allows `max:` and
-/// `min:` only on single-use reads, so reads that share a transaction use the equivalent `exact:`
-/// or `read:` bound.
+/// Connection and statement option: the timestamp bound of queries, as `exact:<duration>`,
+/// `max:<duration>`, `read:<timestamp>` or `min:<timestamp>`. Unset means a strong read.
 pub const OPTION_READ_STALENESS: &str = "spanner.read.staleness";
 
-/// Connection and statement option: the
-/// [request priority](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/RequestOptions)
-/// of queries, DML, commits, BatchWrite and internal metadata reads: `low`, `medium` or `high`.
-/// Unset or `""` leaves the service default, `high`.
+/// Connection and statement option: the priority of requests, `low`, `medium` or `high` (the
+/// default).
 pub const OPTION_REQUEST_PRIORITY: &str = "spanner.request.priority";
 
 /// Connection and statement option: the
-/// [directed read](https://docs.cloud.google.com/spanner/docs/directed-reads) replica selection
-/// for read-only queries. Unset or `""` leaves the routing to Spanner. The form is
-///
-/// ```text
-/// <mode> [ ":" <selection> ("," <selection>)* ] [ ";auto_failover_disabled" ]
-/// ```
-///
-/// where `<mode>` is `include` (in order of preference) or `exclude`, and a `<selection>` is
-/// `<location>`, `<location>:<type>` or `:<type>`, with `<type>` one of `read_write`, `read_only`
-/// or `any` (the default). `;auto_failover_disabled`, valid only with `include`, stops Spanner
-/// from falling back to replicas outside the list. Examples: `include:us-east1`,
-/// `include:us-east1:read_only,us-east4:read_write`, `exclude:us-central1`.
+/// [replicas for queries](https://docs.cloud.google.com/spanner/docs/directed-reads), such as
+/// `include:us-east1:read_only`. Unset leaves the choice to Spanner.
 pub const OPTION_DIRECTED_READ: &str = "spanner.directed_read";
 
-/// Connection and statement option: the
-/// [request tag](https://docs.cloud.google.com/spanner/docs/introspection/troubleshooting-with-tags)
-/// of each query, DML statement and batch DML request. `""` unsets it.
+/// Connection and statement option: the request tag of queries and DML.
 pub const OPTION_REQUEST_TAG: &str = "spanner.request.tag";
 
-/// Connection and statement option: the query optimizer version, such as `6` or `latest`, sent
-/// in each query's
-/// [`QueryOptions`](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/ExecuteSqlRequest#queryoptions).
-/// Unset or `""` leaves the database default.
+/// Connection and statement option: the query optimizer version, such as `6` or `latest`.
 pub const OPTION_QUERY_OPTIMIZER_VERSION: &str = "spanner.query.optimizer_version";
 
-/// Connection and statement option: the query optimizer statistics package sent in each query's
-/// `QueryOptions`. Unset or `""` leaves the database default.
+/// Connection and statement option: the query optimizer statistics package.
 pub const OPTION_QUERY_OPTIMIZER_STATISTICS_PACKAGE: &str =
     "spanner.query.optimizer_statistics_package";
 
-/// Connection and statement option: the deadline in seconds for a query's first chunk, the
-/// `execute_schema` and `execute_partitions` probes, a partition's first chunk and internal
-/// metadata reads, including retries. Fractions are allowed, and `0` or `""` (the default) means
-/// no deadline. Expiry fails with [`Status::Timeout`](adbc_core::error::Status::Timeout).
+/// Connection and statement option: the deadline in seconds for starting a query and for metadata
+/// reads. Unset or `0` means none.
 pub const OPTION_RPC_TIMEOUT_QUERY: &str = "spanner.rpc.timeout_seconds.query";
 
-/// Connection and statement option: the deadline in seconds for each write, including retries: a
-/// DML transaction, a manual commit, an ingest chunk, BatchWrite, partitioned DML or a DDL
-/// operation. A write that timed out may still have been applied. Values are as for
-/// [`OPTION_RPC_TIMEOUT_QUERY`].
+/// Connection and statement option: the deadline in seconds for each write or DDL operation, which
+/// may still be applied after it expires. Unset or `0` means none.
 pub const OPTION_RPC_TIMEOUT_UPDATE: &str = "spanner.rpc.timeout_seconds.update";
 
-/// Connection and statement option: the deadline in seconds for each result chunk after the
-/// first, so that a stalled stream fails instead of hanging. Values are as for
-/// [`OPTION_RPC_TIMEOUT_QUERY`].
+/// Connection and statement option: the deadline in seconds for each result chunk after the first.
+/// Unset or `0` means none.
 pub const OPTION_RPC_TIMEOUT_FETCH: &str = "spanner.rpc.timeout_seconds.fetch";
 
-/// Connection and statement option: the maximum number of attempts, including the first, for
-/// each query, DML, BatchWrite, begin or commit RPC. `1` disables retries. Unset keeps the
-/// client's policy: no limit on unary RPCs and 10 attempts on streaming queries and BatchWrite.
+/// Connection and statement option: the maximum attempts per request, including the first. Unset
+/// means no limit for DML and commits, and 10 for queries and BatchWrite.
 pub const OPTION_RETRY_MAX_ATTEMPTS: &str = "spanner.retry.max_attempts";
 
-/// Connection and statement option: the maximum time in seconds the client spends retrying a
-/// DML, batch DML, begin or commit RPC. Unset means no limit. Streaming queries and BatchWrite
-/// ignore it, so bound them with the [`OPTION_RPC_TIMEOUT_QUERY`] family instead.
+/// Connection and statement option: the time limit in seconds for retrying DML and commits. Queries
+/// and BatchWrite ignore it.
 pub const OPTION_RETRY_MAX_ELAPSED_SECONDS: &str = "spanner.retry.max_elapsed_seconds";
 
-/// Connection and statement option: the initial retry backoff in seconds. Setting any backoff
-/// option replaces the client's backoff, with the others at the client defaults: 1 second
-/// initial, 60 seconds maximum and a multiplier of 2.
+/// Connection and statement option: the first retry delay in seconds. Defaults to 1.
 pub const OPTION_RETRY_BACKOFF_INITIAL_SECONDS: &str = "spanner.retry.backoff.initial_seconds";
 
-/// Connection and statement option: the maximum retry backoff in seconds; see
-/// [`OPTION_RETRY_BACKOFF_INITIAL_SECONDS`].
+/// Connection and statement option: the longest retry delay in seconds. Defaults to 60.
 pub const OPTION_RETRY_BACKOFF_MAX_SECONDS: &str = "spanner.retry.backoff.max_seconds";
 
-/// Connection and statement option: the factor by which the retry backoff grows after each
-/// attempt; see [`OPTION_RETRY_BACKOFF_INITIAL_SECONDS`].
+/// Connection and statement option: the growth of the retry delay per attempt. Defaults to 2.
 pub const OPTION_RETRY_BACKOFF_MULTIPLIER: &str = "spanner.retry.backoff.multiplier";
 
-/// Connection option: the transaction tag of each read/write and write-only transaction and
-/// BatchWrite request. `""` unsets it. Statements can't override it, since a transaction can span
-/// several statements.
+/// Connection option: the tag of write transactions and BatchWrite requests.
 pub const OPTION_TRANSACTION_TAG: &str = "spanner.transaction.tag";
 
-/// Connection and statement option: the
-/// [maximum commit delay](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/TransactionOptions)
-/// that Spanner may add to read/write and write-only commits to batch them, a duration from `0`
-/// to `500ms` written as for [`OPTION_READ_STALENESS`]. `""` unsets it.
+/// Connection and statement option: the extra delay Spanner may add to batch commits together, from
+/// `0` to `500ms`.
 pub const OPTION_MAX_COMMIT_DELAY: &str = "spanner.commit.max_delay";
 
-/// Connection and statement option: `true` requests
-/// [commit statistics](https://docs.cloud.google.com/spanner/docs/commit-statistics) for
-/// read/write and write-only commits, reported by [`OPTION_COMMIT_STATS_MUTATION_COUNT`].
+/// Connection and statement option: `true` requests the mutation count of each commit, reported by
+/// [`OPTION_COMMIT_STATS_MUTATION_COUNT`].
 pub const OPTION_COMMIT_STATS: &str = "spanner.commit_stats";
 
-/// Read-only connection and statement option: the mutation count of the latest commit made with
-/// [`OPTION_COMMIT_STATS`]. A statement reports its autocommit DML and ingest commits, and a
-/// connection its manual commits. Until then, getting it returns
-/// [`Status::NotFound`](adbc_core::error::Status::NotFound).
+/// Read-only option: the mutation count of the last commit made with [`OPTION_COMMIT_STATS`]. The
+/// connection reports manual commits, and the statement its autocommit DML and ingest.
 pub const OPTION_COMMIT_STATS_MUTATION_COUNT: &str = "spanner.commit_stats.mutation_count";
 
-/// Connection and statement option: `true`
-/// [excludes the driver's writes](https://docs.cloud.google.com/spanner/docs/reference/rest/v1/TransactionOptions)
-/// from change streams created with `allow_txn_exclusion = true`.
+/// Connection and statement option: `true` hides writes from change streams created with
+/// `allow_txn_exclusion=true`.
 pub const OPTION_EXCLUDE_TXN_FROM_CHANGE_STREAMS: &str =
     "spanner.transaction.exclude_from_change_streams";
 
-/// Connection and statement option: the Arrow type of Spanner `TIMESTAMP` columns.
-///
-/// - `nanoseconds_error_on_overflow` (the default): `Timestamp(Nanosecond, "UTC")`. A value
-///   outside about 1677 to 2262, the range of `i64` nanoseconds, fails with `InvalidData`.
-/// - `microseconds`: `Timestamp(Microsecond, "UTC")`, which covers Spanner's years 1 to 9999,
-///   like the Snowflake driver's `max_timestamp_precision`. Sub-microsecond digits are floored.
-///
-/// `read_partition` uses the reading connection's setting.
+/// Connection and statement option: the Arrow type of timestamps in results.
+/// `nanoseconds_error_on_overflow` (the default) fails for values outside about 1677 to 2262, and
+/// `microseconds` covers Spanner's whole range.
 pub const OPTION_MAX_TIMESTAMP_PRECISION: &str = "spanner.max_timestamp_precision";
 
 /// The vendor name reported by [`Connection::get_info`](adbc_core::Connection::get_info).
