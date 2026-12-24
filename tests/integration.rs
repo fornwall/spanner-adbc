@@ -707,16 +707,15 @@ fn constraint_violations_are_integrity_errors() {
          CONSTRAINT AdbcIntegrityFk FOREIGN KEY (ParentId) REFERENCES AdbcIntegrity (Id)) \
          PRIMARY KEY (Id); \
          CREATE TABLE AdbcIntegrityChild (Id INT64 NOT NULL, Sub INT64 NOT NULL) \
-         PRIMARY KEY (Id, Sub), INTERLEAVE IN PARENT AdbcIntegrity ON DELETE CASCADE",
+         PRIMARY KEY (Id, Sub), INTERLEAVE IN PARENT AdbcIntegrity",
     );
-    run(
-        connection,
-        "INSERT INTO AdbcIntegrity (Id, Name, Age) VALUES (1, 'a', 1)",
-    );
-    run(
-        connection,
+    for sql in [
+        "INSERT INTO AdbcIntegrity (Id, Name, Age) VALUES (1, 'a', 1), (7, 'g', 1)",
         "INSERT INTO AdbcIntegrityRef (Id, ParentId) VALUES (1, 1)",
-    );
+        "INSERT INTO AdbcIntegrityChild (Id, Sub) VALUES (7, 1)",
+    ] {
+        run(connection, sql);
+    }
 
     for sql in [
         "INSERT INTO AdbcIntegrity (Id, Name, Age) VALUES (1, 'b', 1)",
@@ -727,6 +726,7 @@ fn constraint_violations_are_integrity_errors() {
         "INSERT INTO AdbcIntegrity (Id, Name, Age) VALUES (5, 'c', -1)",
         "INSERT INTO AdbcIntegrityRef (Id, ParentId) VALUES (2, 99)",
         "DELETE FROM AdbcIntegrity WHERE Id = 1",
+        "DELETE FROM AdbcIntegrity WHERE Id = 7",
         "INSERT INTO AdbcIntegrityChild (Id, Sub) VALUES (99, 1)",
     ] {
         let error = prepare(connection, sql).execute_update().expect_err(sql);

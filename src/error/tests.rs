@@ -96,6 +96,12 @@ const CONSTRAINT_VIOLATIONS: &[(Code, &str)] = &[
         Code::NotFound,
         "Parent row for row [99,1] in table I is missing. Row cannot be written.",
     ),
+    // Spanner cuts messages off at 1024 characters, here within a long key.
+    (Code::NotFound, "Parent row for row [aaaaaaaaaaaaaaaa..."),
+    (
+        Code::FailedPrecondition,
+        "Integrity constraint violation during DELETE/REPLACE. Found child row [1,1] in table I.",
+    ),
     // The emulator.
     (
         Code::AlreadyExists,
@@ -134,6 +140,11 @@ const CONSTRAINT_VIOLATIONS: &[(Code, &str)] = &[
         Code::NotFound,
         "Insert failed because key was not found in parent table:  Parent Table: P  Child \
          Table: I  Key: {Int64(99)}",
+    ),
+    (
+        Code::FailedPrecondition,
+        "Delete failed because one or more keys exist within the child table:  Parent Table: P  \
+         Child Table: I  Key: {Int64(1)}",
     ),
 ];
 

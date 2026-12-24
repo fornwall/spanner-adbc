@@ -143,8 +143,8 @@ code decides the ADBC status:
 | `INTERNAL` | `Internal` |
 
 Constraint violations are `Integrity`, whatever their code: duplicate keys, and NOT NULL, foreign
-key, CHECK and missing parent row errors, which the driver recognizes by message. Errors without a
-gRPC code are `Unauthenticated` for credentials, `Timeout` for the driver's deadlines, `IO` for lost
+key, CHECK and interleaving errors, which the driver recognizes by message. Errors without a gRPC
+code are `Unauthenticated` for credentials, `Timeout` for the driver's deadlines, `IO` for lost
 connections and otherwise `Internal`.
 
 The numeric gRPC code is the error's `vendor_code` in Rust and for ADBC 1.0.0 callers, and the error

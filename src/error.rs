@@ -255,10 +255,13 @@ fn violates_constraint(code: Code, message: &str) -> bool {
                 || (has("foreign key") && has("violat"))
                 // DDL that adds a unique index over existing duplicates.
                 || has("uniqueness violation")
+                // Deleting a row that still has interleaved child rows.
+                || has("integrity constraint violation")
+                || has("exist within the child table")
         }
         Code::OutOfRange => has("check constraint") && has("violated"),
         // An interleaved row whose parent row is missing.
-        Code::NotFound => (has("parent row") && has("missing")) || has("not found in parent table"),
+        Code::NotFound => has("parent row for row") || has("not found in parent table"),
         _ => false,
     }
 }
