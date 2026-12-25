@@ -64,8 +64,9 @@ bound row, so binding zero rows runs nothing. Each execution consumes the bound 
 - Timestamps of any unit keep their precision. Without a time zone they are taken as UTC.
 - Strings with the `arrow.json` extension bind as `JSON`. For other strings, write
   `PARSE_JSON(@p)` in the SQL.
-- `ENUM`, `PROTO`, `INTERVAL` and `UUID` have no Arrow type of their own. Bind an `Int64`, `Binary`
-  or `Utf8` and cast it in the SQL.
+- `ENUM`, `PROTO` and `INTERVAL` have no Arrow type of their own. Bind an `Int64`, `Binary` or
+  `Utf8` and cast it in the SQL. `arrow.uuid` values bind as `BYTES`, so a `UUID` column needs the
+  text form.
 - Other types, such as `UInt64`, `Decimal256`, times, durations, structs and nested lists, are
   rejected.
 
@@ -87,6 +88,8 @@ bind the rows. Columns are matched by name and accept the [bound types](#bound-t
   as primary key. To choose the key, create the table yourself and use `append`.
 - A missing table returns `NotFound`. A table that already exists in `create` mode, or that
   doesn't match the bound columns, returns `AlreadyExists`.
+- `BYTES` and `PROTO` columns only take binary data, and other columns take none. An append checks
+  this before it writes, unless the role can't query the table, and returns `AlreadyExists`.
 - Table, schema and column names can't contain a backtick, backslash or control character.
 
 ## Metadata

@@ -284,6 +284,18 @@ fn values_always_convert(data_type: &DataType) -> bool {
     }
 }
 
+/// Whether `data_type` holds binary data, directly or in lists, or `None` for Arrow `Null`, which
+/// fits any column.
+pub(crate) fn holds_binary(data_type: &DataType) -> Option<bool> {
+    match dictionary_values(data_type) {
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            holds_binary(item.data_type())
+        }
+        DataType::Null => None,
+        scalar => Some(scalar.is_binary()),
+    }
+}
+
 /// Qualify a mutation table with its schema, without SQL identifier quoting.
 pub(crate) fn mutation_table(db_schema: Option<&str>, table_name: &str) -> String {
     match db_schema.filter(|s| !s.is_empty()) {

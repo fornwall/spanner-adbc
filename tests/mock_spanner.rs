@@ -1452,11 +1452,11 @@ fn cancelled_ingest_commit_reports_ambiguous_outcome() {
     assert_eq!(commits.lock().unwrap().len(), 1);
 }
 
-/// A failed `append` commit triggers an `INFORMATION_SCHEMA.TABLES` probe to choose between
-/// `NotFound` and `AlreadyExists`. If the probe itself fails (for example, no read permission),
-/// the original commit error is returned unchanged.
+/// A role that may only insert can't query the table to check an `append`, which then goes ahead,
+/// or read `INFORMATION_SCHEMA` to choose between `NotFound` and `AlreadyExists` when its commit
+/// fails, which returns the commit's error unchanged.
 #[test]
-fn ingest_append_keeps_the_original_error_when_the_exists_probe_fails() {
+fn ingest_append_does_without_read_permission() {
     let probes = Arc::new(AtomicUsize::new(0));
     let probes_in_mock = probes.clone();
     let mut mock = MockSpanner::new();
@@ -1467,24 +1467,24 @@ fn ingest_append_keeps_the_original_error_when_the_exists_probe_fails() {
             "Invalid value for column c in table MockTable",
         ))
     });
-    // The probe is the only query; rows are sent as mutations.
+    // The probes are the only queries; rows are sent as mutations.
     mock.expect_execute_streaming_sql().returning(move |_| {
         probes_in_mock.fetch_add(1, Ordering::SeqCst);
         Err(tonic::Status::permission_denied(
-            "spanner.databases.select denied on INFORMATION_SCHEMA",
+            "Role writer does not have required privileges on table MockTable.",
         ))
     });
     let server = MockServer::serve(mock);
 
     let mut connection = server.connect();
     let error = ingest(append_ingest_statement(&mut connection), 1).unwrap_err();
-    assert_eq!(probes.load(Ordering::SeqCst), 1);
+    assert_eq!(probes.load(Ordering::SeqCst), 2);
     assert_eq!(error.status, AdbcStatus::InvalidArguments, "{error}");
     assert!(
         error.message.contains("Invalid value for column c"),
         "{error}"
     );
-    assert!(!error.message.contains("INFORMATION_SCHEMA"), "{error}");
+    assert!(!error.message.contains("privileges"), "{error}");
     assert_eq!(error.vendor_code, 3, "{error}");
 }
 
@@ -1542,7 +1542,7 @@ fn batch_write_folds_same_chunk_applied_rows_into_committed_count() {
 #[test]
 fn manual_ingest_conversion_failure_leaves_txn_buffer_untouched() {
     let mut mock = MockSpanner::new();
-    // Serves the append target's column probe and the query after the failure.
+    // Serves the append's check of its table and the query after the failure.
     serve_queries(&mut mock, &["d"]);
     serve_begin_transaction(&mut mock);
     let commits = serve_commits(&mut mock);
@@ -2669,7 +2669,8 @@ fn ingest_operational_errors_keep_status_and_details_without_metadata_probes() {
         );
         let detail = error_detail(&error, "google.rpc.errorinfo");
         assert_eq!(detail["reason"], "DUPLICATE_KEY", "{code:?}");
-        assert_eq!(probes.lock().unwrap().len(), 0, "{code:?}");
+        // The one query is the check before the write.
+        assert_eq!(probes.lock().unwrap().len(), 1, "{code:?}");
     }
 }
 
@@ -2760,8 +2761,7 @@ fn interrupted_batch_write_reports_confirmed_rows_and_unknown_outcome() {
 
 #[test]
 fn ingest_table_probe_inherits_read_options_without_tags() {
-    // The probe finds the ingested column.
-    let (server, queries) = query_server(&["c"]);
+    let (server, queries) = query_server(&[]);
     let mut connection = server.connect();
     configure(
         &mut connection,
@@ -2777,7 +2777,11 @@ fn ingest_table_probe_inherits_read_options_without_tags() {
     let queries = queries.lock().unwrap();
     assert_eq!(queries.len(), 1);
     let query = &queries[0];
-    assert!(query.sql.contains("INFORMATION_SCHEMA.TABLES"));
+    assert_eq!(query.sql, "SELECT target.`c`, 1 FROM `MockTable` AS target");
+    assert_eq!(
+        query.query_mode,
+        v1::execute_sql_request::QueryMode::Plan as i32
+    );
     let options = query.request_options.as_ref().unwrap();
     assert_eq!(options.priority, v1::request_options::Priority::High as i32);
     assert!(options.request_tag.is_empty());

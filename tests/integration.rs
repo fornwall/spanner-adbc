@@ -17,10 +17,11 @@ use adbc_driver_manager::ManagedDriver;
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array,
-    Float32Array, Float64Array, Int16Array, Int64Array, ListArray, RecordBatch,
-    RecordBatchIterator, RecordBatchReader, StringArray, StructArray, TimestampMicrosecondArray,
-    TimestampNanosecondArray, UInt32Array, UnionArray,
+    DictionaryArray, Float32Array, Float64Array, Int16Array, Int32Array, Int64Array, ListArray,
+    NullArray, RecordBatch, RecordBatchIterator, RecordBatchReader, StringArray, StructArray,
+    TimestampMicrosecondArray, TimestampNanosecondArray, UInt32Array, UnionArray,
 };
+use arrow_buffer::OffsetBuffer;
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use chrono::{DateTime, NaiveDate, SecondsFormat, Utc};
 use google_cloud_lro::Poller;
@@ -546,6 +547,98 @@ fn bulk_ingest_append_failures_remap_to_the_adbc_contract() {
     assert_eq!(count_rows(connection, "AdbcBind"), 3);
 
     drop_tables(connection, &["AdbcBind"]);
+}
+
+/// Mutations carry no types: Spanner would store bytes for a STRING column as their base64 text,
+/// and decode text and integers for a BYTES column. An append refuses both before writing
+/// anything, and leaves other conversions to Spanner.
+#[test]
+fn append_keeps_binary_data_to_binary_columns() {
+    let Some(mut fx) = fixture() else { return };
+    ensure_proto_bundle_once(&fx.target);
+    let connection = &mut fx.connection;
+    // An unqualified column named like its table would mean the whole row.
+    let table = "AdbcBytes";
+    recreate(
+        connection,
+        table,
+        "Id INT64, AdbcBytes BYTES(MAX), Many ARRAY<BYTES(MAX)>, Point `adbc.test.Point`, \
+         Text STRING(MAX), Texts ARRAY<STRING(MAX)>, Num INT64, Doc JSON, Day DATE, Uid UUID",
+    );
+    let mut id = 0;
+    let mut append = |connection: &mut SpannerConnection, column: &str, values: &ArrayRef| {
+        id += 1;
+        let rows = [
+            ("Id", int_array(&[id]), false),
+            (column, values.clone(), true),
+        ];
+        let rows = RecordBatch::try_from_iter_with_nullable(rows).unwrap();
+        ingest(connection, table, "append", rows)
+    };
+    let text = |value: &str| Arc::new(StringArray::from(vec![value])) as ArrayRef;
+    let bytes = |value: &[u8]| Arc::new(BinaryArray::from(vec![value])) as ArrayRef;
+    let list = |values: ArrayRef| {
+        let item = Arc::new(Field::new_list_field(values.data_type().clone(), true));
+        Arc::new(ListArray::new(
+            item,
+            OffsetBuffer::from_lengths([1]),
+            values,
+            None,
+        )) as ArrayRef
+    };
+    let dictionary = |values: ArrayRef| {
+        Arc::new(DictionaryArray::new(Int32Array::from(vec![0]), values)) as ArrayRef
+    };
+
+    // The bytes are "1234" in base64, which every one of these columns would take.
+    let encoded = b"\xd7\x6d\xf8";
+    let rejected = [
+        ("Text", bytes(encoded)),
+        ("Num", bytes(encoded)),
+        ("Doc", bytes(encoded)),
+        ("Text", dictionary(bytes(encoded))),
+        ("Texts", list(bytes(encoded))),
+        ("AdbcBytes", text("1234")),
+        ("AdbcBytes", int_array(&[1234])),
+        ("AdbcBytes", dictionary(text("1234"))),
+        ("Many", list(text("1234"))),
+        ("Point", text("1234")),
+    ];
+    for (column, values) in &rejected {
+        let error = append(connection, column, values).unwrap_err();
+        assert_eq!(error.status, Status::AlreadyExists, "{column}: {error}");
+        assert!(error.message.contains(column), "{error}");
+        assert!(error.message.contains("binary data"), "{error}");
+    }
+    let mut batch_write = ingest_stmt(connection, table, "append");
+    batch_write
+        .set_option(OPTION_INGEST_BATCH_WRITE.into(), true.into())
+        .unwrap();
+    let rows = RecordBatch::try_from_iter([("Id", int_array(&[0])), ("Text", bytes(encoded))]);
+    batch_write.bind(rows.unwrap()).unwrap();
+    let error = batch_write.execute_update().unwrap_err();
+    assert_eq!(error.status, Status::AlreadyExists, "{error}");
+    assert_eq!(count_rows(connection, table), 0);
+
+    let accepted = [
+        ("AdbcBytes", bytes(encoded)),
+        ("AdbcBytes", dictionary(bytes(encoded))),
+        ("AdbcBytes", Arc::new(NullArray::new(1))),
+        ("Many", list(bytes(encoded))),
+        ("Many", list(Arc::new(NullArray::new(1)))),
+        ("Point", bytes(b"\x08\x01")),
+        ("Text", Arc::new(NullArray::new(1))),
+        ("Num", text("1234")),
+        ("Doc", text("1234")),
+        ("Day", text("2024-02-29")),
+        ("Uid", text("12345678-1234-5678-1234-567812345678")),
+    ];
+    for (column, values) in &accepted {
+        let count = append(connection, column, values);
+        assert_eq!(count.unwrap(), Some(1), "{column}");
+    }
+    assert_eq!(count_rows(connection, table), accepted.len() as i64);
+    drop_tables(connection, &[table]);
 }
 
 /// DML and bulk ingest through `execute()`, and statement reuse as the Python DBAPI does it.
@@ -2491,6 +2584,13 @@ fn named_schema_round_trip() {
         .unwrap();
     assert_eq!(ingest.execute_update().unwrap(), Some(2));
     assert_eq!(count_rows(connection, "adbc_ns.Widget"), 4);
+    // Mutations also take a qualified name, so an append must find its table by one.
+    let rows = id_text_batch("Label", &[5], &["epsilon"]);
+    for (batches, count) in [(vec![rows], 1), (vec![], 0)] {
+        let appended = ingest_stream(connection, "adbc_ns.Widget", "append", &schema, batches);
+        assert_eq!(appended.unwrap(), Some(count));
+    }
+    assert_eq!(count_rows(connection, "adbc_ns.Widget"), 5);
 
     // The empty schema is left in place.
     run(connection, "DROP TABLE IF EXISTS adbc_ns.Widget");

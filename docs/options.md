@@ -221,7 +221,7 @@ Each deadline includes the client's retries. When it expires, the call returns `
 | --- | --- |
 | `spanner.rpc.timeout_seconds.query` | A query up to its first chunk, planning, partitioning and metadata reads. |
 | `spanner.rpc.timeout_seconds.fetch` | Each later chunk. The limit restarts for every chunk, so nothing bounds the total time to read a result. |
-| `spanner.rpc.timeout_seconds.update` | A DML transaction with its reruns, a manual commit, each ingest chunk, or DDL until it finishes. |
+| `spanner.rpc.timeout_seconds.update` | A DML transaction with its reruns, a manual commit, an append's check of its table, each ingest chunk, or DDL until it finishes. |
 
 Without an `update` timeout, the driver waits for DDL as long as it takes. Failing to reach Spanner
 during the wait only ends it after 24 hours, or at once if a proxy answers with 401, 403 or 404. The

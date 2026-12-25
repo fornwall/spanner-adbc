@@ -723,7 +723,7 @@ mod manual_txn {
     use adbc_core::error::Status;
     use adbc_core::options::{OptionConnection, OptionStatement, OptionValue};
     use adbc_core::{Connection, Optionable, Statement};
-    use arrow_array::{RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use spanner_grpc_mock::MockSpanner;
     use spanner_grpc_mock::google::spanner::v1;
@@ -800,10 +800,9 @@ mod manual_txn {
     }
 
     /// Queries on `Missing` fail with `INVALID_ARGUMENT`, as Spanner reports an unknown table, and
-    /// a table probe finds no `Missing` table and column `C` in any other. Queries and probes on
-    /// `Stuck` get no answer. Other queries return one row, and the transaction id when they begin
-    /// inline; on `Ancient` it is a TIMESTAMP outside `Timestamp(Nanosecond)`. Batch DML reports
-    /// one row per statement; commits follow `commits`.
+    /// `INFORMATION_SCHEMA` lists none. Queries on `Stuck` never get an answer. Others return one
+    /// row, and the transaction id when they begin inline; on `Ancient` it is a TIMESTAMP outside
+    /// `Timestamp(Nanosecond)`. Batch DML reports one row per statement; commits follow `commits`.
     fn start_with(commits: CommitScript) -> MockServer {
         let recorded = Arc::new(Recorded::default());
         let selectors = Selectors::default();
@@ -821,14 +820,11 @@ mod manual_txn {
                 if request.sql.contains("Missing") {
                     return Err(tonic::Status::invalid_argument("Table not found: Missing"));
                 }
-                let probed_table = request
-                    .params
-                    .as_ref()
-                    .and_then(|params| params.fields.get("table"))
-                    .and_then(|table| match &table.kind {
-                        Some(prost_types::value::Kind::StringValue(name)) => Some(name.clone()),
-                        _ => None,
-                    });
+                let (tx, rx) = tokio::sync::mpsc::channel(1);
+                if request.sql.contains("Stuck") {
+                    tokio::spawn(async move { tx.closed().await });
+                    return Ok(tonic::Response::new(rx));
+                }
                 let id = {
                     let mut begun = begun.lock().unwrap();
                     *begun += u32::from(inline_begin);
@@ -847,19 +843,8 @@ mod manual_txn {
                         )),
                     }];
                 }
-                let (tx, rx) = tokio::sync::mpsc::channel(1);
-                if request.sql.contains("Stuck") || probed_table.as_deref() == Some("Stuck") {
-                    tokio::spawn(async move { tx.closed().await });
-                    return Ok(tonic::Response::new(rx));
-                }
-                match probed_table.as_deref() {
-                    Some("Missing") => response.values.clear(),
-                    Some(_) => {
-                        response.values = vec![prost_types::Value {
-                            kind: Some(prost_types::value::Kind::StringValue("C".into())),
-                        }]
-                    }
-                    None => {}
+                if request.sql.contains("INFORMATION_SCHEMA") {
+                    response.values.clear();
                 }
                 tx.try_send(Ok(response)).unwrap();
                 Ok(tonic::Response::new(rx))
@@ -1212,23 +1197,15 @@ mod manual_txn {
         let error = statement.execute_update().unwrap_err();
         assert_eq!(error.status, Status::NotFound, "{error}");
 
-        let mut statement = connection.new_statement().unwrap();
+        // Column `c` is a STRING.
+        let mut statement = ingest(&mut connection, 2);
+        let bytes: ArrayRef = Arc::new(BinaryArray::from(vec![b"v".as_slice()]));
         statement
-            .set_option(OptionStatement::TargetTable, OptionValue::from("t"))
-            .unwrap();
-        statement
-            .set_option(OptionStatement::IngestMode, OptionValue::from("append"))
-            .unwrap();
-        let schema = Schema::new(vec![
-            Field::new("c", DataType::Utf8, true),
-            Field::new("extra", DataType::Utf8, true),
-        ]);
-        statement
-            .bind(RecordBatch::new_empty(Arc::new(schema)))
+            .bind(RecordBatch::try_from_iter([("c", bytes)]).unwrap())
             .unwrap();
         let error = statement.execute_update().unwrap_err();
         assert_eq!(error.status, Status::AlreadyExists, "{error}");
-        assert!(error.message.contains("no column \"extra\""), "{error}");
+        assert!(error.message.contains("bound as Binary"), "{error}");
 
         connection.commit().unwrap();
         assert!(server.recorded.commits.lock().unwrap().is_empty());
@@ -1252,17 +1229,26 @@ mod manual_txn {
         })
     }
 
-    /// The ingest goes on when its table probe fails, but not when the caller cancelled it.
+    /// The ingest goes on when its table probe fails, but not when the caller cancelled it or its
+    /// deadline has passed.
     #[test]
-    fn cancel_during_the_append_probe_buffers_nothing() {
+    fn cancel_or_timeout_during_the_append_probe_buffers_nothing() {
         let server = start();
         let mut connection = manual(&server);
-        let mut statement = ingest(&mut connection, 2);
-        statement
-            .set_option(OptionStatement::TargetTable, OptionValue::from("Stuck"))
-            .unwrap();
-        let result = cancel_during(&server, &mut statement, |s| s.execute_update());
+        let mut stuck = || {
+            let mut statement = ingest(&mut connection, 2);
+            statement
+                .set_option(OptionStatement::TargetTable, OptionValue::from("Stuck"))
+                .unwrap();
+            statement
+        };
+        let result = cancel_during(&server, &mut stuck(), |s| s.execute_update());
         assert_eq!(result.unwrap_err().status, Status::Cancelled);
+        let mut statement = stuck();
+        let timeout = OptionStatement::Other(crate::OPTION_RPC_TIMEOUT_UPDATE.into());
+        statement.set_option(timeout, "0.1".into()).unwrap();
+        let error = statement.execute_update().unwrap_err();
+        assert_eq!(error.status, Status::Timeout, "{error}");
         connection.commit().unwrap();
         assert!(server.recorded.commits.lock().unwrap().is_empty());
     }

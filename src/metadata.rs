@@ -10,7 +10,6 @@ use google_cloud_spanner::transaction::{MultiUseReadOnlyTransaction, TimestampBo
 use crate::conversion::{TimestampPrecision, result_set_to_batch};
 use crate::error::{err, from_spanner};
 use crate::options::SharedConfig;
-use crate::runtime::{CancelSignal, SharedRuntime};
 
 /// The catalog name for a database path: the `<d>` of `projects/<p>/instances/<i>/databases/<d>`,
 /// or the whole string otherwise.
@@ -53,28 +52,6 @@ pub(crate) fn table_columns_query(
         .add_param("schema", db_schema)
         .add_param("table", table_name)
         .build()
-}
-
-/// Whether a table exists now, read strongly as writes see it. The default schema is `""` in
-/// Spanner.
-///
-/// Callers probe on error paths to refine an error into the status ADBC requires, such as
-/// `NotFound` or `AlreadyExists`. If the probe itself fails (a transport error, a cancel, or no
-/// `INFORMATION_SCHEMA` read permission), they return the original error: it comes from the
-/// operation the user asked for, and the probe's failure would only hide the cause.
-pub(crate) fn table_exists(
-    runtime: &SharedRuntime,
-    client: &DatabaseClient,
-    cancel: &CancelSignal,
-    config: &SharedConfig,
-    db_schema: &str,
-    table_name: &str,
-) -> Result<bool> {
-    let lookup = table_columns_query(config, db_schema, table_name);
-    config.timeouts.block_on_query(runtime, cancel, async {
-        let columns = query_single_use(client, None, lookup, TimestampPrecision::default()).await?;
-        Ok(columns.num_rows() > 0)
-    })
 }
 
 /// Run a statement as one single-use read at `bound`, where `None` is a strong read.

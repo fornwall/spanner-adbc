@@ -1,13 +1,11 @@
 //! Bulk ingest: `adbc.ingest.*` option parsing, create/replace table DDL, and the mutation write
 //! paths (chunked write-only commits, or non-atomic BatchWrite).
 
-use std::collections::HashSet;
-
 use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{IngestMode, OptionStatement, OptionValue};
 use arrow_array::RecordBatch;
-use arrow_array::cast::AsArray;
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
+use google_cloud_spanner::model::execute_sql_request::QueryMode;
 use google_cloud_spanner::mutation::{Mutation, MutationGroup};
 
 use super::{SpannerStatement, string_option};
@@ -18,7 +16,7 @@ use crate::error::{
     annotate, commit_outcome_unknown, err, from_spanner, from_status_parts, invalid_argument,
     invalid_state, is_mutation_limit_exceeded, unsupported,
 };
-use crate::metadata::{query_single_use, table_columns_query};
+use crate::metadata::{metadata_sql_builder, query_single_use, table_columns_query};
 
 impl SpannerStatement {
     /// DDL to run before an ingest, which is none for append.
@@ -40,32 +38,31 @@ impl SpannerStatement {
         })
     }
 
-    /// Whether `table` exists in the ingest target schema.
-    fn ingest_table_exists(&self, table: &str) -> Result<bool> {
-        crate::metadata::table_exists(
-            &self.runtime,
-            &self.client,
-            &self.cancel.current(),
-            &self.config,
-            self.target_db_schema.as_deref().unwrap_or(""),
-            table,
-        )
+    /// The schema and name of the ingest's table. Like a mutation, take `schema.name` for a table
+    /// in a named schema.
+    fn ingest_target<'a>(&'a self, table: &'a str) -> (&'a str, &'a str) {
+        match self.target_db_schema.as_deref() {
+            None | Some("") => table.split_once('.').unwrap_or(("", table)),
+            Some(db_schema) => (db_schema, table),
+        }
     }
 
-    /// Map a failed `append` or `create_append` insert onto the statuses ADBC requires: `NotFound`
-    /// for a missing table, `AlreadyExists` for a schema mismatch. `create_append` guarantees the
-    /// table exists, so only the mismatch applies to it. `create` and `replace` keep the raw error;
-    /// their DDL step handles table existence.
+    /// Whether the ingest's table exists, read strongly as writes see it.
+    fn ingest_table_exists(&self, table: &str) -> Result<bool> {
+        let (db_schema, name) = self.ingest_target(table);
+        let lookup = table_columns_query(&self.config, db_schema, name);
+        let precision = TimestampPrecision::default();
+        let found = self.block_on_query(query_single_use(&self.client, None, lookup, precision))?;
+        Ok(found.num_rows() > 0)
+    }
+
+    /// Map a failed `append` or `create_append` onto the statuses ADBC requires: `NotFound` for a
+    /// missing table, `AlreadyExists` for a schema mismatch. `create_append` guarantees the table
+    /// exists, so only the mismatch applies to it.
     ///
     /// A constraint violation (`Integrity`, such as a duplicate primary key) only gets the table
     /// name added. Operational failures keep their original status and details.
     fn remap_ingest_append_error(&self, table: &str, error: Error) -> Error {
-        if !matches!(
-            self.ingest_mode,
-            IngestMode::Append | IngestMode::CreateAppend
-        ) {
-            return error;
-        }
         match error.status {
             // The rows conflict with the table's data or constraints, not its schema. Skip the
             // probe, whose "incompatible schema" message would misreport it, and keep the vendor
@@ -130,11 +127,14 @@ impl SpannerStatement {
             self.run_ddl(ddl)
                 .map_err(|error| self.remap_ingest_ddl_error(table, error))?;
         }
-        // No insert reports a missing table or column at execution when there are no rows, or
-        // when the inserts are buffered until commit.
-        if self.bound_rows() == Some(0) || !lock_txn(&self.txn).autocommit() {
-            self.check_append_target(table, schema)?;
+        if !matches!(
+            self.ingest_mode,
+            IngestMode::Append | IngestMode::CreateAppend
+        ) {
+            // The DDL just created the table from this schema.
+            return self.run_ingest_mutations(table);
         }
+        self.check_append_target(table, schema)?;
         self.run_ingest_mutations(table)
             .map_err(|error| self.remap_ingest_append_error(table, error))
     }
@@ -240,56 +240,70 @@ impl SpannerStatement {
         Ok(Some(total))
     }
 
-    /// Check an `append` or `create_append` target for what ADBC requires: `NotFound` for a missing
-    /// table and `AlreadyExists` for a bound column it lacks. The other modes just created the
-    /// table from this schema. If the probe fails other than by a cancel, the ingest proceeds.
+    /// Check that the rows fit the table of an `append` or `create_append` before writing any:
+    /// `NotFound` if there is no such table, `AlreadyExists` if it lacks a bound column or a column
+    /// would store something else than was bound. If the table can't be queried, for example by a
+    /// role that may only insert, the ingest proceeds.
+    ///
+    /// Mutations carry no types, and bytes are base64 text in them. Spanner would store that text
+    /// in a `STRING` column, and decode strings and integers for a `BYTES` one. It rejects or
+    /// converts other mismatches itself.
     fn check_append_target(&self, table: &str, schema: &Schema) -> Result<()> {
-        if !matches!(
-            self.ingest_mode,
-            IngestMode::Append | IngestMode::CreateAppend
-        ) {
-            return Ok(());
-        }
-        let columns = match self.append_target_columns(table) {
-            Ok(Some(columns)) => columns,
-            Ok(None) => {
-                return Err(err(
-                    format!("bulk ingest append target table {table:?} not found"),
-                    Status::NotFound,
-                ));
+        let target = match self.append_target_schema(table, schema) {
+            Ok(target) => target,
+            Err(error) => {
+                let error = self.remap_ingest_append_error(table, error);
+                return match error.status {
+                    Status::NotFound
+                    | Status::AlreadyExists
+                    | Status::Cancelled
+                    | Status::Timeout => Err(error),
+                    _ => Ok(()),
+                };
             }
-            Err(error) if error.status == Status::Cancelled => return Err(error),
-            Err(_) => return Ok(()),
         };
-        let mut names = schema.fields().iter().map(|field| field.name());
-        match names.find(|name| !columns.contains(&name.to_ascii_lowercase())) {
-            Some(name) => Err(err(
+        for (bound, column) in schema.fields().iter().zip(target.fields()) {
+            let rule = match (
+                bind::holds_binary(bound.data_type()),
+                bind::holds_binary(column.data_type()),
+            ) {
+                (Some(true), Some(false)) => "binary data only goes into BYTES and PROTO columns",
+                (Some(false), Some(true)) => "BYTES and PROTO columns only take binary data",
+                _ => continue,
+            };
+            return Err(err(
                 format!(
                     "bulk ingest append into table {table:?} failed: the bound data is \
-                     incompatible with the existing table's schema, which has no column {name:?}"
+                     incompatible with the existing table's schema: column {:?} is bound as {}, \
+                     but {rule}",
+                    bound.name(),
+                    bound.data_type()
                 ),
                 Status::AlreadyExists,
-            )),
-            None => Ok(()),
+            ));
         }
+        Ok(())
     }
 
-    /// The lowercased column names of `table` in the ingest target schema, or `None` if there is
-    /// no such table. Spanner names are case-insensitive ASCII.
-    fn append_target_columns(&self, table: &str) -> Result<Option<HashSet<String>>> {
-        let db_schema = self.target_db_schema.as_deref().unwrap_or("");
-        let lookup = table_columns_query(&self.config, db_schema, table);
+    /// The columns of `table` that `schema` names, with the types they read back as.
+    fn append_target_schema(&self, table: &str, schema: &Schema) -> Result<SchemaRef> {
+        let (db_schema, name) = self.ingest_target(table);
+        let mut sql = "SELECT ".to_string();
+        for field in schema.fields() {
+            // Unqualified, a column named like its table would mean the whole row.
+            sql += &format!("target.{}, ", crate::sql::quote_ident(field.name())?);
+        }
+        // The constant keeps the query valid for rows without columns.
+        let table = crate::sql::qualified_table(Some(db_schema), name)?;
+        sql += &format!("1 FROM {table} AS target");
+        let plan = metadata_sql_builder(&self.config, sql)
+            .set_query_mode(QueryMode::Plan)
+            .build();
         let precision = TimestampPrecision::default();
-        let found = self.block_on_query(query_single_use(&self.client, None, lookup, precision))?;
-        // A table without columns has one row with a null name.
-        Ok((found.num_rows() > 0).then(|| {
-            let names = found.column(0).as_string::<i32>();
-            names
-                .iter()
-                .flatten()
-                .map(str::to_ascii_lowercase)
-                .collect()
-        }))
+        // Bounded as a write, so that the update timeout covers a whole append.
+        let planned =
+            self.block_on_update(query_single_use(&self.client, None, plan, precision))?;
+        Ok(planned.schema())
     }
 
     /// Commit the `mutations` of `rows` in one write-only transaction. If Spanner rejects it for too
