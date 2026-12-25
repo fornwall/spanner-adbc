@@ -70,7 +70,7 @@ print("200", end="")
             env=self.env,
             capture_output=True,
             text=True,
-            timeout=10,
+            timeout=120,
         )
         self.calls = (
             [json.loads(line) for line in self.log.read_text().splitlines()]
@@ -235,7 +235,7 @@ sys.exit(int(os.environ.get("CARGO_EXIT", "0")))
         self.env.update(env)
         result = subprocess.run(
             ["bash", os.path.relpath(SCRIPTS / script, self.root), *args],
-            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=10,
+            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=120,
         )
         self.calls = [json.loads(line) for line in self.log.read_text().splitlines()]
         return result

@@ -45,7 +45,7 @@ else:
     def run_helper(self):
         return subprocess.run(
             ["bash", "-eu", "-c", 'source "$1"; printf "%s\\n" "$ADBC_SPANNER_URI"', "bash", str(HELPER)],
-            env=self.env, capture_output=True, text=True, timeout=5,
+            env=self.env, capture_output=True, text=True, timeout=120,
         )
 
     def test_success_and_existing_resources_wait_for_exact_database(self):

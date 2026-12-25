@@ -29,13 +29,13 @@ setup_backend_docker emulator toxiproxy
 
 wait_for_api() {
   local url="$1" cidfile="$2" deadline
-  for ((deadline=SECONDS+60; SECONDS<deadline; )); do
-    if [ "$(curl --noproxy '*' --max-time 1 -s -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)" = "200" ]; then
+  for ((deadline=SECONDS+120; SECONDS<deadline; )); do
+    if [ "$(curl --noproxy '*' --max-time 5 -s -o /dev/null -w '%{http_code}' "$url" 2>/dev/null)" = "200" ]; then
       return
     fi
     sleep 0.5
   done
-  echo "API did not become ready within 60s: $url" >&2
+  echo "API did not become ready within 120s: $url" >&2
   docker logs "$(cat "$cidfile")" >&2 || true
   exit 1
 }
@@ -66,7 +66,7 @@ echo ">> waiting for Toxiproxy admin API (${TOXIPROXY_URL})"
 wait_for_api "${TOXIPROXY_URL}/version" "$DOCKER_CONFIG/toxiproxy.cid"
 
 echo ">> creating proxy '${TOXIPROXY_PROXY}': 127.0.0.1:${TOXIPROXY_LISTEN_PORT} -> ${EMULATOR_IP}:9010"
-create_code="$(curl --noproxy '*' --max-time 10 -s -o /dev/null -w '%{http_code}' \
+create_code="$(curl --noproxy '*' --max-time 60 -s -o /dev/null -w '%{http_code}' \
   -X POST "${TOXIPROXY_URL}/proxies" -H 'Content-Type: application/json' \
   -d "{\"name\":\"${TOXIPROXY_PROXY}\",\"listen\":\"0.0.0.0:${TOXIPROXY_LISTEN_PORT}\",\"upstream\":\"${EMULATOR_IP}:9010\",\"enabled\":true}")"
 if [ "$create_code" != "201" ] && [ "$create_code" != "200" ]; then

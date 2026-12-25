@@ -21,7 +21,7 @@ elif [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
   )
   for i in 0 1; do
     url="$rest/v1/${resources[$i]}"
-    if ! response="$(curl --noproxy '*' --max-time 10 -sS -w $'\n%{http_code}' \
+    if ! response="$(curl --noproxy '*' --max-time 60 -sS -w $'\n%{http_code}' \
         -X POST "$url" -H 'Content-Type: application/json' -d "${bodies[$i]}")"; then
       echo "failed to reach emulator admin API: $url" >&2
       exit 1
@@ -38,8 +38,8 @@ elif [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
 
   # Poll the database resource itself; creation can return before it is readable.
   ready=0
-  for ((deadline=SECONDS+10; SECONDS<deadline; )); do
-    if [ "$(curl --noproxy '*' --max-time 1 -s -o /dev/null -w '%{http_code}' \
+  for ((deadline=SECONDS+120; SECONDS<deadline; )); do
+    if [ "$(curl --noproxy '*' --max-time 5 -s -o /dev/null -w '%{http_code}' \
         "$rest/v1/${resources[1]}/adbc-test" 2>/dev/null)" = "200" ]; then
       ready=1
       break
@@ -47,7 +47,7 @@ elif [ -n "${SPANNER_EMULATOR_HOST:-}" ]; then
     sleep 0.25
   done
   if [ "$ready" -ne 1 ]; then
-    echo "emulator database adbc-test did not become ready at $rest within 10s" >&2
+    echo "emulator database adbc-test did not become ready at $rest within 120s" >&2
     exit 1
   fi
 

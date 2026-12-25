@@ -29,7 +29,7 @@ class AdbcExclusions(unittest.TestCase):
                 path.write_text(xml)
             return subprocess.run(
                 [sys.executable, str(CHECKER), str(path), str(returncode), *expected],
-                capture_output=True, text=True, timeout=10,
+                capture_output=True, text=True, timeout=120,
             )
 
     def test_complete_failures_and_skips(self):

@@ -35,8 +35,8 @@ docker run -d --pull always --name "$CONTAINER" --cidfile "$DOCKER_CONFIG/emulat
 # TCP-open precedes admin readiness; wait for a successful API response.
 echo ">> waiting for the emulator admin API (REST port ${REST_PORT})"
 ready=0
-for ((deadline=SECONDS+60; SECONDS<deadline; )); do
-  if [ "$(curl --noproxy '*' --max-time 1 -s -o /dev/null -w '%{http_code}' \
+for ((deadline=SECONDS+120; SECONDS<deadline; )); do
+  if [ "$(curl --noproxy '*' --max-time 5 -s -o /dev/null -w '%{http_code}' \
       "http://127.0.0.1:${REST_PORT}/v1/projects/emulator/instanceConfigs" 2>/dev/null)" = "200" ]; then
     ready=1
     break
@@ -44,7 +44,7 @@ for ((deadline=SECONDS+60; SECONDS<deadline; )); do
   sleep 0.5
 done
 if [ "$ready" -ne 1 ]; then
-  echo "emulator admin API (REST port ${REST_PORT}) not serving within 60s" >&2
+  echo "emulator admin API (REST port ${REST_PORT}) not serving within 120s" >&2
   docker logs "$(cat "$DOCKER_CONFIG/emulator.cid")" >&2 2>&1 || true
   exit 1
 fi

@@ -31,8 +31,8 @@ container_id="$(cat "$DOCKER_CONFIG/omni.cid")"
 echo ">> waiting for the Omni admin API"
 ready=0
 for ((deadline=SECONDS+120; SECONDS<deadline; )); do
-  if timeout 5 docker exec "$container_id" /google/spanner/bin/spanner \
-      databases list --timeout=3s >/dev/null 2>&1; then
+  if timeout 30 docker exec "$container_id" /google/spanner/bin/spanner \
+      databases list --timeout=20s >/dev/null 2>&1; then
     ready=1
     break
   fi
