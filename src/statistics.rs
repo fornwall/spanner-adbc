@@ -216,12 +216,12 @@ fn is_groupable(t: &str) -> bool {
 pub(crate) fn build(catalog: &str, schemas: Vec<SchemaStatistics>) -> Result<RecordBatch> {
     let out_schema = GET_STATISTICS_SCHEMA.clone();
     let db_schemas_field = field(out_schema.fields(), "catalog_db_schemas")?;
-    let db_schemas = struct_list(&db_schemas_field, &[schemas.len()], None, |f| {
-        match f.name().as_str() {
-            "db_schema_name" => Ok(Some(strings(schemas.iter().map(|s| s.db_schema.as_str())))),
-            "db_schema_statistics" => statistics_list(f, &schemas).map(Some),
-            _ => Ok(None),
-        }
+    let db_schemas = struct_list(&db_schemas_field, &[schemas.len()], None, &|f| {
+        Ok(match f.name().as_str() {
+            "db_schema_name" => Some(strings(schemas.iter().map(|s| s.db_schema.as_str()))),
+            "db_schema_statistics" => Some(statistics_list(f, &schemas)?),
+            _ => None,
+        })
     })?;
     RecordBatch::try_new(out_schema, vec![strings([catalog]), db_schemas]).map_err(arrow_err)
 }
@@ -230,7 +230,7 @@ pub(crate) fn build(catalog: &str, schemas: Vec<SchemaStatistics>) -> Result<Rec
 fn statistics_list(field: &FieldRef, schemas: &[SchemaStatistics]) -> Result<ArrayRef> {
     let lengths: Vec<usize> = schemas.iter().map(|s| s.statistics.len()).collect();
     let stats: Vec<&Statistic> = schemas.iter().flat_map(|s| &s.statistics).collect();
-    struct_list(field, &lengths, None, |f| {
+    struct_list(field, &lengths, None, &|f| {
         Ok(Some(match f.name().as_str() {
             "table_name" => strings(stats.iter().map(|s| s.table.as_str())),
             // NULL for table-level statistics.

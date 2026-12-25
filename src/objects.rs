@@ -315,14 +315,14 @@ fn build(depth: ObjectDepth, catalog: &str, schemas: &[DbSchema<'_>]) -> Result<
     } else {
         let with_tables = depth != ObjectDepth::Schemas;
         let with_columns = matches!(depth, ObjectDepth::All | ObjectDepth::Columns);
-        struct_list(&db_schemas_field, &[schemas.len()], None, |f| {
-            match f.name().as_str() {
-                "db_schema_name" => Ok(Some(strings(schemas.iter().map(|s| s.name)))),
+        struct_list(&db_schemas_field, &[schemas.len()], None, &|f| {
+            Ok(match f.name().as_str() {
+                "db_schema_name" => Some(strings(schemas.iter().map(|s| s.name))),
                 "db_schema_tables" if with_tables => {
-                    tables_list(f, catalog, schemas, with_columns).map(Some)
+                    Some(tables_list(f, catalog, schemas, with_columns)?)
                 }
-                _ => Ok(None),
-            }
+                _ => None,
+            })
         })?
     };
     RecordBatch::try_new(out_schema, vec![strings([catalog]), db_schemas]).map_err(arrow_err)
@@ -337,7 +337,7 @@ fn tables_list(
 ) -> Result<ArrayRef> {
     let lengths: Vec<usize> = schemas.iter().map(|s| s.tables.len()).collect();
     let tables: Vec<&Table> = schemas.iter().flat_map(|s| &s.tables).collect();
-    struct_list(field, &lengths, None, |f| match f.name().as_str() {
+    struct_list(field, &lengths, None, &|f| match f.name().as_str() {
         "table_name" => Ok(Some(strings(tables.iter().map(|t| t.name)))),
         "table_type" => Ok(Some(strings(tables.iter().map(|t| t.table_type)))),
         "table_columns" if with_columns => columns_list(f, &tables).map(Some),
@@ -350,7 +350,7 @@ fn tables_list(
 fn columns_list(field: &FieldRef, tables: &[&Table]) -> Result<ArrayRef> {
     let lengths: Vec<usize> = tables.iter().map(|t| t.columns.len()).collect();
     let columns: Vec<&Column> = tables.iter().flat_map(|t| &t.columns).collect();
-    struct_list(field, &lengths, None, |f| {
+    struct_list(field, &lengths, None, &|f| {
         Ok(match f.name().as_str() {
             "column_name" => Some(strings(columns.iter().map(|c| c.name))),
             "ordinal_position" => Some(Arc::new(Int32Array::from_iter_values(
@@ -384,7 +384,7 @@ fn columns_list(field: &FieldRef, tables: &[&Table]) -> Result<ArrayRef> {
 fn constraints_list(field: &FieldRef, catalog: &str, tables: &[&Table]) -> Result<ArrayRef> {
     let lengths: Vec<usize> = tables.iter().map(|t| t.constraints.len()).collect();
     let constraints: Vec<&Constraint> = tables.iter().flat_map(|t| &t.constraints).collect();
-    struct_list(field, &lengths, None, |f| match f.name().as_str() {
+    struct_list(field, &lengths, None, &|f| match f.name().as_str() {
         "constraint_name" => Ok(Some(strings(constraints.iter().map(|c| c.name)))),
         "constraint_type" => Ok(Some(strings(constraints.iter().map(|c| c.constraint_type)))),
         "constraint_column_names" => {
@@ -408,7 +408,7 @@ fn usages_list(field: &FieldRef, catalog: &str, constraints: &[&Constraint]) -> 
         .iter()
         .flat_map(|c| c.usages.iter().flatten())
         .collect();
-    struct_list(field, &lengths, Some(nulls), |f| {
+    struct_list(field, &lengths, Some(nulls), &|f| {
         Ok(match f.name().as_str() {
             "fk_catalog" => Some(strings(usages.iter().map(|_| catalog))),
             "fk_db_schema" => Some(strings(usages.iter().map(|u| u.db_schema))),

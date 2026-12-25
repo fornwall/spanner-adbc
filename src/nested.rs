@@ -92,7 +92,7 @@ pub(crate) fn struct_list(
     list_field: &FieldRef,
     lengths: &[usize],
     nulls: Option<NullBuffer>,
-    mut child: impl FnMut(&FieldRef) -> Result<Option<ArrayRef>>,
+    child: &dyn Fn(&FieldRef) -> Result<Option<ArrayRef>>,
 ) -> Result<ArrayRef> {
     let item = list_item(list_field)?;
     let fields = struct_fields(&item)?;
