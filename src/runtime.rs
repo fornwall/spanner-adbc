@@ -234,16 +234,16 @@ async fn prefetch_loop<S: ChunkSource>(
 
 /// Create a new multi-thread runtime for the driver.
 pub(crate) fn new_runtime() -> Result<SharedRuntime> {
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .thread_name("spanner-adbc")
-        .build()
-        .map_err(|e| {
-            err(
-                format!("failed to build Tokio runtime: {e}"),
-                Status::Internal,
-            )
-        })?;
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder.enable_all().thread_name("spanner-adbc");
+    #[cfg(all(unix, feature = "ffi"))]
+    builder.on_thread_start(crate::ffi::block_sigpipe);
+    let runtime = builder.build().map_err(|e| {
+        err(
+            format!("failed to build Tokio runtime: {e}"),
+            Status::Internal,
+        )
+    })?;
     Ok(Arc::new(DriverRuntime {
         runtime: Some(runtime),
         pid: std::process::id(),

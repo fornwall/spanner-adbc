@@ -338,3 +338,21 @@ fn releasing_the_driver_twice_reports_invalid_state() {
     );
     unsafe { (error.release.unwrap())(&raw mut error) };
 }
+
+/// A server closing a connection killed C and C++ hosts, which leave `SIGPIPE` at its default.
+#[cfg(unix)]
+#[test]
+fn runtime_threads_block_sigpipe() {
+    let runtime = crate::runtime::new_runtime().unwrap();
+    let blocked = runtime.block_on(async {
+        tokio::spawn(async {
+            unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::pthread_sigmask(libc::SIG_BLOCK, std::ptr::null(), &raw mut set);
+                libc::sigismember(&raw const set, libc::SIGPIPE) == 1
+            }
+        })
+        .await
+    });
+    assert!(blocked.unwrap());
+}

@@ -200,6 +200,21 @@ unsafe fn pin_module_containing(address: *const c_void) {
     unsafe { GetModuleHandleExW(flags, address.cast(), &raw mut module) };
 }
 
+/// Block `SIGPIPE` on the calling thread, which must be one of the driver's own.
+///
+/// A C or C++ host leaves the signal at its default, so a runtime thread writing to a connection
+/// that the server closed would terminate the process. Before Rust 1.102, std only suppresses it
+/// for plain socket writes, while HTTP/2 and TLS use vectored ones.
+#[cfg(unix)]
+pub(crate) fn block_sigpipe() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+    }
+}
+
 /// The driver's own entry point, for callers that name it.
 ///
 /// # Safety
