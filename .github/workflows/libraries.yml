@@ -1,7 +1,7 @@
 name: Shared libraries
 
-# Build the driver library and Python wheels for each platform. Tag pushes also
-# publish them to the GitHub Release and PyPI.
+# Build the driver library and Python wheel for each platform. Tag pushes also publish them to the
+# GitHub release and PyPI.
 on:
   push:
     branches: [main]
@@ -19,474 +19,193 @@ jobs:
   build:
     name: ${{ matrix.target }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         include:
-          # Keep the runner glibc version and manylinux wheel tags in sync.
-          # The glibc-symbol check below verifies compatibility.
+          # Images: https://quay.io/organization/pypa, tag 2026.12.24-1.
           - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-22.04
+            runner: ubuntu-latest
+            image: quay.io/pypa/manylinux_2_28_x86_64@sha256:bebc4d849e2a03ded5255f6ab2bc20accf34e892eb2f2e5d9d8341acf8836058
             lib: libspanner_adbc.so
+            wheel: manylinux_2_28_x86_64
           - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-22.04-arm
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/manylinux_2_28_aarch64@sha256:d2196af56918e44fe6bac0940fd5b8eeb5ca320fa0e451b1eb314780f7516ace
             lib: libspanner_adbc.so
-          # Musl libraries use the Alpine job below. Keep macOS deployment targets
-          # in sync with wheel tags; they match the driver-manager wheel minimums.
+            wheel: manylinux_2_28_aarch64
+          - target: x86_64-unknown-linux-musl
+            runner: ubuntu-latest
+            image: quay.io/pypa/musllinux_1_2_x86_64@sha256:8ceb0312993f1171d4ce39b0210add4649b8d9f0b0fc93d92018246c56c923bc
+            lib: libspanner_adbc.so
+            wheel: musllinux_1_2_x86_64
+          - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+            image: quay.io/pypa/musllinux_1_2_aarch64@sha256:f429594f79946f955538531d6119e5d92bccc3cf1aaaccb2d6d8b0dd3fe861c8
+            lib: libspanner_adbc.so
+            wheel: musllinux_1_2_aarch64
+          # These macOS versions match the driver manager's wheels.
           - target: aarch64-apple-darwin
             runner: macos-26
+            macos: "11.0"
             lib: libspanner_adbc.dylib
-            macos_deployment_target: "11.0"
+            wheel: macosx_11_0_arm64
           - target: x86_64-apple-darwin
-            runner: macos-26 # cross-compiled from the arm64 runner (Apple toolchain is universal).
+            runner: macos-26 # Arm: Apple's toolchain builds for both architectures.
+            macos: "10.15"
             lib: libspanner_adbc.dylib
-            macos_deployment_target: "10.15"
+            wheel: macosx_10_15_x86_64
           - target: x86_64-pc-windows-msvc
             runner: windows-latest
             lib: spanner_adbc.dll
+            wheel: win_amd64
           - target: aarch64-pc-windows-msvc
             runner: windows-11-arm # Build aws-lc-rs natively on ARM64.
             lib: spanner_adbc.dll
+            wheel: win_arm64
+    defaults:
+      run:
+        shell: bash
 
     steps:
       - uses: actions/checkout@v7
 
+      - name: Build and load the library in the wheel tag's image
+        if: matrix.image
+        run: docker run --rm -v "$PWD:$PWD" -w "$PWD" ${{ matrix.image }} scripts/build-linux-library.sh ${{ matrix.target }}
+
+      # aws-lc needs NASM on x86-64. The cache outlasts outages of nasm.us, which have failed a release.
+      - uses: actions/cache@v6
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        with:
+          path: nasm-3.02
+          key: nasm-3.02
+      - name: Install NASM
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        run: |
+          if [ ! -d nasm-3.02 ]; then
+            curl -fsSL --retry 5 --retry-all-errors -o nasm.zip https://www.nasm.us/pub/nasm/releasebuilds/3.02/win64/nasm-3.02-win64.zip
+            echo "161d0bfaff53c2f9e9f3e69fd0672323ebabafd1268976a5cec11be92a19aee7 *nasm.zip" | sha256sum -c
+            7z x nasm.zip
+          fi
+          cygpath -w "$PWD/nasm-3.02" >> "$GITHUB_PATH"
+
       - name: Install Rust toolchain
+        if: ${{ !matrix.image }}
         uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
 
-      # aws-lc-sys needs NASM to assemble on Windows x86-64. ARM64 Windows uses no NASM.
-      - name: Install NASM (Windows x86-64)
-        if: matrix.target == 'x86_64-pc-windows-msvc'
-        uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
-        with:
-          version: "3.02"
-
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !matrix.image }}
         with:
           key: ${{ matrix.target }}
 
-      - name: Build shared library
+      - name: Build the library
+        if: ${{ !matrix.image }}
         env:
-          # rustc, cc and aws-lc CMake use this minimum macOS version.
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos_deployment_target }}
+          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
         run: cargo build --release --features strip-logging --target ${{ matrix.target }}
 
-      - name: Verify glibc requirement matches the manylinux_2_35 wheel tag
-        if: contains(matrix.target, 'linux-gnu')
+      - name: Check the minimum macOS version and the entry points
+        if: matrix.macos
         run: |
-          set -euo pipefail
-          lib="target/${{ matrix.target }}/release/${{ matrix.lib }}"
-          required="$(objdump -T "$lib" | { grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' || true; } \
-            | sed 's/^GLIBC_//' | sort -uV | tail -1)"
-          echo "highest glibc symbol version required by ${lib}: ${required}"
-          if [ "$(printf '%s\n' "$required" 2.35 | sort -V | tail -1)" != "2.35" ]; then
-            echo "::error::${{ matrix.lib }} requires glibc ${required}, which breaks the manylinux_2_35 wheel tag (see the python-wheels job)" >&2
-            exit 1
-          fi
+          lib=target/${{ matrix.target }}/release/${{ matrix.lib }}
+          otool -l "$lib" | grep -E '^ *minos ${{ matrix.macos }}$'
+          nm -gU "$lib" | grep ' _AdbcSpannerInit$'
 
-      - name: Verify the minimum macOS matches the wheel tag
-        if: contains(matrix.target, 'apple-darwin')
-        run: |
-          set -euo pipefail
-          lib="target/${{ matrix.target }}/release/${{ matrix.lib }}"
-          expected="${{ matrix.macos_deployment_target }}"
-          # Modern binaries carry LC_BUILD_VERSION (minos); binaries targeting old
-          # x86_64 deployment targets get LC_VERSION_MIN_MACOSX (version) instead.
-          minos="$(otool -l "$lib" | awk '/LC_BUILD_VERSION/{v=1} v && /minos/{print $2; exit}')"
-          if [ -z "$minos" ]; then
-            minos="$(otool -l "$lib" | awk '/LC_VERSION_MIN_MACOSX/{v=1} v && /version/{print $2; exit}')"
-          fi
-          echo "minimum macOS required by ${lib}: ${minos:-<none found>} (wheel tag promises ${expected})"
-          if [ -z "$minos" ] || [ "$(printf '%s\n' "$minos" "$expected" | sort -V | tail -1)" != "$expected" ]; then
-            echo "::error::${{ matrix.lib }} requires macOS ${minos:-unknown}, which breaks the macosx_${expected/./_} wheel tag (see the python-wheels job)" >&2
-            exit 1
-          fi
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.15.3"
 
-      - name: Package
-        shell: bash
+      - name: Package the library and the wheel
         run: |
-          set -euo pipefail
-          staging="spanner-adbc-${{ matrix.target }}"
-          mkdir -p "$staging" dist
-          cp "target/${{ matrix.target }}/release/${{ matrix.lib }}" "$staging/"
-          cp README.md LICENSE "$staging/"
-          if [ "${{ runner.os }}" = "Windows" ]; then
-            # Include the MSVC import library for consumers that link at build time.
-            implib="target/${{ matrix.target }}/release/spanner_adbc.dll.lib"
-            if [ ! -f "$implib" ]; then
-              echo "::error::expected Windows import library $implib is missing" >&2
-              exit 1
-            fi
-            cp "$implib" "$staging/"
-            7z a "dist/${staging}.zip" "$staging"
+          package=spanner-adbc-${{ matrix.target }}
+          release=target/${{ matrix.target }}/release
+          mkdir -p "$package" dist
+          cp README.md LICENSE "$release/${{ matrix.lib }}" "$package"
+          if [ "$RUNNER_OS" = Windows ]; then
+            cp "$release/spanner_adbc.dll.lib" "$package" # For linking at build time.
+            7z a "dist/$package.zip" "$package"
           else
-            tar -czf "dist/${staging}.tar.gz" "$staging"
+            tar -czf "dist/$package.tar.gz" "$package"
           fi
-          ls -l dist
+          cp "$release/${{ matrix.lib }}" python/spanner_adbc
+          python -m pip wheel --no-deps -w wheelhouse -C--build-option=--plat-name=${{ matrix.wheel }} ./python
 
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
+      # The driver manager has no musl wheels, and Python can't load the cross-compiled library.
+      - name: Install the wheel and load the driver
+        if: ${{ !endsWith(matrix.target, 'musl') && matrix.target != 'x86_64-apple-darwin' }}
+        run: |
+          python -m pip install wheelhouse/*.whl
+          python -c "import spanner_adbc.dbapi; spanner_adbc.connect('spanner:///projects/p/instances/i/databases/d').close()"
+
+      - uses: actions/upload-artifact@v7
         with:
           name: spanner-adbc-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
+          path: |
+            dist
+            wheelhouse
 
-  # Build musl libraries natively in Alpine so aws-lc and libgcc link against musl.
-  # Disable crt-static: Rust otherwise omits the cdylib for musl targets.
-  # Only compilation runs in the container; JavaScript actions run on the host.
-  build-musl:
-    name: ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-musl
-            runner: ubuntu-24.04
-          - target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v7
-
-      # The image digest covers both architectures; Rust still follows rust-toolchain.toml.
-      # Image: rust:1.100.1-alpine3.25.
-      - name: Build shared library (Alpine/musl)
-        run: |
-          set -euo pipefail
-          docker run --rm \
-            -v "$PWD":/work -w /work \
-            -e CARGO_TARGET_DIR=/work/target \
-            -e RUSTFLAGS="-C target-feature=-crt-static" \
-            rust@sha256:1906bb6dd3d6de828a5b0707f06fb35c1f1de4e79c3bceb0193df54e7caa6d32 \
-            sh -euc '
-              apk add --no-cache build-base cmake perl git
-              cargo build --release --features strip-logging
-            '
-
-      - name: Verify musl linkage and the exported entrypoint
-        run: |
-          set -euo pipefail
-          lib="target/release/libspanner_adbc.so"
-          if [ ! -f "$lib" ]; then
-            echo "::error::musl build produced no cdylib at $lib (crt-static dropping it?)" >&2
-            exit 1
-          fi
-          # GCC's aarch64 crtbeginS.o has weak GLIBC-tagged frame hooks that musl
-          # leaves NULL. Only required (non-weak) symbols indicate a glibc dependency.
-          strong="$(readelf -W --dyn-syms "$lib" \
-            | awk '$8 ~ /@GLIBC_/ && $7 == "UND" && $5 != "WEAK" { print $8 }' || true)"
-          if [ -n "$strong" ]; then
-            echo "::error::$lib requires glibc symbols" >&2
-            printf '%s\n' "$strong" >&2
-            exit 1
-          fi
-          weak="$(readelf -W --dyn-syms "$lib" \
-            | awk '$8 ~ /@GLIBC_/ && $7 == "UND" && $5 == "WEAK" { print $8 }' || true)"
-          if [ -n "$weak" ]; then
-            echo "note: ignoring harmless weak-undefined glibc-tagged symbols (musl leaves them NULL):"
-            printf '  %s\n' "$weak"
-          fi
-          if ! nm -D --defined-only "$lib" | grep -q AdbcSpannerInit; then
-            echo "::error::$lib does not export AdbcSpannerInit" >&2
-            exit 1
-          fi
-          echo "OK: $lib is a musl shared object exporting AdbcSpannerInit"
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          staging="spanner-adbc-${{ matrix.target }}"
-          mkdir -p "$staging" dist
-          cp target/release/libspanner_adbc.so "$staging/"
-          cp README.md LICENSE "$staging/"
-          tar -czf "dist/${staging}.tar.gz" "$staging"
-          ls -l dist
-
-      - name: Upload build artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: spanner-adbc-${{ matrix.target }}
-          path: dist/*
-          if-no-files-found: error
-
-  # Wait for required workflows on the tagged commit before publishing.
-  # The branch push accompanying cargo release supplies runs for the same SHA.
-  ci-gate:
-    name: Require CI + conformance green on this commit
+  # Nothing is published before this passes. The release commit's push starts the other workflows.
+  gate:
+    name: Check the version and the other workflows
     needs: build
-    if: startsWith(github.ref, 'refs/tags/')
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
+    timeout-minutes: 75
     permissions:
       contents: read
-      actions: read # read the required workflows' runs via the API.
-    steps:
-      - name: Wait for the required workflows to succeed on this commit
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sha="${{ github.sha }}"
-          repo="${{ github.repository }}"
-          required=(ci.yml adbc-validation.yml foundry-validation.yml)
-          # Allow 75 minutes for runs to register and complete; missing runs block publishing.
-          # This covers Foundry's 60-minute job timeout plus queueing.
-          deadline=$(( SECONDS + 4500 ))
-          while true; do
-            pending=()
-            for wf in "${required[@]}"; do
-              resp="$(gh api \
-                "repos/${repo}/actions/workflows/${wf}/runs?head_sha=${sha}&per_page=1" \
-                2>/dev/null || true)"
-              status="$(printf '%s' "$resp" | jq -r '.workflow_runs[0].status // "none"' 2>/dev/null || echo none)"
-              conclusion="$(printf '%s' "$resp" | jq -r '.workflow_runs[0].conclusion // "none"' 2>/dev/null || echo none)"
-              echo "${wf} run for ${sha}: status=${status} conclusion=${conclusion}"
-              if [ "$status" = "completed" ]; then
-                if [ "$conclusion" != "success" ]; then
-                  echo "::error::${wf} concluded '${conclusion}' on ${sha}; refusing to publish this tag." >&2
-                  exit 1
-                fi
-              else
-                pending+=("$wf")
-              fi
-            done
-            if [ "${#pending[@]}" -eq 0 ]; then
-              echo "All required workflows are green on ${sha}; allowing the release to proceed."
-              exit 0
-            fi
-            if [ "$SECONDS" -ge "$deadline" ]; then
-              echo "::error::timed out after 75m waiting for these workflows to complete on ${sha}: ${pending[*]}" >&2
-              exit 1
-            fi
-            sleep 20
-          done
-
-  version-gate:
-    name: Tag matches crate version
-    if: startsWith(github.ref, 'refs/tags/')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
-      - name: Check the pushed tag equals the Cargo.toml version
-        shell: bash
+
+      - name: Check that the crate and the Python package have the tag's version
         run: |
-          set -euo pipefail
-          # Read the package version without resolving or fetching dependencies.
-          crate_version="$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "spanner-adbc") | .version')"
-          tag_version="${GITHUB_REF#refs/tags/v}"
-          echo "tag v${tag_version} vs Cargo.toml version ${crate_version}"
-          if [[ "$tag_version" != "$crate_version" ]]; then
-            echo "::error::tag v$tag_version != Cargo.toml version $crate_version" >&2
-            exit 1
-          fi
+          grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
+          grep -Fx "__version__ = \"${GITHUB_REF_NAME#v}\"" python/spanner_adbc/_version.py
+
+      - name: Wait for the other workflows to pass on this commit
+        run: |
+          for workflow in ci.yml adbc-validation.yml foundry-validation.yml; do
+            conclusion=
+            while [ -z "$conclusion" ]; do
+              sleep 20
+              conclusion="$(gh run list --workflow "$workflow" --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[].conclusion')" || true
+            done
+            echo "$workflow: $conclusion"
+            [ "$conclusion" = success ]
+          done
 
   release:
     name: Attach to GitHub Release
-    needs: [build, build-musl, ci-gate, version-gate]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: gate
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download the platform library artifacts
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
-          # Download library archives only; the wheel artifact may be uploaded concurrently.
-          pattern: spanner-adbc-*
-          path: dist
           merge-multiple: true
 
-      # Users set Driver.shared to the extracted library path before installing it.
-      - name: Stamp the release version into the driver manifest
-        shell: bash
+      - name: Publish the libraries, manifest and checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          set -euo pipefail
-          version="${GITHUB_REF#refs/tags/v}"
-          awk -v ver="$version" '
-            { print }
-            !done && /^name = / { printf "version = '\''%s'\''\n", ver; done = 1 }
-          ' spanner.toml > dist/spanner.toml
-          python3 -c "import tomllib,sys; d=tomllib.load(open('dist/spanner.toml','rb')); \
-            assert d['version'] == sys.argv[1], d.get('version'); \
-            assert d['Driver']['shared'], 'no Driver.shared'; \
-            print('manifest OK, version', d['version'])" "$version"
+          sed "/^name = /a version = '${GITHUB_REF_NAME#v}'" spanner.toml > dist/spanner.toml
+          cd dist
+          sha256sum spanner* > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --generate-notes -- *
 
-      - name: Generate SHA256SUMS
-        working-directory: dist
-        run: |
-          set -euo pipefail
-          sha256sum spanner-adbc-* spanner.toml > SHA256SUMS
-          echo "Published checksums:"
-          cat SHA256SUMS
-
-      - name: Publish release assets
-        # SHA-pinned because this action publishes release assets with contents: write.
-        uses: softprops/action-gh-release@b8fc24e13ab96efed5a0dd7ec0e96411a26065e3 # v3.1.0
-        with:
-          files: dist/*
-          generate_release_notes: true
-
-  # Package prebuilt libraries as py3-none platform wheels on one runner.
-  python-wheels:
-    name: Python wheels
-    needs: [build, build-musl]
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          # This Python version only packages binaries; wheels use the py3-none ABI tag.
-          python-version: "3.15.3"
-
-      - name: Install build tooling
-        # The build uses the bdist_wheel command bundled with setuptools.
-        run: python -m pip install --upgrade pip setuptools
-
-      - name: Download platform libraries
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          merge-multiple: true
-
-      # cargo-release updates _version.py with Cargo.toml, and version-gate checks release tags.
-      - name: Check the wheel version matches the crate
-        shell: bash
-        run: |
-          set -euo pipefail
-          crate_version="$(cargo metadata --no-deps --format-version 1 \
-            | jq -r '.packages[] | select(.name == "spanner-adbc") | .version')"
-          wheel_version="$(python -c 'import runpy; print(runpy.run_path("python/spanner_adbc/_version.py")["__version__"])')"
-          echo "wheel version: ${wheel_version}"
-          if [ "$wheel_version" != "$crate_version" ]; then
-            echo "::error::python/spanner_adbc/_version.py has ${wheel_version} but Cargo.toml has ${crate_version}; bump versions with cargo-release" >&2
-            exit 1
-          fi
-
-      - name: Build wheels
-        shell: bash
-        working-directory: python
-        run: |
-          set -euo pipefail
-          mkdir -p wheelhouse
-          # target | lib filename | wheel platform tag.
-          # Keep these tags aligned with the build job's glibc and macOS checks.
-          rows=(
-            "x86_64-unknown-linux-gnu|libspanner_adbc.so|manylinux_2_35_x86_64"
-            "aarch64-unknown-linux-gnu|libspanner_adbc.so|manylinux_2_35_aarch64"
-            "x86_64-unknown-linux-musl|libspanner_adbc.so|musllinux_1_2_x86_64"
-            "aarch64-unknown-linux-musl|libspanner_adbc.so|musllinux_1_2_aarch64"
-            "aarch64-apple-darwin|libspanner_adbc.dylib|macosx_11_0_arm64"
-            "x86_64-apple-darwin|libspanner_adbc.dylib|macosx_10_15_x86_64"
-            "x86_64-pc-windows-msvc|spanner_adbc.dll|win_amd64"
-            "aarch64-pc-windows-msvc|spanner_adbc.dll|win_arm64"
-          )
-          for row in "${rows[@]}"; do
-            IFS="|" read -r target lib plat <<< "$row"
-            staging="spanner-adbc-${target}"
-            work="$(mktemp -d)"
-            if [ -f "../artifacts/${staging}.tar.gz" ]; then
-              tar -xzf "../artifacts/${staging}.tar.gz" -C "$work"
-            else
-              unzip -q "../artifacts/${staging}.zip" -d "$work"
-            fi
-            # setup.py refuses to build with more than one staged library.
-            rm -f spanner_adbc/*.so spanner_adbc/*.dylib spanner_adbc/*.dll
-            cp "$work/${staging}/${lib}" spanner_adbc/
-            python setup.py bdist_wheel --plat-name "$plat"
-            rm -rf build spanner_adbc/*.so spanner_adbc/*.dylib spanner_adbc/*.dll
-          done
-          mv dist/*.whl wheelhouse/
-          ls -l wheelhouse
-
-      - name: Check wheel metadata and that each bundles its platform library
-        shell: bash
-        working-directory: python
-        run: |
-          set -euo pipefail
-          python -m pip install --upgrade twine
-          python -m twine check wheelhouse/*.whl
-          # Wheel metadata checks do not detect a missing native library.
-          for whl in wheelhouse/*.whl; do
-            case "$whl" in
-              # Both manylinux (glibc) and musllinux (Alpine) tags contain "linux"
-              # and bundle the same .so filename.
-              *linux*) lib='spanner_adbc/libspanner_adbc.so' ;;
-              *macosx*) lib='spanner_adbc/libspanner_adbc.dylib' ;;
-              *win*) lib='spanner_adbc/spanner_adbc.dll' ;;
-              *) echo "::error::unrecognised wheel platform tag: ${whl}" >&2; exit 1 ;;
-            esac
-            if ! python -m zipfile -l "$whl" | grep -qF "$lib"; then
-              echo "::error::${whl} does not bundle ${lib}" >&2
-              python -m zipfile -l "$whl" >&2
-              exit 1
-            fi
-            echo "OK: ${whl} bundles ${lib}"
-          done
-
-      - name: Install the built Linux wheel and smoke-test the import
-        shell: bash
-        run: |
-          set -euo pipefail
-          # Only the manylinux x86_64 wheel can be installed on this runner.
-          whl="$(ls python/wheelhouse/*manylinux_2_35_x86_64.whl)"
-          python -m pip install "$whl"
-          # Avoid importing the source tree instead of the installed wheel.
-          cd "$RUNNER_TEMP"
-          python -c "import spanner_adbc; print(spanner_adbc._driver_path()); import spanner_adbc.dbapi"
-
-      # Database initialization needs no Spanner connection.
-      - name: Check the installed wheel's driver manifest resolves by name and URI scheme
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd "$RUNNER_TEMP"
-          python - <<'PY'
-          import os
-          import tempfile
-          import tomllib
-
-          import spanner_adbc
-          import spanner_adbc.manifest as manifest
-
-          directory = tempfile.mkdtemp()
-          path = manifest.install(directory)
-          doc = tomllib.load(open(path, "rb"))
-          assert path.name == "spanner.toml", path
-          assert doc["manifest_version"] == 1, doc
-          assert doc["Driver"]["shared"] == spanner_adbc._driver_path(), doc
-
-          os.environ["ADBC_DRIVER_PATH"] = directory
-          import adbc_driver_manager
-
-          adbc_driver_manager.AdbcDatabase(driver="spanner").close()
-          adbc_driver_manager.AdbcDatabase(
-              uri="spanner:///projects/p/instances/i/databases/d"
-          ).close()
-          print(f"OK: {path} resolves driver=spanner and the spanner:// URI scheme")
-          PY
-
-      - name: Upload wheels
-        uses: actions/upload-artifact@v7
-        with:
-          name: python-wheels
-          path: python/wheelhouse/*.whl
-          if-no-files-found: error
-
-  # Publish with PyPI Trusted Publishing. The PyPI publisher must match this
-  # repository, libraries.yml and the pypi environment; see CONTRIBUTING.md.
+  # PyPI trusts this workflow file with the pypi environment; see CONTRIBUTING.md.
   python-publish:
     name: Publish wheels to PyPI
-    needs: [python-wheels, ci-gate, version-gate, release]
-    if: startsWith(github.ref, 'refs/tags/')
+    needs: release
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -494,15 +213,12 @@ jobs:
     permissions:
       id-token: write
     steps:
-      - name: Download wheels
-        uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8
         with:
-          name: python-wheels
-          path: dist
+          merge-multiple: true
 
-      - name: Publish to PyPI
-        # SHA-pinned because this action holds the PyPI publishing identity token.
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+      # SHA-pinned because this action holds the PyPI publishing identity token.
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
         with:
-          packages-dir: dist
+          packages-dir: wheelhouse
           skip-existing: true

@@ -63,7 +63,8 @@ Before moving the Google Cloud crates to crates.io, check that the releases have
 uses, and that `spanner-grpc-mock` is published. Then update these together:
 
 - The dependencies in `Cargo.toml`.
-- `allow-git` in `deny.toml` and `publish = false`, once no git dependency is left.
+- `allow-git` in `deny.toml`, `publish = false` and `scripts/fetch-google-cloud-rust.sh`, once no git
+  dependency is left.
 - The notes in [README.md](README.md#rust), this file and [AGENTS.md](AGENTS.md#dependencies).
 
 ## Releasing

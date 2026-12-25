@@ -261,7 +261,7 @@ moving the environment. `python -m spanner_adbc.manifest path` prints where it g
 
 | Platform | Wheel tag |
 | --- | --- |
-| Linux x86-64 and aarch64, glibc 2.35+ | `manylinux_2_35` |
+| Linux x86-64 and aarch64, glibc 2.28+ | `manylinux_2_28` |
 | Linux x86-64 and aarch64, musl 1.2+ | `musllinux_1_2` |
 | macOS 11+ arm64 | `macosx_11_0_arm64` |
 | macOS 10.15+ x86-64 | `macosx_10_15_x86_64` |
