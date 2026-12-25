@@ -1,15 +1,7 @@
-// Spanner override: idx PRIMARY KEY, native TIMESTAMP columns. The case includes
-// 9999-12-31 (outside Arrow's nanosecond range), so read under the microseconds mode
-// (spanner.max_timestamp_precision, PR #132) -> Timestamp(Microsecond, "UTC") over the
-// full 0001-9999 range, matching the case's tsu:UTC expected schema. Reverted after.
-
 // part: metadata
 
-[setup]
-drop = "test_timestamptz"
-
-[setup.connection.options]
-"spanner.max_timestamp_precision" = { apply = "microseconds", revert = "nanoseconds_error_on_overflow" }
+[setup.statement.options]
+"spanner.max_timestamp_precision" = "microseconds"
 
 // part: setup_query
 

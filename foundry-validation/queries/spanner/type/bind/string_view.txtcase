@@ -1,6 +1,3 @@
-// Spanner override: explicit PRIMARY KEY, native type name, and an explicit INSERT
-// column list. The driver binds Arrow Utf8View params (src/bind.rs) like Utf8.
-
 // part: setup_query
 
 CREATE TABLE test_string_view (

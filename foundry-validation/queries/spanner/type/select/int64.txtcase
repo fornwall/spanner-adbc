@@ -1,5 +1,3 @@
-// Spanner override: idx PRIMARY KEY, native res type name.
-
 // part: setup_query
 
 CREATE TABLE test_int64 (

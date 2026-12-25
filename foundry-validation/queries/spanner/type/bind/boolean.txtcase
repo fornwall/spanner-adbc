@@ -1,5 +1,3 @@
-// Spanner override: explicit PRIMARY KEY, native type name, and an explicit INSERT column list.
-
 // part: setup_query
 
 CREATE TABLE test_boolean (

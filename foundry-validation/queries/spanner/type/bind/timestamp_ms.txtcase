@@ -1,12 +1,7 @@
-// Preserve the upstream timestamp input and instants; read back in UTC with an exact supported unit.
-
 // part: metadata
 
-[setup]
-drop = "test_timestamp"
-
-[setup.connection.options]
-"spanner.max_timestamp_precision" = { apply = "microseconds", revert = "nanoseconds_error_on_overflow" }
+[setup.statement.options]
+"spanner.max_timestamp_precision" = "microseconds"
 
 // part: setup_query
 

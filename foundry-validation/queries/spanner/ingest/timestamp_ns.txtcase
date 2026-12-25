@@ -1,5 +1,3 @@
-// Preserve the upstream timestamp input and instants; read back in UTC with an exact supported unit.
-
 // part: expected_schema
 
 {

@@ -1,6 +1,3 @@
-// Spanner override: FLOAT32 cannot be a primary key, so declare no key at all (Spanner keys
-// such a table on a hidden `rowid` of its own) and keep res a plain column.
-
 // part: setup_query
 
 CREATE TABLE test_float32 (

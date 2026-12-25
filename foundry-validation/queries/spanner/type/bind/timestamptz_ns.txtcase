@@ -1,12 +1,3 @@
-// Spanner override: idx PRIMARY KEY, native TIMESTAMP columns. The case's ns values sit
-// at the i64 nanosecond boundaries (~1677 / ~2262), which ARE inside Arrow's nanosecond
-// range, so the default (nanosecond) read path round-trips them; no option needed.
-
-// part: metadata
-
-[setup]
-drop = "test_timestamptz"
-
 // part: setup_query
 
 CREATE TABLE test_timestamptz (

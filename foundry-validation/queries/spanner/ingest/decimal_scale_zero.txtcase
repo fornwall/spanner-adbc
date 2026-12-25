@@ -1,5 +1,3 @@
-// Keep the upstream input; validate Spanner's canonical readback type.
-
 // part: expected_schema
 
 {

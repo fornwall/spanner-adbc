@@ -1,5 +1,3 @@
-// Keep the upstream bound Arrow data and assert Spanner's canonical readback.
-
 // part: setup_query
 
 CREATE TABLE test_int16 (

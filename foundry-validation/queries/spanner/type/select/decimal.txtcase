@@ -1,5 +1,3 @@
-// Use native GoogleSQL types; preserve the upstream values and assert the canonical Arrow schema.
-
 // part: setup_query
 
 CREATE TABLE test_decimal (
