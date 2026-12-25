@@ -145,11 +145,11 @@ fn cancel_handle_reports_ok_when_nothing_is_in_flight() {
 
 /// One step of a [`ScriptedSource`]: a ready chunk (or error), or a fetch that never completes.
 enum Step {
-    Chunk(Result<Vec<i32>>),
+    Chunk(Result<i32>),
     NeverCompletes,
 }
 
-/// Replays a script of chunks, counting fetches. Past the end it returns empty chunks.
+/// Replays a script of chunks, counting fetches.
 struct ScriptedSource {
     steps: std::collections::VecDeque<Step>,
     calls: Arc<AtomicUsize>,
@@ -167,16 +167,16 @@ impl ScriptedSource {
 }
 
 impl ChunkSource for ScriptedSource {
-    type Row = i32;
+    type Chunk = i32;
 
-    fn next_chunk(&mut self) -> impl Future<Output = Result<Vec<i32>>> + Send {
+    fn next_chunk(&mut self) -> impl Future<Output = Result<Option<i32>>> + Send {
         self.calls.fetch_add(1, Ordering::SeqCst);
         let step = self.steps.pop_front();
         async move {
             match step {
-                Some(Step::Chunk(chunk)) => chunk,
+                Some(Step::Chunk(chunk)) => chunk.map(Some),
                 Some(Step::NeverCompletes) => std::future::pending().await,
-                None => Ok(Vec::new()),
+                None => Ok(None),
             }
         }
     }
@@ -200,16 +200,16 @@ fn wait_for_calls(calls: &AtomicUsize, at_least: usize) {
 fn prefetch_delivers_chunks_in_order_and_runs_ahead() {
     let runtime = new_runtime().unwrap();
     let (source, calls) = ScriptedSource::new(vec![
-        Step::Chunk(Ok(vec![1])),
-        Step::Chunk(Ok(vec![2, 3])),
-        Step::Chunk(Ok(vec![4])),
+        Step::Chunk(Ok(1)),
+        Step::Chunk(Ok(2)),
+        Step::Chunk(Ok(3)),
     ]);
     let (mut rx, task) = spawn_prefetch(&runtime, CancelSignal::new(), source);
     // Chunk 1 is buffered and chunk 2 is being fetched before anything is consumed.
     wait_for_calls(&calls, 2);
-    assert_eq!(rx.blocking_recv().unwrap().unwrap(), vec![1]);
-    assert_eq!(rx.blocking_recv().unwrap().unwrap(), vec![2, 3]);
-    assert_eq!(rx.blocking_recv().unwrap().unwrap(), vec![4]);
+    assert_eq!(rx.blocking_recv().unwrap().unwrap(), 1);
+    assert_eq!(rx.blocking_recv().unwrap().unwrap(), 2);
+    assert_eq!(rx.blocking_recv().unwrap().unwrap(), 3);
     assert!(
         rx.blocking_recv().is_none(),
         "drained source closes the channel"
@@ -221,11 +221,11 @@ fn prefetch_delivers_chunks_in_order_and_runs_ahead() {
 fn prefetch_surfaces_a_fetch_error_then_stops() {
     let runtime = new_runtime().unwrap();
     let (source, _calls) = ScriptedSource::new(vec![
-        Step::Chunk(Ok(vec![1])),
+        Step::Chunk(Ok(1)),
         Step::Chunk(Err(err("stream broke", Status::IO))),
     ]);
     let (mut rx, task) = spawn_prefetch(&runtime, CancelSignal::new(), source);
-    assert_eq!(rx.blocking_recv().unwrap().unwrap(), vec![1]);
+    assert_eq!(rx.blocking_recv().unwrap().unwrap(), 1);
     let error = rx.blocking_recv().unwrap().unwrap_err();
     assert_eq!(error.status, Status::IO);
     assert!(
@@ -249,15 +249,15 @@ fn prefetch_cancel_aborts_an_in_flight_fetch() {
     runtime.block_on(task).unwrap();
 }
 
-/// Cancels from inside a fetch that still returns rows.
+/// Cancels from inside a fetch that still returns a chunk.
 struct CancelledMidFetch(CancelSignal);
 
 impl ChunkSource for CancelledMidFetch {
-    type Row = i32;
+    type Chunk = i32;
 
-    async fn next_chunk(&mut self) -> Result<Vec<i32>> {
+    async fn next_chunk(&mut self) -> Result<Option<i32>> {
         self.0.signal();
-        Ok(vec![1])
+        Ok(Some(1))
     }
 }
 
@@ -279,7 +279,7 @@ fn prefetch_cancel_unblocks_a_fetch_error_waiting_on_a_full_channel() {
         .build()
         .unwrap();
     let (source, calls) = ScriptedSource::new(vec![
-        Step::Chunk(Ok(vec![1])),
+        Step::Chunk(Ok(1)),
         Step::Chunk(Err(err("stream broke", Status::IO))),
     ]);
     let cancel = CancelSignal::new();
@@ -301,9 +301,9 @@ fn prefetch_cancel_unblocks_a_fetch_error_waiting_on_a_full_channel() {
 fn prefetch_stops_when_the_receiver_is_dropped() {
     let runtime = new_runtime().unwrap();
     let (source, calls) = ScriptedSource::new(vec![
-        Step::Chunk(Ok(vec![1])),
-        Step::Chunk(Ok(vec![2])),
-        Step::Chunk(Ok(vec![3])),
+        Step::Chunk(Ok(1)),
+        Step::Chunk(Ok(2)),
+        Step::Chunk(Ok(3)),
     ]);
     let (rx, task) = spawn_prefetch(&runtime, CancelSignal::new(), source);
     drop(rx);

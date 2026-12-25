@@ -2689,9 +2689,10 @@ fn cancel_before_first_batch_discards_rows_fetched_by_execute() {
 
 #[test]
 fn conversion_error_ends_the_reader_in_first_and_later_batches() {
-    for bad_row in 0..2 {
-        let mut values = vec![string_value("1"), string_value("2"), string_value("3")];
-        values[bad_row] = string_value("invalid integer");
+    for bad_batch in 0..2 {
+        let mut values: Vec<_> = (0..9).map(|i| string_value(&i.to_string())).collect();
+        // Good rows of the same batch come before and after it.
+        values[3 * bad_batch + 1] = string_value("invalid integer");
         let mut mock = MockSpanner::new();
         serve_result(
             &mut mock,
@@ -2700,13 +2701,17 @@ fn conversion_error_ends_the_reader_in_first_and_later_batches() {
         );
         let server = MockServer::serve(mock);
         let mut connection = server.connect();
-        let mut reader = one_row_batches(&mut connection).execute().unwrap();
-        for _ in 0..bad_row {
-            assert_eq!(reader.next().unwrap().unwrap().num_rows(), 1);
+        let mut statement = prepare(&mut connection, SELECT);
+        statement
+            .set_option(OPTION_ROWS_PER_BATCH.into(), 3_i64.into())
+            .unwrap();
+        let mut reader = statement.execute().unwrap();
+        for _ in 0..bad_batch {
+            assert_eq!(reader.next().unwrap().unwrap().num_rows(), 3);
         }
         let error = reader.next().unwrap().unwrap_err();
         assert!(error.to_string().contains("INT64"), "{error}");
-        assert!(reader.next().is_none(), "bad row {bad_row}");
+        assert!(reader.next().is_none(), "bad batch {bad_batch}");
     }
 }
 

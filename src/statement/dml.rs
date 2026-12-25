@@ -9,7 +9,7 @@ use super::{
     empty_reader, split_batches,
 };
 use crate::connection::{lock_txn, runner_builder};
-use crate::conversion::rows_to_batch;
+use crate::conversion::{BatchBuilder, build_schema};
 use crate::error::{
     annotate, commit_outcome_unknown, from_spanner, invalid_argument, invalid_state,
     is_mutation_limit_exceeded, unsupported,
@@ -78,19 +78,20 @@ impl SpannerStatement {
                         let mut results = Vec::with_capacity(statements.len());
                         for statement in statements.clone() {
                             let mut result_set = transaction.execute_query(statement).await?;
-                            let mut rows = Vec::new();
+                            // Failing to convert here rolls back; after the commit it would
+                            // report applied DML as failed.
+                            let deser = google_cloud_spanner::Error::deser::<Error>;
+                            let schema =
+                                build_schema(result_set.metadata(), precision).map_err(deser)?;
+                            let mut batch = BatchBuilder::new(schema);
                             while let Some(row) = result_set.next().await {
-                                rows.push(row?);
+                                batch.push(row?.raw_values()).map_err(deser)?;
                             }
                             // Stats (including the affected-row count) arrive with the end of
                             // the stream. `THEN RETURN` yields one row per affected row, so the
                             // drained row count is the fallback.
-                            let count = result_set.update_count().unwrap_or(rows.len() as i64);
-                            // Failing here rolls back; after the commit it would report applied
-                            // DML as failed.
-                            let batch = rows_to_batch(result_set.metadata(), &rows, precision)
-                                .map_err(google_cloud_spanner::Error::deser)?;
-                            results.push((batch, count));
+                            let count = result_set.update_count().unwrap_or(batch.rows() as i64);
+                            results.push((batch.finish().map_err(deser)?, count));
                         }
                         Ok(results)
                     })

@@ -35,11 +35,22 @@ fn mapped(precision: TimestampPrecision, ty: &Type) -> Field {
     arrow_field("c", ty, precision).unwrap()
 }
 
-/// Build `data_type` from `values` followed by an absent slot, which reads as NULL.
+/// Build `data_type` from `values` followed by a NULL.
 fn build(data_type: &DataType, values: &[Value]) -> Result<ArrayRef> {
-    let mut slots: Vec<Option<&Value>> = values.iter().map(Some).collect();
-    slots.push(None);
-    build_array(data_type, &slots)
+    let mut builder = ColumnBuilder::new(data_type);
+    for value in values {
+        builder.push(Some(value), &mut 0)?;
+    }
+    builder.push(None, &mut 0)?;
+    builder.finish()
+}
+
+/// Build a batch with one column from one row.
+fn build_row(name: &str, data_type: DataType, value: &Value) -> Result<RecordBatch> {
+    let schema = Schema::new(vec![Field::new(name, data_type, true)]);
+    let mut batch = BatchBuilder::new(Arc::new(schema));
+    batch.push(std::slice::from_ref(value))?;
+    batch.finish()
 }
 
 #[test]
@@ -86,7 +97,9 @@ fn spanner_types_map_to_arrow_types() {
         assert_eq!(field.data_type(), &expected, "{ty:?}");
         assert!(field.metadata().is_empty(), "{ty:?}");
         // An empty result still builds columns of the schema's types.
-        assert_eq!(build_array(&expected, &[]).unwrap().data_type(), &expected);
+        let empty = ColumnBuilder::new(&expected).finish().unwrap();
+        assert_eq!(empty.data_type(), &expected);
+        assert!(empty.is_empty());
     }
 
     let micros = timestamp_type(TimeUnit::Microsecond);
@@ -720,10 +733,10 @@ fn temporal_parsers_match_chrono_across_spanner_range() {
 
 #[test]
 fn nanosecond_overflow_names_the_column_and_the_option() {
-    let column = |unit| Arc::new(Field::new("CreatedAt", timestamp_type(unit), true));
+    let build = |unit, value| build_row("CreatedAt", timestamp_type(unit), value);
     let values = ["1500-06-15T12:34:56.789012Z", "3000-01-01T00:00:00Z"].map(Value::from);
     for value in &values {
-        let error = build_column(&column(TimeUnit::Nanosecond), &[Some(value)]).unwrap_err();
+        let error = build(TimeUnit::Nanosecond, value).unwrap_err();
         assert_eq!(error.status, Status::InvalidData);
         for needle in [
             "column \"CreatedAt\"",
@@ -733,16 +746,15 @@ fn nanosecond_overflow_names_the_column_and_the_option() {
         ] {
             assert!(error.message.contains(needle), "{error}");
         }
-        build_column(&column(TimeUnit::Microsecond), &[Some(value)]).unwrap();
+        build(TimeUnit::Microsecond, value).unwrap();
     }
 }
 
 #[test]
 fn errors_name_the_column_and_struct_field() {
     let item = DataType::Struct(Fields::from(vec![Field::new("price", NUMERIC, true)]));
-    let column = Arc::new(Field::new("Items", list_of(item), true));
     let value = vec![vec!["abc"].to_value()].to_value();
-    let error = build_column(&column, &[Some(&value)]).unwrap_err();
+    let error = build_row("Items", list_of(item), &value).unwrap_err();
     assert_eq!(
         error.message,
         r#"column "Items": field "price": cannot decode Spanner NUMERIC wire value "abc""#
@@ -861,7 +873,40 @@ fn timestamp_precision_option_parses_and_round_trips() {
 /// converts. Arrow cannot infer a batch's length from zero columns.
 #[test]
 fn zero_column_result_converts_to_an_empty_batch() {
-    let batch = build_batch(Arc::new(Schema::empty()), &[]).unwrap();
+    let batch = BatchBuilder::new(Arc::new(Schema::empty()))
+        .finish()
+        .unwrap();
     assert_eq!(batch.num_columns(), 0);
     assert_eq!(batch.num_rows(), 0);
+}
+
+/// The reader ends a batch by this size, so NULLs, empty values and JSON text must count too.
+#[test]
+fn batch_bytes_count_strings_and_nested_value_storage() {
+    let bytes = |item: DataType, value: &Value| {
+        let schema = Schema::new(vec![Field::new("c", list_of(item), true)]);
+        let mut batch = BatchBuilder::new(Arc::new(schema));
+        batch.push(std::slice::from_ref(value)).unwrap();
+        batch.bytes()
+    };
+    let stored = 4097 * size_of::<Value>();
+    assert_eq!(
+        bytes(DataType::Boolean, &vec![None::<bool>; 4096].to_value()),
+        stored
+    );
+    assert_eq!(
+        bytes(DataType::Boolean, &vec![false; 4096].to_value()),
+        stored
+    );
+    assert_eq!(bytes(DataType::Utf8, &vec![""; 4096].to_value()), stored);
+    assert_eq!(
+        bytes(DataType::Utf8, &vec!["hello"; 4096].to_value()),
+        stored + 5 * 4096
+    );
+    let nested = vec![vec!["hello"; 4096].to_value()].to_value();
+    let json = r#""hello","#.len() * 4096 + 1;
+    assert_eq!(
+        bytes(DataType::Utf8, &nested),
+        2 * size_of::<Value>() + json
+    );
 }

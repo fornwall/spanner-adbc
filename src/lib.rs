@@ -85,17 +85,20 @@ pub mod fuzzing;
 /// public API. Not a stable API.
 #[doc(hidden)]
 pub mod bench_support {
-    use arrow_array::ArrayRef;
-    use arrow_schema::DataType;
+    use arrow_array::RecordBatch;
+    use arrow_schema::SchemaRef;
     use google_cloud_spanner::value::Value;
 
-    /// Build an Arrow array of `data_type` from one Spanner [`Value`] per row, as `execute` does
-    /// for each streamed chunk.
-    pub fn build_array(
-        data_type: &DataType,
-        values: &[Option<&Value>],
-    ) -> adbc_core::error::Result<ArrayRef> {
-        crate::conversion::build_array(data_type, values)
+    /// Convert rows of Spanner [`Value`]s, as `execute` does.
+    pub fn build_batch(
+        schema: SchemaRef,
+        rows: &[Vec<Value>],
+    ) -> adbc_core::error::Result<RecordBatch> {
+        let mut batch = crate::conversion::BatchBuilder::new(schema);
+        for row in rows {
+            batch.push(row)?;
+        }
+        batch.finish()
     }
 }
 

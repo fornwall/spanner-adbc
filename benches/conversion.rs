@@ -1,162 +1,120 @@
-//! Benchmarks for decoding synthetic Spanner wire values into Arrow arrays, through the hidden
+//! Benchmarks for decoding synthetic Spanner wire values into Arrow batches, through the hidden
 //! `bench_support` module.
 //!
 //! Run with `cargo bench`, or `cargo bench -- --test` for a single pass. Each benchmark converts
-//! one default-size chunk of 8192 rows.
+//! one default-size batch of 8192 rows.
 
-use std::hint::black_box;
 use std::sync::Arc;
 
-use arrow_schema::{DataType, Field, Fields, TimeUnit};
+use arrow_schema::{DataType, Field, Fields, Schema, TimeUnit};
+use base64::Engine as _;
 use criterion::{Criterion, Throughput, criterion_group, criterion_main};
 use google_cloud_spanner::value::{ToValue, Value};
-use spanner_adbc::bench_support::build_array;
+use spanner_adbc::bench_support::build_batch;
 
 /// The default `spanner.rows_per_batch`.
 const ROWS: usize = 8192;
 
-fn column(f: impl Fn(usize) -> Value) -> Vec<Value> {
-    (0..ROWS).map(f).collect()
+/// Benchmark converting [`ROWS`] rows of columns of `types`.
+fn bench(c: &mut Criterion, name: &str, types: Vec<DataType>, row: impl Fn(usize) -> Vec<Value>) {
+    let fields = types
+        .into_iter()
+        .enumerate()
+        .map(|(i, ty)| Field::new(format!("c{i}"), ty, true))
+        .collect::<Fields>();
+    let schema = Arc::new(Schema::new(fields));
+    let rows: Vec<Vec<Value>> = (0..ROWS).map(row).collect();
+    let mut group = c.benchmark_group("row_to_arrow");
+    group.throughput(Throughput::Elements(ROWS as u64));
+    group.bench_function(name, |b| {
+        b.iter(|| build_batch(schema.clone(), &rows).expect("benchmark values must decode"))
+    });
+    group.finish();
 }
 
-/// Borrow a column the way `build_batch` passes it to `build_array`.
-fn refs(column: &[Value]) -> Vec<Option<&Value>> {
-    column.iter().map(Some).collect()
-}
-
-/// Convert every column, as `build_batch` does once per chunk.
-fn convert(columns: &[(DataType, Vec<Option<&Value>>)]) {
-    for (data_type, values) in columns {
-        black_box(build_array(data_type, values).expect("benchmark values must decode"));
-    }
+/// NULL in every 16th row.
+fn sparse(i: usize, value: impl ToValue) -> Value {
+    (i % 16 != 0).then_some(value).to_value()
 }
 
 fn bench_conversion(c: &mut Criterion) {
-    let mut group = c.benchmark_group("row_to_arrow");
-    group.throughput(Throughput::Elements(ROWS as u64));
-
     // The common flat shape. INT64 arrives as a string, FLOAT64 and BOOL natively.
-    {
-        let ints = column(|i| {
-            if i % 16 == 0 {
-                None::<i64>.to_value()
-            } else {
-                (i as i64).wrapping_mul(2_654_435_761).to_value()
-            }
-        });
-        let floats = column(|i| (i as f64 * 0.25).to_value());
-        let strings = column(|i| format!("row-{i}-payload").to_value());
-        let bools = column(|i| (i % 3 == 0).to_value());
-        let columns = [
-            (DataType::Int64, refs(&ints)),
-            (DataType::Float64, refs(&floats)),
-            (DataType::Utf8, refs(&strings)),
-            (DataType::Boolean, refs(&bools)),
-        ];
-        group.bench_function("scalars_int64_float64_string_bool", |b| {
-            b.iter(|| convert(&columns))
-        });
-    }
+    let scalars = [
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Utf8,
+        DataType::Boolean,
+    ];
+    let scalar_row = |i: usize| {
+        vec![
+            sparse(i, (i as i64).wrapping_mul(2_654_435_761)),
+            (i as f64 * 0.25).to_value(),
+            format!("row-{i}-payload").to_value(),
+            (i % 3 == 0).to_value(),
+        ]
+    };
+    bench(
+        c,
+        "scalars_int64_float64_string_bool",
+        scalars.to_vec(),
+        scalar_row,
+    );
+    let wide = vec![scalars; 16].concat();
+    bench(c, "wide_64_scalars", wide, |i| {
+        (0..16).flat_map(|j| scalar_row(i * 16 + j)).collect()
+    });
 
     // Types parsed from strings.
-    {
-        let dates = column(|i| format!("2024-{:02}-{:02}", 1 + i % 12, 1 + i % 28).to_value());
-        let timestamps = column(|i| {
-            format!(
-                "2024-01-15T12:{:02}:{:02}.{:09}Z",
-                (i / 60) % 60,
-                i % 60,
-                i % 1_000_000_000
-            )
-            .to_value()
-        });
-        let numerics = column(|i| format!("{}.{:09}", i, i % 1_000_000_000).to_value());
-        let columns = [
-            (DataType::Date32, refs(&dates)),
-            (
-                DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
-                refs(&timestamps),
-            ),
-            (DataType::Decimal128(38, 9), refs(&numerics)),
-        ];
-        group.bench_function("temporal_date_timestamp_numeric", |b| {
-            b.iter(|| convert(&columns))
-        });
-    }
-
-    {
-        let dates = column(|i| {
-            if i % 16 == 0 {
-                None::<String>.to_value()
-            } else {
-                format!("2024-{:02}-{:02}", 1 + i % 12, 1 + i % 28).to_value()
-            }
-        });
-        let columns = [(DataType::Date32, refs(&dates))];
-        group.bench_function("dates_date32", |b| b.iter(|| convert(&columns)));
-    }
+    let date = |i: usize| format!("2024-{:02}-{:02}", 1 + i % 12, 1 + i % 28);
+    let nanoseconds = DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into()));
+    bench(
+        c,
+        "temporal_date_timestamp_numeric",
+        vec![DataType::Date32, nanoseconds, DataType::Decimal128(38, 9)],
+        |i| {
+            let (minute, second) = ((i / 60) % 60, i % 60);
+            vec![
+                date(i).to_value(),
+                format!("2024-01-15T12:{minute:02}:{second:02}.{i:09}Z").to_value(),
+                format!("{i}.{i:09}").to_value(),
+            ]
+        },
+    );
+    bench(c, "dates_date32", vec![DataType::Date32], |i| {
+        vec![sparse(i, date(i))]
+    });
 
     // 48 decoded bytes per cell.
-    {
-        use base64::Engine as _;
-        let bytes = column(|i| {
-            if i % 16 == 0 {
-                None::<String>.to_value()
-            } else {
-                let payload: Vec<u8> = (0..48).map(|j| ((i + j) % 256) as u8).collect();
-                base64::engine::general_purpose::STANDARD
-                    .encode(&payload)
-                    .to_value()
-            }
-        });
-        let columns = [(DataType::Binary, refs(&bytes))];
-        group.bench_function("bytes_binary", |b| b.iter(|| convert(&columns)));
-    }
+    bench(c, "bytes_binary", vec![DataType::Binary], |i| {
+        let payload: Vec<u8> = (0..48).map(|j| ((i + j) % 256) as u8).collect();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+        vec![sparse(i, encoded)]
+    });
 
     // Eight elements per array; structs are positional lists, as on the wire.
-    {
-        let lists = column(|i| {
-            (0..8)
-                .map(|j| ((i * 8 + j) as i64).to_value())
-                .collect::<Vec<_>>()
-                .to_value()
-        });
-        let structs =
-            column(|i| vec![(i as i64).to_value(), format!("name-{i}").to_value()].to_value());
-        let columns = [
-            (
-                DataType::List(Arc::new(Field::new("item", DataType::Int64, true))),
-                refs(&lists),
-            ),
-            (
-                DataType::Struct(Fields::from(vec![
-                    Field::new("id", DataType::Int64, true),
-                    Field::new("name", DataType::Utf8, true),
-                ])),
-                refs(&structs),
-            ),
-        ];
-        group.bench_function("nested_array_int64_struct", |b| {
-            b.iter(|| convert(&columns))
-        });
-    }
+    let list = DataType::List(Arc::new(Field::new("item", DataType::Int64, true)));
+    let pair = DataType::Struct(Fields::from(vec![
+        Field::new("id", DataType::Int64, true),
+        Field::new("name", DataType::Utf8, true),
+    ]));
+    bench(c, "nested_array_int64_struct", vec![list, pair], |i| {
+        let items: Vec<i64> = (0..8).map(|j| (i * 8 + j) as i64).collect();
+        let pair = vec![(i as i64).to_value(), format!("name-{i}").to_value()];
+        vec![items.to_value(), pair.to_value()]
+    });
 
-    {
-        let fields = (0..32)
-            .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
-            .collect::<Fields>();
-        let structs = column(|i| {
-            if i % 16 == 0 {
-                None::<i64>.to_value()
-            } else {
-                Value::from((0..32).map(|j| (i * 32 + j) as i64).collect::<Vec<_>>())
-            }
-        });
-        let columns = [(DataType::Struct(fields), refs(&structs))];
-        group.bench_function("wide_struct_32_int64", |b| b.iter(|| convert(&columns)));
-    }
-
-    group.finish();
+    let fields = (0..32)
+        .map(|i| Field::new(format!("c{i}"), DataType::Int64, true))
+        .collect::<Fields>();
+    bench(
+        c,
+        "wide_struct_32_int64",
+        vec![DataType::Struct(fields)],
+        |i| {
+            let values: Vec<i64> = (0..32).map(|j| (i * 32 + j) as i64).collect();
+            vec![sparse(i, values)]
+        },
+    );
 }
 
 criterion_group!(benches, bench_conversion);

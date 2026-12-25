@@ -1,11 +1,148 @@
+use adbc_core::{Connection, Optionable, Statement};
+use spanner_grpc_mock::MockSpanner;
+use spanner_grpc_mock::google::spanner::v1;
+use tokio::sync::mpsc;
+
 use super::*;
+use crate::mock_server::MockServer;
+
+/// A server that answers a query with `rows`, one STRING value each. The stream stays open for as
+/// long as the returned sender does.
+fn serve_rows(
+    rows: Vec<String>,
+) -> (
+    MockServer,
+    mpsc::Sender<tonic::Result<v1::PartialResultSet>>,
+) {
+    let column = v1::struct_type::Field {
+        name: "c".to_string(),
+        r#type: Some(v1::Type {
+            code: v1::TypeCode::String as i32,
+            ..Default::default()
+        }),
+    };
+    let row_type = v1::StructType {
+        fields: vec![column],
+    };
+    let mut metadata = Some(v1::ResultSetMetadata {
+        row_type: Some(row_type),
+        ..Default::default()
+    });
+    let (tx, rx) = mpsc::channel(rows.len());
+    for row in rows {
+        let kind = Some(prost_types::value::Kind::StringValue(row));
+        let message = v1::PartialResultSet {
+            metadata: metadata.take(),
+            values: vec![prost_types::Value { kind }],
+            // The client holds rows back until a resume token covers them.
+            resume_token: b"token".to_vec(),
+            ..Default::default()
+        };
+        tx.try_send(Ok(message)).unwrap();
+    }
+    let mut mock = MockSpanner::new();
+    mock.expect_execute_streaming_sql()
+        .return_once(move |_| Ok(tonic::Response::new(rx)));
+    (MockServer::serve(mock), tx)
+}
+
+/// The prefetch task would otherwise wait for more rows for as long as the server lets it.
+#[test]
+fn dropping_or_cancelling_a_reader_closes_its_stream() {
+    for cancel in [false, true] {
+        let (server, stream) = serve_rows(vec!["row".to_string()]);
+        let mut statement = server.connect().new_statement().unwrap();
+        statement
+            .set_option(crate::OPTION_ROWS_PER_BATCH.into(), 1_i64.into())
+            .unwrap();
+        statement.set_sql_query("SELECT c FROM T").unwrap();
+        let mut reader = statement.execute().unwrap();
+        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 1);
+        assert!(!stream.is_closed());
+        if cancel {
+            statement.get_cancel_handle().try_cancel().unwrap();
+        } else {
+            drop(reader);
+        }
+        let closed = async { tokio::time::timeout(Duration::from_secs(30), stream.closed()).await };
+        crate::runtime::new_runtime()
+            .unwrap()
+            .block_on(closed)
+            .unwrap_or_else(|_| panic!("the stream is still open, cancel: {cancel}"));
+    }
+}
+
+/// A batch is capped by size as well as by rows, and a row over the cap still forms one.
+#[test]
+fn a_batch_ends_at_the_byte_budget() {
+    let rows = [CHUNK_BYTE_BUDGET, 1, 1].map(|len| "x".repeat(len));
+    let (server, stream) = serve_rows(rows.to_vec());
+    drop(stream);
+    let mut statement = server.connect().new_statement().unwrap();
+    statement.set_sql_query("SELECT c FROM T").unwrap();
+    let batches: Vec<RecordBatch> = statement
+        .execute()
+        .unwrap()
+        .collect::<std::result::Result<_, _>>()
+        .unwrap();
+    let sizes: Vec<usize> = batches.iter().map(RecordBatch::num_rows).collect();
+    assert_eq!(sizes, [1, 2]);
+}
+
+/// Prefetched batches are already converted, but a cancelled reader must not return them.
+#[test]
+fn cancelling_discards_a_prefetched_batch() {
+    struct ReadySource;
+    impl ChunkSource for ReadySource {
+        type Chunk = RecordBatch;
+
+        async fn next_chunk(&mut self) -> Result<Option<RecordBatch>> {
+            Ok(Some(RecordBatch::new_empty(Arc::new(Schema::empty()))))
+        }
+    }
+
+    let cancel = CancelSignal::new();
+    let mut reader = SpannerBatchReader::new(
+        crate::runtime::new_runtime().unwrap(),
+        cancel.clone(),
+        Arc::new(Schema::empty()),
+        None,
+        ReadySource,
+    );
+    while reader.chunks.as_ref().unwrap().is_empty() {
+        std::thread::yield_now();
+    }
+    cancel.signal();
+    let error = reader.next().unwrap().unwrap_err();
+    assert!(error.to_string().contains("cancelled"), "{error}");
+    assert!(reader.next().is_none());
+}
+
+/// A dropped or cancelled reader would otherwise convert up to a whole batch that has already
+/// arrived before it stops.
+#[test]
+fn pulling_a_batch_yields_between_rows_that_are_ready() {
+    let (server, stream) = serve_rows(vec!["x".repeat(YIELD_BYTES / 2); 3]);
+    drop(stream);
+    let database = crate::mock_server::emulator_database(&server.endpoint);
+    let transaction = database.connect().unwrap().client.single_use().build();
+    crate::runtime::new_runtime().unwrap().block_on(async {
+        let mut rs = transaction.execute_query("SELECT c FROM T").await.unwrap();
+        let schema = build_schema(rs.metadata(), TimestampPrecision::default()).unwrap();
+        // Lets all rows arrive; if some haven't, waiting for them looks like a yield.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut pull = std::pin::pin!(pull_batch(&mut rs, &schema, 3));
+        assert!(futures_util::poll!(&mut pull).is_pending());
+        assert_eq!(pull.await.unwrap().unwrap().unwrap().num_rows(), 3);
+    });
+}
 
 struct PanickingSource;
 
 impl ChunkSource for PanickingSource {
-    type Row = Row;
+    type Chunk = RecordBatch;
 
-    async fn next_chunk(&mut self) -> Result<Vec<Row>> {
+    async fn next_chunk(&mut self) -> Result<Option<RecordBatch>> {
         panic!("row decoder failed");
     }
 }
@@ -16,7 +153,7 @@ fn background_fetch_panic_is_an_error_not_end_of_stream() {
         crate::runtime::new_runtime().unwrap(),
         CancelSignal::new(),
         Arc::new(Schema::empty()),
-        Vec::new(),
+        None,
         PanickingSource,
     );
     let error = reader
@@ -39,9 +176,9 @@ fn background_fetch_panic_is_an_error_not_end_of_stream() {
 fn a_forked_child_leaves_the_prefetch_task_alone() {
     struct PendingSource(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
     impl ChunkSource for PendingSource {
-        type Row = Row;
+        type Chunk = RecordBatch;
 
-        async fn next_chunk(&mut self) -> Result<Vec<Row>> {
+        async fn next_chunk(&mut self) -> Result<Option<RecordBatch>> {
             std::future::pending().await
         }
     }
@@ -51,7 +188,7 @@ fn a_forked_child_leaves_the_prefetch_task_alone() {
         crate::runtime::tests::forked_runtime(),
         CancelSignal::new(),
         Arc::new(Schema::empty()),
-        Vec::new(),
+        None,
         PendingSource(sender),
     ));
     let outcome = stopped.recv_timeout(Duration::from_millis(200));
@@ -70,20 +207,4 @@ fn to_arrow_error_boxes_the_adbc_error_for_the_ffi_stream_export() {
     let recovered = boxed.downcast_ref::<adbc_core::error::Error>().unwrap();
     assert_eq!(recovered.status, Status::Cancelled);
     assert_eq!(recovered.message, "operation cancelled");
-}
-
-#[test]
-fn chunk_budget_counts_strings_and_nested_value_storage() {
-    let nulls = Value::from(vec![None::<bool>; 4096]);
-    let bools = Value::from(vec![false; 4096]);
-    let empty_strings = Value::from(vec![""; 4096]);
-    for value in [&nulls, &bools, &empty_strings] {
-        assert!(approx_value_bytes(value) >= 4096 * size_of::<Value>());
-    }
-    let nested = Value::from(vec![nulls, bools, empty_strings]);
-    assert!(approx_value_bytes(&nested) >= 3 * 4096 * size_of::<Value>());
-
-    let short = Value::from("hello");
-    let empty = Value::from("");
-    assert_eq!(approx_value_bytes(&short) - approx_value_bytes(&empty), 5);
 }

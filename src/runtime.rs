@@ -199,15 +199,15 @@ pub(crate) fn block_on<T>(
     }
 }
 
-/// A source of row chunks for [`spawn_prefetch`]. An empty chunk ends the stream.
+/// A source of chunks for [`spawn_prefetch`]. `None` ends the stream.
 pub(crate) trait ChunkSource: Send + 'static {
-    type Row: Send + 'static;
+    type Chunk: Send + 'static;
 
-    fn next_chunk(&mut self) -> impl Future<Output = Result<Vec<Self::Row>>> + Send;
+    fn next_chunk(&mut self) -> impl Future<Output = Result<Option<Self::Chunk>>> + Send;
 }
 
 /// Receives prefetched chunks, or the error that ended the stream.
-pub(crate) type ChunkReceiver<T> = mpsc::Receiver<Result<Vec<T>>>;
+pub(crate) type ChunkReceiver<T> = mpsc::Receiver<Result<T>>;
 
 /// Prefetch chunks while the consumer processes earlier rows. The channel holds one chunk;
 /// the task can hold one more while waiting to send it.
@@ -220,7 +220,7 @@ pub(crate) fn spawn_prefetch<S: ChunkSource>(
     runtime: &Runtime,
     cancel: CancelSignal,
     source: S,
-) -> (ChunkReceiver<S::Row>, JoinHandle<()>) {
+) -> (ChunkReceiver<S::Chunk>, JoinHandle<()>) {
     let (tx, rx) = mpsc::channel(1);
     let task = runtime.spawn(prefetch_loop(source, tx, cancel));
     (rx, task)
@@ -228,15 +228,11 @@ pub(crate) fn spawn_prefetch<S: ChunkSource>(
 
 async fn prefetch_loop<S: ChunkSource>(
     mut source: S,
-    tx: mpsc::Sender<Result<Vec<S::Row>>>,
+    tx: mpsc::Sender<Result<S::Chunk>>,
     cancel: CancelSignal,
 ) {
     let pump = async {
-        loop {
-            let chunk = source.next_chunk().await;
-            if chunk.as_ref().is_ok_and(Vec::is_empty) {
-                return;
-            }
+        while let Some(chunk) = source.next_chunk().await.transpose() {
             let failed = chunk.is_err();
             if tx.send(chunk).await.is_err() || failed {
                 return;

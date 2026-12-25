@@ -15,19 +15,17 @@ use std::sync::Arc;
 
 use adbc_core::error::{Result, Status};
 use adbc_core::options::OptionValue;
-use arrow_array::builder::{BinaryBuilder, BooleanBuilder, PrimitiveBuilder, StringBuilder};
-use arrow_array::types::{
-    ArrowPrimitiveType, Date32Type, Decimal128Type, Float32Type, Float64Type, Int64Type,
-    TimestampMicrosecondType, TimestampNanosecondType,
+use arrow_array::builder::{
+    BinaryBuilder, BooleanBuilder, Date32Builder, Decimal128Builder, Float32Builder,
+    Float64Builder, Int64Builder, PrimitiveBuilder, StringBuilder, TimestampMicrosecondBuilder,
+    TimestampNanosecondBuilder,
 };
-use arrow_array::{
-    ArrayRef, ListArray, PrimitiveArray, RecordBatch, RecordBatchOptions, StructArray,
-};
-use arrow_buffer::{NullBufferBuilder, OffsetBuffer, ScalarBuffer};
+use arrow_array::{ArrayRef, ListArray, RecordBatch, RecordBatchOptions, StructArray};
+use arrow_buffer::{NullBufferBuilder, OffsetBuffer};
 use arrow_schema::{ArrowError, DataType, Field, FieldRef, Fields, Schema, SchemaRef, TimeUnit};
 use base64::Engine;
-use google_cloud_spanner::result::{ResultSet, ResultSetMetadata, Row};
-use google_cloud_spanner::value::{Kind, Type, TypeCode, Value};
+use google_cloud_spanner::result::{ResultSet, ResultSetMetadata};
+use google_cloud_spanner::value::{Kind, List, Type, TypeCode, Value};
 
 use crate::error::{err, from_spanner, invalid_argument};
 
@@ -107,24 +105,13 @@ pub(crate) async fn result_set_to_batch(
     mut rs: ResultSet,
     precision: TimestampPrecision,
 ) -> Result<RecordBatch> {
-    let mut rows: Vec<Row> = Vec::new();
-    while let Some(row) = rs.next().await {
-        rows.push(row.map_err(from_spanner)?);
-    }
     // The ResultSet retains the metadata sent with the first partial result set, so the schema is
     // known even for an empty result.
-    rows_to_batch(rs.metadata(), &rows, precision)
-}
-
-/// Convert rows drained elsewhere, such as DML `THEN RETURN` rows read inside a transaction
-/// runner.
-pub(crate) fn rows_to_batch(
-    metadata: &ResultSetMetadata,
-    rows: &[Row],
-    precision: TimestampPrecision,
-) -> Result<RecordBatch> {
-    let schema = build_schema(metadata, precision)?;
-    build_batch(schema, rows)
+    let mut batch = BatchBuilder::new(build_schema(rs.metadata(), precision)?);
+    while let Some(row) = rs.next().await {
+        batch.push(row.map_err(from_spanner)?.raw_values())?;
+    }
+    batch.finish()
 }
 
 /// Build the result schema from column metadata. The client rejects rows that arrive without
@@ -259,23 +246,58 @@ fn struct_fields(
         .collect()
 }
 
-pub(crate) fn build_batch(schema: SchemaRef, rows: &[Row]) -> Result<RecordBatch> {
-    // Reuse one column of value pointers instead of materializing a rows x columns matrix.
-    let mut scratch: Vec<Option<&Value>> = Vec::with_capacity(rows.len());
-    let arrays: Vec<ArrayRef> = schema
-        .fields()
-        .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            scratch.clear();
-            scratch.extend(rows.iter().map(|row| row.raw_values().get(i)));
-            build_column(field, &scratch)
-        })
-        .collect::<Result<_>>()?;
+/// Builds record batches from rows appended one at a time.
+///
+/// Reading each row while it is still in cache converts wide and nested results two to four times
+/// faster than going column by column over many rows, and lets the caller drop the row at once.
+///
+/// A row that fails to convert leaves the builder half filled, so only [`finish`](Self::finish)
+/// one that took every row.
+pub(crate) struct BatchBuilder {
+    schema: SchemaRef,
+    columns: Vec<ColumnBuilder>,
+    rows: usize,
+    bytes: usize,
+}
 
-    // An explicit row count lets a result with no columns form a batch.
-    let options = RecordBatchOptions::new().with_row_count(Some(rows.len()));
-    RecordBatch::try_new_with_options(schema, arrays, &options).map_err(arrow_err)
+impl BatchBuilder {
+    pub(crate) fn new(schema: SchemaRef) -> Self {
+        Self {
+            columns: ColumnBuilder::for_fields(schema.fields()),
+            schema,
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    pub(crate) fn rows(&self) -> usize {
+        self.rows
+    }
+
+    /// The approximate size of the rows as decoded Spanner values.
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// Append a row, given as one value per column.
+    pub(crate) fn push(&mut self, row: &[Value]) -> Result<()> {
+        push_all(
+            &mut self.columns,
+            self.schema.fields(),
+            row.iter(),
+            "column",
+            &mut self.bytes,
+        )?;
+        self.rows += 1;
+        Ok(())
+    }
+
+    pub(crate) fn finish(self) -> Result<RecordBatch> {
+        // An explicit row count lets a result with no columns form a batch.
+        let options = RecordBatchOptions::new().with_row_count(Some(self.rows));
+        RecordBatch::try_new_with_options(self.schema, finish_all(self.columns)?, &options)
+            .map_err(arrow_err)
+    }
 }
 
 /// Prefix an error with the column or struct field it occurred in, so errors are traceable in
@@ -288,15 +310,6 @@ fn within(
         e.message = format!("{kind} {name:?}: {}", e.message);
         e
     }
-}
-
-fn build_column(field: &FieldRef, values: &[Option<&Value>]) -> Result<ArrayRef> {
-    build_array(field.data_type(), values).map_err(within("column", field.name()))
-}
-
-/// The value, unless it is SQL `NULL` or absent.
-fn present(value: Option<&Value>) -> Option<&Value> {
-    value.filter(|v| v.kind() != Kind::Null)
 }
 
 fn arrow_err(e: ArrowError) -> adbc_core::error::Error {
@@ -323,208 +336,239 @@ fn decode_error(spanner_type: &str, value: &Value) -> adbc_core::error::Error {
     err(message, Status::InvalidData)
 }
 
-/// Fill `builder` from one value per row: NULLs go to `append_null`, other values to `append`.
-/// Arrow's `ArrayBuilder` trait has no `append_null`, so callers pass the builder's own.
-#[inline]
-fn build_with<B>(
-    values: &[Option<&Value>],
-    mut builder: B,
-    append_null: impl Fn(&mut B),
-    mut append: impl FnMut(&mut B, &Value) -> Result<()>,
-) -> Result<B> {
-    for &value in values {
-        match present(value) {
-            None => append_null(&mut builder),
-            Some(v) => append(&mut builder, v)?,
-        }
-    }
-    Ok(builder)
+/// Builds an Arrow array of one of the types [`arrow_type`] returns from Spanner values appended
+/// one at a time.
+enum ColumnBuilder {
+    Bool(BooleanBuilder),
+    Int64(Int64Builder),
+    Float64(Float64Builder),
+    Float32(Float32Builder),
+    Date(Date32Builder),
+    Nanos(TimestampNanosecondBuilder),
+    Micros(TimestampMicrosecondBuilder),
+    Numeric(Decimal128Builder),
+    /// Base64 is decoded into one reused buffer, which avoids an allocation per value.
+    Bytes(BinaryBuilder, Vec<u8>),
+    /// Utf8 and fallbacks: strings verbatim, anything else as JSON text.
+    Text(StringBuilder),
+    List {
+        item: FieldRef,
+        items: Box<ColumnBuilder>,
+        /// Where each list starts, and the end of the last one.
+        offsets: Vec<i32>,
+        validity: NullBufferBuilder,
+    },
+    Struct {
+        fields: Fields,
+        columns: Vec<ColumnBuilder>,
+        validity: NullBufferBuilder,
+    },
 }
 
-/// [`build_with`] for primitive arrays, open-coded: routing each append through a closure measured
-/// ~8% slower on the `dates_date32` and `nested_array_int64_struct` benchmarks.
-fn build_primitive<T: ArrowPrimitiveType>(
-    values: &[Option<&Value>],
-    spanner_type: &str,
-    parse: impl Fn(&Value) -> Option<T::Native>,
-) -> Result<PrimitiveArray<T>> {
-    let mut builder = PrimitiveBuilder::<T>::with_capacity(values.len());
-    for &value in values {
-        match present(value) {
-            None => builder.append_null(),
-            Some(v) => builder.append_value(parse(v).ok_or_else(|| decode_error(spanner_type, v))?),
+impl ColumnBuilder {
+    fn new(data_type: &DataType) -> Self {
+        let ty = data_type.clone();
+        match data_type {
+            DataType::Boolean => Self::Bool(BooleanBuilder::new()),
+            DataType::Int64 => Self::Int64(Int64Builder::new()),
+            DataType::Float64 => Self::Float64(Float64Builder::new()),
+            DataType::Float32 => Self::Float32(Float32Builder::new()),
+            DataType::Date32 => Self::Date(Date32Builder::new()),
+            DataType::Timestamp(TimeUnit::Nanosecond, _) => {
+                Self::Nanos(PrimitiveBuilder::new().with_data_type(ty))
+            }
+            DataType::Timestamp(TimeUnit::Microsecond, _) => {
+                Self::Micros(PrimitiveBuilder::new().with_data_type(ty))
+            }
+            DataType::Decimal128(..) => Self::Numeric(PrimitiveBuilder::new().with_data_type(ty)),
+            DataType::Binary => Self::Bytes(BinaryBuilder::new(), Vec::new()),
+            DataType::List(item) => Self::List {
+                item: item.clone(),
+                items: Box::new(Self::new(item.data_type())),
+                offsets: vec![0],
+                validity: NullBufferBuilder::new(0),
+            },
+            DataType::Struct(fields) => Self::Struct {
+                fields: fields.clone(),
+                columns: Self::for_fields(fields),
+                validity: NullBufferBuilder::new(0),
+            },
+            _ => Self::Text(StringBuilder::new()),
         }
     }
-    Ok(builder.finish())
-}
 
-/// Build an Arrow array of `data_type` from one Spanner value per row. SQL NULLs become null
-/// slots; a value that cannot be decoded is an error. `pub(crate)` for `crate::bench_support`.
-pub(crate) fn build_array(data_type: &DataType, values: &[Option<&Value>]) -> Result<ArrayRef> {
-    Ok(match data_type {
-        DataType::Boolean => Arc::new(
-            build_with(
-                values,
-                BooleanBuilder::with_capacity(values.len()),
-                BooleanBuilder::append_null,
-                |builder, v| {
-                    builder.append_value(v.as_bool().ok_or_else(|| decode_error("BOOL", v))?);
-                    Ok(())
-                },
-            )?
-            .finish(),
-        ),
-        DataType::Int64 => Arc::new(build_primitive::<Int64Type>(values, "INT64", parse_int64)?),
-        DataType::Float64 => Arc::new(build_primitive::<Float64Type>(
-            values, "FLOAT64", parse_f64,
-        )?),
-        DataType::Float32 => Arc::new(build_primitive::<Float32Type>(values, "FLOAT32", |v| {
-            let wide = parse_f64(v)?;
-            let narrow = wide as f32;
-            // Preserve explicit infinities, but never turn a finite wire value into one.
-            (!wide.is_finite() || narrow.is_finite()).then_some(narrow)
-        })?),
-        DataType::Date32 => Arc::new(build_primitive::<Date32Type>(values, "DATE", |v| {
-            v.as_str().and_then(parse_date_days)
-        })?),
-        DataType::Timestamp(TimeUnit::Nanosecond, tz) => {
-            let array = build_primitive::<TimestampNanosecondType>(values, "TIMESTAMP", |v| {
-                v.as_str().and_then(parse_timestamp_nanos)
-            })?;
-            Arc::new(array.with_timezone_opt(tz.clone()))
-        }
-        DataType::Timestamp(TimeUnit::Microsecond, tz) => {
+    fn for_fields(fields: &Fields) -> Vec<Self> {
+        fields.iter().map(|f| Self::new(f.data_type())).collect()
+    }
+
+    /// Append a value, where `None` is NULL as well. One that cannot be decoded is an error.
+    ///
+    /// Adds the value's size to `bytes`, counting its own storage even when it is NULL or an empty
+    /// list; counting only payloads would leave large arrays of those unbounded.
+    fn push(&mut self, value: Option<&Value>, bytes: &mut usize) -> Result<()> {
+        *bytes += size_of::<Value>() + value.and_then(Value::as_str).map_or(0, str::len);
+        let value = value.filter(|v| !v.is_null());
+        match self {
+            Self::Bool(b) => b.append_option(decode(value, "BOOL", Value::as_bool)?),
+            Self::Int64(b) => b.append_option(decode(value, "INT64", parse_int64)?),
+            Self::Float64(b) => b.append_option(decode(value, "FLOAT64", parse_f64)?),
+            Self::Float32(b) => b.append_option(decode(value, "FLOAT32", parse_f32)?),
+            Self::Date(b) => b.append_option(decode(value, "DATE", text(parse_date_days))?),
+            Self::Nanos(b) => {
+                b.append_option(decode(value, "TIMESTAMP", text(parse_timestamp_nanos))?)
+            }
             // Every Spanner instant fits in i64 microseconds, so there is no out-of-range case.
-            let array = build_primitive::<TimestampMicrosecondType>(values, "TIMESTAMP", |v| {
-                v.as_str().and_then(parse_timestamp_micros)
-            })?;
-            Arc::new(array.with_timezone_opt(tz.clone()))
-        }
-        DataType::Decimal128(precision, scale) => {
-            let array = build_primitive::<Decimal128Type>(values, "NUMERIC", |v| {
-                v.as_str().and_then(parse_numeric_i128)
-            })?;
-            Arc::new(
-                array
-                    .with_precision_and_scale(*precision, *scale)
-                    .map_err(arrow_err)?,
-            )
-        }
-        // BYTES arrive as base64. Decoding into one reused buffer avoids an allocation per cell;
-        // `decode_vec` appends, so clear it first.
-        DataType::Binary => {
-            let mut scratch = Vec::new();
-            let builder = BinaryBuilder::new();
-            Arc::new(
-                build_with(values, builder, BinaryBuilder::append_null, |builder, v| {
-                    let s = v.as_str().ok_or_else(|| decode_error("BYTES", v))?;
-                    scratch.clear();
-                    base64::engine::general_purpose::STANDARD
-                        .decode_vec(s, &mut scratch)
-                        .map_err(|_| decode_error("BYTES", v))?;
-                    builder.append_value(&scratch);
-                    Ok(())
-                })?
-                .finish(),
-            )
-        }
-        DataType::List(field) => build_list(field, values)?,
-        DataType::Struct(fields) => build_struct(fields, values)?,
-        // Utf8 and fallbacks: strings verbatim, anything else as JSON text.
-        _ => {
-            let builder = StringBuilder::new();
-            Arc::new(
-                build_with(values, builder, StringBuilder::append_null, |builder, v| {
-                    match v.as_str() {
-                        Some(s) => builder.append_value(s),
-                        None => builder.append_value(value_to_json(v)?.to_string()),
+            Self::Micros(b) => {
+                b.append_option(decode(value, "TIMESTAMP", text(parse_timestamp_micros))?)
+            }
+            Self::Numeric(b) => {
+                b.append_option(decode(value, "NUMERIC", text(parse_numeric_i128))?)
+            }
+            Self::Bytes(b, decoded) => b.append_option(decode(value, "BYTES", move |v| {
+                decoded.clear();
+                base64::engine::general_purpose::STANDARD
+                    .decode_vec(v.as_str()?, decoded)
+                    .ok()?;
+                Some(&*decoded)
+            })?),
+            Self::Text(b) => match value {
+                None => b.append_null(),
+                Some(value) => match value.as_str() {
+                    Some(s) => b.append_value(s),
+                    None => {
+                        let json = value_to_json(value)?.to_string();
+                        *bytes += json.len();
+                        b.append_value(json);
                     }
-                    Ok(())
-                })?
-                .finish(),
-            )
-        }
-    })
-}
-
-/// Build an Arrow `List` array. A non-NULL value that is not a list is an error.
-fn build_list(field: &FieldRef, values: &[Option<&Value>]) -> Result<ArrayRef> {
-    let mut children: Vec<Option<&Value>> = Vec::new();
-    let mut offsets: Vec<i32> = Vec::with_capacity(values.len() + 1);
-    offsets.push(0);
-    let mut validity = NullBufferBuilder::new(values.len());
-    for &value in values {
-        match present(value) {
-            None => validity.append_null(),
-            Some(v) => {
-                let list = v.as_list().ok_or_else(|| decode_error("ARRAY", v))?;
-                children.extend(list.iter().map(Some));
-                validity.append_non_null();
-            }
-        }
-        // `children.len()` is the running element count, which may exceed the i32 offset range.
-        let offset = i32::try_from(children.len()).map_err(|_| {
-            err(
-                "ARRAY result exceeds the i32 offset range",
-                Status::Internal,
-            )
-        })?;
-        offsets.push(offset);
-    }
-    let child = build_array(field.data_type(), &children)?;
-    let list = ListArray::try_new(
-        field.clone(),
-        OffsetBuffer::new(ScalarBuffer::from(offsets)),
-        child,
-        validity.finish(),
-    )
-    .map_err(arrow_err)?;
-    Ok(Arc::new(list))
-}
-
-/// Build an Arrow `Struct` array. Only Spanner's positional encoding (a list in field order) is
-/// accepted, which keeps duplicate and empty field names apart.
-fn build_struct(fields: &Fields, values: &[Option<&Value>]) -> Result<ArrayRef> {
-    let mut rows = Vec::with_capacity(values.len());
-    let mut validity = NullBufferBuilder::new(values.len());
-    for &value in values {
-        match present(value) {
-            None => {
-                rows.push(None);
-                validity.append_null();
-            }
-            Some(v) => {
-                let list = v.as_list().ok_or_else(|| decode_error("STRUCT", v))?;
-                if list.len() != fields.len() {
-                    return Err(err(
-                        format!(
-                            "cannot decode Spanner STRUCT: expected {} fields, got {}",
-                            fields.len(),
-                            list.len()
-                        ),
-                        Status::InvalidData,
-                    ));
+                },
+            },
+            Self::List {
+                items,
+                offsets,
+                validity,
+                ..
+            } => {
+                let list = decode(value, "ARRAY", Value::as_list)?;
+                for item in list.into_iter().flat_map(List::iter) {
+                    items.push(Some(item), bytes)?;
                 }
-                rows.push(Some(list));
-                validity.append_non_null();
+                let start = offsets.last().copied().unwrap_or_default();
+                let end = i32::try_from(list.map_or(0, List::len))
+                    .ok()
+                    .and_then(|len| start.checked_add(len))
+                    .ok_or_else(|| {
+                        err(
+                            "ARRAY result exceeds the i32 offset range",
+                            Status::Internal,
+                        )
+                    })?;
+                offsets.push(end);
+                validity.append(list.is_some());
+            }
+            // Only Spanner's positional encoding (a list in field order) is accepted, which keeps
+            // duplicate and empty field names apart.
+            Self::Struct {
+                fields,
+                columns,
+                validity,
+            } => {
+                let list = decode(value, "STRUCT", Value::as_list)?;
+                match list {
+                    Some(list) if list.len() != fields.len() => {
+                        return Err(err(
+                            format!(
+                                "cannot decode Spanner STRUCT: expected {} fields, got {}",
+                                fields.len(),
+                                list.len()
+                            ),
+                            Status::InvalidData,
+                        ));
+                    }
+                    Some(list) => push_all(columns, fields, list.iter(), "field", bytes)?,
+                    None => {
+                        for column in columns {
+                            column.push(None, bytes)?;
+                        }
+                    }
+                }
+                validity.append(list.is_some());
             }
         }
+        Ok(())
     }
-    // Reuse one column of pointers instead of allocating a rows x fields matrix.
-    let mut scratch = Vec::with_capacity(values.len());
-    let arrays = fields
-        .iter()
-        .enumerate()
-        .map(|(i, field)| {
-            scratch.clear();
-            scratch.extend(rows.iter().map(|row| row.and_then(|list| list.get(i))));
-            build_array(field.data_type(), &scratch).map_err(within("field", field.name()))
+
+    fn finish(self) -> Result<ArrayRef> {
+        Ok(match self {
+            Self::Bool(mut b) => Arc::new(b.finish()),
+            Self::Int64(mut b) => Arc::new(b.finish()),
+            Self::Float64(mut b) => Arc::new(b.finish()),
+            Self::Float32(mut b) => Arc::new(b.finish()),
+            Self::Date(mut b) => Arc::new(b.finish()),
+            Self::Nanos(mut b) => Arc::new(b.finish()),
+            Self::Micros(mut b) => Arc::new(b.finish()),
+            Self::Numeric(mut b) => Arc::new(b.finish()),
+            Self::Bytes(mut b, _) => Arc::new(b.finish()),
+            Self::Text(mut b) => Arc::new(b.finish()),
+            Self::List {
+                item,
+                items,
+                offsets,
+                mut validity,
+            } => {
+                let offsets = OffsetBuffer::new(offsets.into());
+                let list = ListArray::try_new(item, offsets, items.finish()?, validity.finish());
+                Arc::new(list.map_err(arrow_err)?)
+            }
+            Self::Struct {
+                fields,
+                columns,
+                mut validity,
+            } => {
+                // Without fields, the length can't be inferred.
+                let len = validity.len();
+                let columns = finish_all(columns)?;
+                let array =
+                    StructArray::try_new_with_length(fields, columns, validity.finish(), len);
+                Arc::new(array.map_err(arrow_err)?)
+            }
         })
-        .collect::<Result<Vec<_>>>()?;
-    let array =
-        StructArray::try_new_with_length(fields.clone(), arrays, validity.finish(), values.len())
-            .map_err(arrow_err)?;
-    Ok(Arc::new(array))
+    }
+}
+
+/// Append one value to the builder of each of `fields`. `kind` says what those are in an error.
+fn push_all<'a>(
+    builders: &mut [ColumnBuilder],
+    fields: &Fields,
+    values: impl Iterator<Item = &'a Value>,
+    kind: &str,
+    bytes: &mut usize,
+) -> Result<()> {
+    for ((builder, field), value) in builders.iter_mut().zip(fields).zip(values) {
+        builder
+            .push(Some(value), bytes)
+            .map_err(within(kind, field.name()))?;
+    }
+    Ok(())
+}
+
+fn finish_all(builders: Vec<ColumnBuilder>) -> Result<Vec<ArrayRef>> {
+    builders.into_iter().map(ColumnBuilder::finish).collect()
+}
+
+/// Adapt a parser of text to a value holding it.
+fn text<T>(parse: impl Fn(&str) -> Option<T>) -> impl Fn(&Value) -> Option<T> {
+    move |value| parse(value.as_str()?)
+}
+
+/// Parse a value unless it is NULL.
+fn decode<'a, T>(
+    value: Option<&'a Value>,
+    spanner_type: &str,
+    parse: impl FnOnce(&'a Value) -> Option<T>,
+) -> Result<Option<T>> {
+    value
+        .map(|v| parse(v).ok_or_else(|| decode_error(spanner_type, v)))
+        .transpose()
 }
 
 /// Spanner sends `INT64` as a string so values above 2^53 survive. A JSON number is rejected
@@ -545,6 +589,13 @@ fn parse_f64(value: &Value) -> Option<f64> {
         "-Infinity" => Some(f64::NEG_INFINITY),
         s => s.parse::<f64>().ok().filter(|f| f.is_finite()),
     }
+}
+
+/// Explicit infinities are kept, but a finite wire value is never turned into one.
+fn parse_f32(value: &Value) -> Option<f32> {
+    let wide = parse_f64(value)?;
+    let narrow = wide as f32;
+    (!wide.is_finite() || narrow.is_finite()).then_some(narrow)
 }
 
 /// The value of a run of ASCII digits, or `None` if any byte is not a digit. Callers bound the

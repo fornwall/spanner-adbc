@@ -216,8 +216,8 @@ impl SpannerStatement {
         let statement = self.build_query_statement(sql, false)?;
         let bound = self.config.read_staleness.timestamp_bound();
         let manual_txn = self.manual_read_transaction()?;
-        // `stream_query` fetches the first chunk to settle the schema, within the query timeout;
-        // the reader converts the rest one chunk at a time, each within the fetch timeout.
+        // `stream_query` pulls the first batch, within the query timeout; a background task pulls
+        // the rest, each within the fetch timeout.
         let reader = self
             .block_on_query(async {
                 let result_set = match &manual_txn {
