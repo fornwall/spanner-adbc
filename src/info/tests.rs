@@ -59,7 +59,8 @@ fn all_codes_report_their_values_in_code_order() {
             (103, text("1001000")),
         ]
     );
-    assert!(ARROW_VERSION.len() > 1, "a v-prefixed arrow-array version");
+    // `build.rs` falls back to "unknown".
+    assert!(ARROW_VERSION[1..].starts_with(|c: char| c.is_ascii_digit()));
 }
 
 /// adbc.h: "Drivers/vendors will ignore requests for unrecognized codes (the row will be omitted
