@@ -366,22 +366,26 @@ enum ColumnBuilder {
 }
 
 impl ColumnBuilder {
+    /// The builders start without capacity. Their default, 1,024 values, would dominate the many
+    /// small batches of a query that runs once per bound row.
     fn new(data_type: &DataType) -> Self {
         let ty = data_type.clone();
         match data_type {
-            DataType::Boolean => Self::Bool(BooleanBuilder::new()),
-            DataType::Int64 => Self::Int64(Int64Builder::new()),
-            DataType::Float64 => Self::Float64(Float64Builder::new()),
-            DataType::Float32 => Self::Float32(Float32Builder::new()),
-            DataType::Date32 => Self::Date(Date32Builder::new()),
+            DataType::Boolean => Self::Bool(BooleanBuilder::with_capacity(0)),
+            DataType::Int64 => Self::Int64(Int64Builder::with_capacity(0)),
+            DataType::Float64 => Self::Float64(Float64Builder::with_capacity(0)),
+            DataType::Float32 => Self::Float32(Float32Builder::with_capacity(0)),
+            DataType::Date32 => Self::Date(Date32Builder::with_capacity(0)),
             DataType::Timestamp(TimeUnit::Nanosecond, _) => {
-                Self::Nanos(PrimitiveBuilder::new().with_data_type(ty))
+                Self::Nanos(PrimitiveBuilder::with_capacity(0).with_data_type(ty))
             }
             DataType::Timestamp(TimeUnit::Microsecond, _) => {
-                Self::Micros(PrimitiveBuilder::new().with_data_type(ty))
+                Self::Micros(PrimitiveBuilder::with_capacity(0).with_data_type(ty))
             }
-            DataType::Decimal128(..) => Self::Numeric(PrimitiveBuilder::new().with_data_type(ty)),
-            DataType::Binary => Self::Bytes(BinaryBuilder::new(), Vec::new()),
+            DataType::Decimal128(..) => {
+                Self::Numeric(PrimitiveBuilder::with_capacity(0).with_data_type(ty))
+            }
+            DataType::Binary => Self::Bytes(BinaryBuilder::with_capacity(0, 0), Vec::new()),
             DataType::List(item) => Self::List {
                 item: item.clone(),
                 items: Box::new(Self::new(item.data_type())),
@@ -393,7 +397,7 @@ impl ColumnBuilder {
                 columns: Self::for_fields(fields),
                 validity: NullBufferBuilder::new(0),
             },
-            _ => Self::Text(StringBuilder::new()),
+            _ => Self::Text(StringBuilder::with_capacity(0, 0)),
         }
     }
 

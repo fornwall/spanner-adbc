@@ -869,6 +869,29 @@ fn timestamp_precision_option_parses_and_round_trips() {
     assert_eq!(error.status, Status::InvalidArguments);
 }
 
+/// A query that runs once per bound row returns a batch for each, so a small batch must not reserve
+/// memory for a large one.
+#[test]
+fn a_small_batch_takes_little_memory() {
+    let scalars = [
+        DataType::Boolean,
+        DataType::Int64,
+        DataType::Float64,
+        DataType::Float32,
+        DataType::Date32,
+        timestamp_type(TimeUnit::Nanosecond),
+        timestamp_type(TimeUnit::Microsecond),
+        NUMERIC,
+        DataType::Binary,
+        DataType::Utf8,
+    ];
+    let lists = scalars.clone().map(list_of);
+    for data_type in scalars.into_iter().chain(lists) {
+        let size = build(&data_type, &[]).unwrap().get_buffer_memory_size();
+        assert!(size <= 256, "{data_type}: {size} bytes for one NULL");
+    }
+}
+
 /// A result with no columns, such as a PLAN probe of a statement that returns nothing, still
 /// converts. Arrow cannot infer a batch's length from zero columns.
 #[test]
