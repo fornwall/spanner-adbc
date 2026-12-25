@@ -2,7 +2,6 @@
 //! file by path and so reaches the driver through `super`.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use adbc_core::options::{OptionDatabase, OptionValue};
@@ -16,8 +15,7 @@ pub(crate) const DATABASE_URI: &str = "spanner:///projects/p/instances/i/databas
 
 pub(crate) struct MockServer {
     pub(crate) endpoint: String,
-    server: tokio::task::JoinHandle<()>,
-    finished: Arc<AtomicBool>,
+    _running: Arc<()>,
     _runtime: tokio::runtime::Runtime,
 }
 
@@ -64,15 +62,15 @@ impl MockServer {
             expect_fetch_cache_update
         );
 
-        let finished = Arc::new(AtomicBool::new(false));
-        let watched = finished.clone();
+        let running = Arc::new(());
+        let watched = Arc::downgrade(&running);
         let test = std::thread::current()
             .name()
             .unwrap_or("a mock server test")
             .to_string();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(120));
-            if !watched.load(Ordering::SeqCst) {
+            if watched.upgrade().is_some() {
                 eprintln!("watchdog: {test} still running after two minutes; aborting");
                 std::process::abort();
             }
@@ -83,13 +81,12 @@ impl MockServer {
             .enable_all()
             .build()
             .unwrap();
-        let (endpoint, server) = runtime
+        let (endpoint, _) = runtime
             .block_on(spanner_grpc_mock::start("127.0.0.1:0", mock))
             .unwrap();
         Self {
             endpoint,
-            server,
-            finished,
+            _running: running,
             _runtime: runtime,
         }
     }
@@ -120,11 +117,4 @@ pub(crate) fn assert_no_emulator_host() {
         "SPANNER_EMULATOR_HOST would replace this test's endpoint; run unit and mock-server tests \
          without it"
     );
-}
-
-impl Drop for MockServer {
-    fn drop(&mut self) {
-        self.finished.store(true, Ordering::SeqCst);
-        self.server.abort();
-    }
 }
