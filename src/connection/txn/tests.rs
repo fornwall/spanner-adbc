@@ -30,6 +30,8 @@ fn autocommit_allows_every_kind() {
 #[test]
 fn first_statement_fixes_the_transaction_kind() {
     let mut st = manual();
+    // A write of zero rows is none.
+    st.buffer(Vec::new(), Vec::new()).unwrap();
     for kind in [TxnKind::Read, TxnKind::Dml] {
         st.check_kind_allowed(kind)
             .expect("an unset transaction allows either first kind");

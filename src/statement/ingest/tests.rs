@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use adbc_core::error::Status;
 use arrow_array::{
-    Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatchOptions, StringArray,
-    StringViewArray,
+    Array, ArrayRef, DictionaryArray, FixedSizeListArray, Float32Array, Int32Array, Int64Array,
+    RecordBatchOptions, StringArray, StringViewArray,
 };
 use arrow_schema::{DataType, Field, Schema};
 
@@ -81,6 +81,12 @@ fn ingest_chunks_measure_each_row() {
         None,
     );
     assert_eq!(chunk_sizes(&[one_column(shared_by_views)]), [4, 4]);
+
+    // A list counts its elements, 12 bytes for each of these floats.
+    let item = Arc::new(Field::new_list_field(DataType::Float32, true));
+    let floats = Arc::new(Float32Array::from(vec![0.5; 4 * 100_000]));
+    let embeddings = FixedSizeListArray::new(item, 100_000, floats, None);
+    assert_eq!(chunk_sizes(&[one_column(embeddings)]), [3, 1]);
 
     // The average row is small, but the large ones come first.
     let large_then_small = (0..1_000).map(|row| if row < 8 { value.as_str() } else { "" });

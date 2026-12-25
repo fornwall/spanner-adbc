@@ -207,7 +207,7 @@ mod mock {
     use adbc_core::error::Status;
     use adbc_core::options::{OptionConnection, OptionStatement, OptionValue};
     use adbc_core::{Connection, Optionable, Statement};
-    use arrow_array::{Date32Array, Int64Array, RecordBatch};
+    use arrow_array::{Date32Array, Int64Array, RecordBatch, RecordBatchIterator};
     use arrow_schema::{DataType, Field, Schema};
     use spanner_grpc_mock::MockSpanner;
     use spanner_grpc_mock::google::spanner::v1;
@@ -623,8 +623,8 @@ mod mock {
     }
 
     /// A value that fails to convert must fail the ingest before anything is written: DDL can't
-    /// be rolled back, `replace` drops the existing table, and these rows span two autocommit
-    /// chunks, so an append would otherwise commit the first.
+    /// be rolled back, `replace` drops the existing table, and these rows span two batches and two
+    /// autocommit chunks, so an append would otherwise commit the first.
     #[test]
     fn ingest_value_errors_fail_before_anything_is_written() {
         let server = start();
@@ -645,7 +645,9 @@ mod mock {
         .unwrap();
         for mode in ["replace", "create", "create_append", "append"] {
             let mut statement = ingest_statement(&mut connection, None, "t", mode);
-            statement.bind(batch.clone()).unwrap();
+            let batches = [batch.slice(0, 1), batch.slice(1, rows - 1)].map(Ok);
+            let stream = RecordBatchIterator::new(batches, batch.schema());
+            statement.bind_stream(Box::new(stream)).unwrap();
             let error = statement.execute_update().unwrap_err();
             assert_eq!(error.status, Status::InvalidArguments, "{mode}: {error}");
             assert!(error.message.contains("out of range"), "{mode}: {error}");
@@ -1465,6 +1467,19 @@ mod manual_txn {
         connection.commit().unwrap();
         assert_eq!(server.recorded.commits.lock().unwrap().len(), 2);
         assert_eq!(query(&mut connection, "SELECT c FROM t").unwrap(), 1);
+    }
+
+    /// The rows that an aborted attempt returned aren't part of the result.
+    #[test]
+    fn an_aborted_commit_returns_the_rows_of_the_rerun_only() {
+        let server = start_with(Box::new(|index| match index {
+            0 => CommitAction::Fail(tonic::Code::Aborted),
+            _ => CommitAction::Ok,
+        }));
+        let sql = "INSERT INTO t (c) VALUES ('v') THEN RETURN c";
+        let statement = sql_statement(&mut connect(&server), sql);
+        assert_eq!(counted(statement), (1, Some(1)));
+        assert_eq!(server.recorded.commits.lock().unwrap().len(), 2);
     }
 
     /// A failed commit keeps the buffer, as documented. Rollback discards it, and the next
