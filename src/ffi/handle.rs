@@ -19,6 +19,7 @@ use super::abi::{ADBC_STATUS_OK, AdbcError, AdbcStatusCode};
 use super::error::export_error;
 use super::guard::{catch, missing_argument};
 use crate::error::{err, invalid_state};
+use crate::runtime::forked_err;
 
 /// An ABI handle struct: `AdbcDatabase`, `AdbcConnection` or `AdbcStatement`.
 pub(super) trait FfiHandle {
@@ -76,6 +77,9 @@ pub(crate) struct Exported<S> {
     cancel: OnceLock<Box<dyn CancelHandle>>,
     /// Taken by every call except [`cancel`].
     state: Mutex<S>,
+    /// The process that created the handle. A thread that only exists there may hold any lock
+    /// behind it, so a forked child refuses calls on the handle and releases it without a drop.
+    pid: u32,
 }
 
 // Raw pointers bypass `Send`/`Sync` checks at call sites. Fail to compile if a new field makes
@@ -91,9 +95,14 @@ impl<S: Send> Exported<S> {
         Arc::into_raw(Arc::new(Self {
             cancel: OnceLock::new(),
             state: Mutex::new(state),
+            pid: std::process::id(),
         }))
         .cast::<c_void>()
         .cast_mut()
+    }
+
+    fn forked(&self) -> bool {
+        std::process::id() != self.pid
     }
 }
 
@@ -113,15 +122,21 @@ fn poisoned(kind: &str) -> Error {
     )
 }
 
-/// The object behind `handle`, or null for a null handle or an unpopulated slot.
+/// The object behind `handle`, or `InvalidState` for a null handle, an unpopulated slot or an
+/// object from before a fork.
 ///
 /// # Safety
 /// `handle` must be null or point to a valid ABI struct.
-unsafe fn object<H: FfiHandle>(handle: *mut H) -> *const Exported<H::State> {
+unsafe fn object<H: FfiHandle>(handle: *mut H) -> Result<*const Exported<H::State>> {
     if handle.is_null() {
-        return std::ptr::null();
+        return Err(uninitialized(H::KIND));
     }
-    unsafe { *H::private_data(handle) }.cast_const().cast()
+    let object: *const Exported<H::State> = unsafe { *H::private_data(handle) }.cast_const().cast();
+    match unsafe { object.as_ref() } {
+        None => Err(uninitialized(H::KIND)),
+        Some(exported) if exported.forked() => Err(forked_err()),
+        Some(_) => Ok(object),
+    }
 }
 
 /// The `private_data` field of `handle`, rejecting a null pointer as a bad argument. A null field
@@ -162,7 +177,7 @@ pub(super) unsafe fn unpopulated<'a, H: FfiHandle>(handle: *mut H) -> Result<&'a
 pub(super) unsafe fn lock_state<'a, H: FfiHandle>(
     handle: *mut H,
 ) -> Result<MutexGuard<'a, H::State>> {
-    let exported = unsafe { object(handle).as_ref() }.ok_or_else(|| uninitialized(H::KIND))?;
+    let exported = unsafe { &*object(handle)? };
     exported.state.lock().map_err(|_| poisoned(H::KIND))
 }
 
@@ -195,10 +210,7 @@ pub(super) unsafe extern "C" fn cancel<H: FfiHandle>(
     error: *mut AdbcError,
 ) -> AdbcStatusCode {
     let outcome = catch(|| {
-        let pointer = unsafe { object(handle) };
-        if pointer.is_null() {
-            return Err(uninitialized(H::KIND));
-        }
+        let pointer = unsafe { object(handle) }?;
         // Owned, so a `Release` after this point cannot free the object mid-cancel. The handle
         // keeps its own count; this adds one for the `Arc`.
         let exported = unsafe {
@@ -221,7 +233,9 @@ pub(super) unsafe fn install_cancel_handle<H: FfiHandle>(
     handle: *mut H,
     cancel: Box<dyn CancelHandle>,
 ) {
-    let _ = unsafe { &*object(handle) }.cancel.set(cancel);
+    if let Ok(object) = unsafe { object(handle) } {
+        let _ = unsafe { &*object }.cancel.set(cancel);
+    }
 }
 
 /// `AdbcDatabaseNew`/`AdbcConnectionNew`. Statements have no `Init` and are built by
@@ -260,7 +274,11 @@ pub(super) unsafe extern "C" fn release_handle<H: FfiHandle>(
         }
         // Dropping driver state runs arbitrary code, such as closing clients.
         catch(|| {
-            drop(unsafe { Arc::from_raw(taken.cast_const().cast::<Exported<H::State>>()) });
+            let exported =
+                unsafe { Arc::from_raw(taken.cast_const().cast::<Exported<H::State>>()) };
+            if exported.forked() {
+                std::mem::forget(exported);
+            }
             Ok(())
         })
     });

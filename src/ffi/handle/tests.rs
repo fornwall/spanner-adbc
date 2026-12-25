@@ -330,3 +330,46 @@ fn cancel_without_an_installed_handle_is_an_invalid_state() {
     assert_eq!(unsafe { cancel(&raw mut handle, null()) }, ADBC_STATUS_OK);
     assert!(cancelled.load(Ordering::SeqCst));
 }
+
+/// A Python worker forked while another thread was connecting hung on the database's lock.
+#[cfg(unix)]
+#[test]
+fn a_forked_child_ignores_what_the_parents_threads_hold() {
+    /// Fails a child that drops its copy of the parent's state.
+    struct State(u32);
+    impl Drop for State {
+        fn drop(&mut self) {
+            if std::process::id() != self.0 {
+                unsafe { libc::_exit(1) };
+            }
+        }
+    }
+    struct Handle(*mut c_void);
+    impl FfiHandle for Handle {
+        type State = State;
+        const KIND: &'static str = "database";
+
+        fn private_data(handle: *mut Self) -> *mut *mut c_void {
+            unsafe { &raw mut (*handle).0 }
+        }
+    }
+
+    let mut handle = Handle(Exported::into_private_data(State(std::process::id())));
+    let locked = unsafe { lock_state(&raw mut handle) }.unwrap();
+    let child = unsafe { libc::fork() };
+    if child == 0 {
+        unsafe {
+            // Ends a child that hangs.
+            libc::alarm(60);
+            let refused = with_state(&raw mut handle, null(), |_| Ok(()))
+                == AdbcStatusCode::from(Status::InvalidState);
+            let released = release_handle(&raw mut handle, null()) == ADBC_STATUS_OK;
+            libc::_exit(if refused && released { 0 } else { 2 });
+        }
+    }
+    let mut status = 0;
+    assert_eq!(unsafe { libc::waitpid(child, &raw mut status, 0) }, child);
+    assert_eq!(status, 0);
+    drop(locked);
+    unsafe { release_handle(&raw mut handle, null()) };
+}

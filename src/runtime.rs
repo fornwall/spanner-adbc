@@ -153,6 +153,14 @@ pub(crate) fn block_on_cancellable<T>(
     })
 }
 
+/// The error for using a parent's object in a forked child.
+pub(crate) fn forked_err() -> Error {
+    invalid_state(
+        "this handle was created before the process forked, and the driver's threads only \
+         exist in the parent; create new databases and connections in the child",
+    )
+}
+
 /// Run `future` on `runtime` from synchronous code.
 ///
 /// A task on a multi-thread caller runtime hands its worker's other tasks off first. On a
@@ -163,10 +171,7 @@ pub(crate) fn block_on<T>(
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     if runtime.forked() {
-        return Err(invalid_state(
-            "this handle was created before the process forked, and the driver's threads only \
-             exist in the parent; create new databases and connections in the child",
-        ));
+        return Err(forked_err());
     }
     match Handle::try_current() {
         Ok(caller) if caller.runtime_flavor() != RuntimeFlavor::CurrentThread => {

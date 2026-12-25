@@ -131,13 +131,24 @@ impl SpannerBatchReader {
             task,
         }
     }
+
+    /// Stop prefetching.
+    fn stop(&mut self) {
+        let chunks = self.chunks.take();
+        if self.runtime.forked() {
+            // A thread that only exists in the parent may hold the locks needed to stop the task.
+            std::mem::forget(chunks);
+        } else {
+            // Dropping the receiver would stop the task only at its next send; abort also cancels
+            // an in-flight fetch.
+            self.task.abort();
+        }
+    }
 }
 
 impl Drop for SpannerBatchReader {
     fn drop(&mut self) {
-        // Dropping the receiver would stop the task only at its next send; abort also cancels an
-        // in-flight fetch.
-        self.task.abort();
+        self.stop();
     }
 }
 
@@ -182,8 +193,7 @@ impl Iterator for SpannerBatchReader {
             }
             Ok(Some(batch)) => Some(Ok(batch)),
             Err(e) => {
-                self.chunks = None;
-                self.task.abort();
+                self.stop();
                 Some(Err(to_arrow_error(e)))
             }
         }

@@ -33,6 +33,31 @@ fn background_fetch_panic_is_an_error_not_end_of_stream() {
     assert!(reader.next().is_none());
 }
 
+/// Aborting the task takes the runtime's locks. A child forked while a thread of the parent held
+/// one hung when it dropped its copy of the reader.
+#[test]
+fn a_forked_child_leaves_the_prefetch_task_alone() {
+    struct PendingSource(#[allow(dead_code)] std::sync::mpsc::Sender<()>);
+    impl ChunkSource for PendingSource {
+        type Row = Row;
+
+        async fn next_chunk(&mut self) -> Result<Vec<Row>> {
+            std::future::pending().await
+        }
+    }
+
+    let (sender, stopped) = std::sync::mpsc::channel();
+    drop(SpannerBatchReader::new(
+        crate::runtime::tests::forked_runtime(),
+        CancelSignal::new(),
+        Arc::new(Schema::empty()),
+        Vec::new(),
+        PendingSource(sender),
+    ));
+    let outcome = stopped.recv_timeout(Duration::from_millis(200));
+    assert_eq!(outcome, Err(std::sync::mpsc::RecvTimeoutError::Timeout));
+}
+
 /// The FFI stream export (`src/ffi/stream.rs`) recovers the ADBC status by downcasting. If the
 /// error were stringified, cancelled reads would stop reporting `ECANCELED` without any FFI test
 /// failing.
