@@ -30,7 +30,8 @@ use crate::connection::{SharedTxn, TxnKind, lock_txn, runner_builder};
 use crate::conversion::build_schema;
 use crate::driver::SharedDatabaseAdmin;
 use crate::error::{
-    err, from_spanner, invalid_argument, invalid_state, option_not_set, unknown_option, unsupported,
+    annotate, err, from_spanner, invalid_argument, invalid_state, option_not_set, unknown_option,
+    unsupported,
 };
 use crate::metadata::query_single_use;
 use crate::options::{
@@ -53,7 +54,7 @@ pub struct SpannerStatement {
     runtime: SharedRuntime,
     client: DatabaseClient,
     database: String,
-    /// Lazily built admin client for DDL, shared by every handle on the database.
+    /// Runs DDL. Shared by every handle on the database.
     admin: SharedDatabaseAdmin,
     /// Options inherited from the connection at creation and overridable per statement.
     config: SharedConfig,
@@ -266,7 +267,22 @@ impl SpannerStatement {
                 "cannot execute DDL: the connection is read-only",
             ));
         }
-        self.block_on_update(|| self.admin.update_ddl(&self.database, statements))
+        let mut unsettled = false;
+        let change = || {
+            self.admin
+                .update_ddl(&self.database, statements, &mut unsettled)
+        };
+        self.block_on_update(change).map_err(|error| {
+            if !unsettled {
+                return error;
+            }
+            annotate(error, |message| {
+                format!(
+                    "{message} (the schema change may still be applied, so check the schema \
+                     before running it again)"
+                )
+            })
+        })
     }
 
     fn sql(&self) -> Result<&str> {

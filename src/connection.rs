@@ -74,8 +74,7 @@ pub struct SpannerConnection {
     runtime: SharedRuntime,
     client: DatabaseClient,
     database: String,
-    /// Lazily built admin client for DDL, shared with statements and with other connections to
-    /// the same database.
+    /// Runs DDL. Shared with statements and with other connections to the same database.
     admin: SharedDatabaseAdmin,
     /// Option values; each new statement starts from an inherited copy.
     config: SharedConfig,

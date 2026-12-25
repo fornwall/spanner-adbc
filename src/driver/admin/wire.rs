@@ -9,8 +9,8 @@ pub(crate) struct WireUpdateDatabaseDdl {
     pub(crate) database: String,
     #[prost(string, repeated, tag = "2")]
     pub(crate) statements: Vec<String>,
-    #[prost(bytes = "vec", tag = "4")]
-    pub(crate) proto_descriptors: Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub(crate) operation_id: String,
 }
 
 #[derive(Clone, Message)]

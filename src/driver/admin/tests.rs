@@ -1,11 +1,13 @@
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use ::tonic;
 use ::tonic::codegen::{BoxFuture, Service};
 use adbc_core::error::Status;
+use google_cloud_gax::backoff_policy::BackoffPolicy;
 use google_cloud_gax::error::rpc::Code;
 
 use super::wire::WireStatus;
@@ -25,10 +27,14 @@ struct Recorded {
 struct State {
     requests: Vec<Recorded>,
     responses: VecDeque<std::result::Result<WireOperation, tonic::Status>>,
+    /// Accept the first submission but reset its stream instead of answering, and refuse to accept
+    /// it again.
+    lose_submission: bool,
     /// Polls left to answer by resetting their stream, as a lost connection would.
     reset_polls: usize,
-    /// HTTP statuses to answer the next polls with instead of gRPC, as a proxy would.
-    proxy_replies: VecDeque<u16>,
+    /// HTTP statuses to answer the next requests with instead of gRPC, as a proxy would, or `None`
+    /// to let one pass.
+    proxy_replies: VecDeque<Option<u16>>,
     /// Polls left to leave unanswered, as a silent network would.
     silent_polls: usize,
     submission_delay: Duration,
@@ -60,6 +66,13 @@ impl<const POLLING: bool> tonic::server::UnaryService<WireUpdateDatabaseDdl> for
             request,
             metadata,
         });
+        if !POLLING && state.lose_submission {
+            if state.requests.len() > 1 {
+                return Box::pin(async { Err(tonic::Status::already_exists("mock refusal")) });
+            }
+            drop(state);
+            panic!("the server task's panic resets the stream");
+        }
         if POLLING && state.reset_polls > 0 {
             state.reset_polls -= 1;
             drop(state);
@@ -106,7 +119,7 @@ impl<const POLLING: bool> Service<http::Request<tonic::body::Body>> for Mock<POL
                 "/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl"
             }
         );
-        if POLLING && let Some(status) = self.0.lock().unwrap().proxy_replies.pop_front() {
+        if let Some(Some(status)) = self.0.lock().unwrap().proxy_replies.pop_front() {
             let reply = http::Response::builder()
                 .status(status)
                 .header("content-type", "text/html")
@@ -123,16 +136,32 @@ impl<const POLLING: bool> Service<http::Request<tonic::body::Body>> for Mock<POL
     }
 }
 
+/// Brief pauses for ten attempts. A throttler would need more, and gets one that's too long.
+#[derive(Debug, Default)]
+struct TenPauses(AtomicUsize);
+
+impl BackoffPolicy for TenPauses {
+    fn on_failure(&self, _: &RetryState) -> Duration {
+        match self.0.fetch_add(1, Ordering::Relaxed) {
+            0..10 => Duration::from_millis(1),
+            _ => Duration::MAX,
+        }
+    }
+}
+
+/// An error comes with whether the change may still be applied.
+type Outcome = std::result::Result<(), (adbc_core::error::Error, bool)>;
+
 fn run(
     responses: Vec<std::result::Result<WireOperation, tonic::Status>>,
-) -> (adbc_core::error::Result<()>, Vec<Recorded>) {
+) -> (Outcome, Vec<Recorded>) {
     run_with(State {
         responses: responses.into(),
         ..Default::default()
     })
 }
 
-fn run_with(state: State) -> (adbc_core::error::Result<()>, Vec<Recorded>) {
+fn run_with(state: State) -> (Outcome, Vec<Recorded>) {
     let runtime = crate::runtime::new_runtime().unwrap();
     let mut database = crate::driver::SpannerDatabase::new(runtime.clone());
     database.access_token = Some("admin-test-token".into());
@@ -148,6 +177,7 @@ fn run_with(state: State) -> (adbc_core::error::Result<()>, Vec<Recorded>) {
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
         let mut admin = DatabaseAdmin::new(Some(endpoint), credentials);
         admin.poll_timeout = state.poll_timeout.unwrap_or(POLL_TIMEOUT);
+        admin.config.backoff_policy = Some(Arc::new(TenPauses::default()));
         let state = Arc::new(Mutex::new(state));
         let incoming = futures_util::stream::unfold(listener, |listener| async {
             Some((listener.accept().await.map(|(stream, _)| stream), listener))
@@ -158,15 +188,16 @@ fn run_with(state: State) -> (adbc_core::error::Result<()>, Vec<Recorded>) {
                 .add_service(Mock::<true>(state.clone()))
                 .serve_with_incoming(incoming),
         );
+        let mut unsettled = false;
         let result = tokio::time::timeout(
             Duration::from_secs(60),
-            admin.update_ddl(DATABASE, vec![DDL.to_owned()]),
+            admin.update_ddl(DATABASE, vec![DDL.to_owned()], &mut unsettled),
         )
         .await
         .expect("admin operation hung");
         server.abort();
         let requests = std::mem::take(&mut state.lock().unwrap().requests);
-        (result, requests)
+        (result.map_err(|error| (error, unsettled)), requests)
     })
 }
 
@@ -221,7 +252,8 @@ fn terminal_operation_errors_are_returned_without_polling_again() {
             ..Default::default()
         }),
     ]);
-    let error = result.unwrap_err();
+    let (error, unsettled) = result.unwrap_err();
+    assert!(!unsettled);
     assert_eq!(error.status, Status::IO);
     assert_eq!(error.vendor_code, Code::Unavailable as i32);
     assert_eq!(
@@ -235,13 +267,45 @@ fn terminal_operation_errors_are_returned_without_polling_again() {
     assert_eq!(requests.len(), 2);
 }
 
+/// Spanner refuses the repeated submission, since the first one arrived. The wait outlasts a poll
+/// that fails then too.
 #[test]
-fn ambiguous_ddl_failures_are_not_retried() {
-    let (result, requests) = run(vec![Err(tonic::Status::unavailable(
-        "connection lost after submit",
-    ))]);
-    assert_eq!(result.unwrap_err().vendor_code, Code::Unavailable as i32);
-    assert_eq!(requests.len(), 1);
+fn a_lost_submission_is_repeated_and_its_operation_waited_on() {
+    for first_poll in [pending(), Err(tonic::Status::unavailable("try again"))] {
+        let (result, requests) = run_with(State {
+            responses: vec![first_poll, done()].into(),
+            lose_submission: true,
+            ..Default::default()
+        });
+        result.unwrap();
+        let id = &requests[0].request.operation_id;
+        assert_eq!(requests[1].request.operation_id, *id);
+        let operation = format!("{DATABASE}/operations/{id}");
+        let polled: Vec<_> = requests[2..]
+            .iter()
+            .map(|poll| &poll.request.database)
+            .collect();
+        assert_eq!(polled, [&operation, &operation]);
+    }
+}
+
+/// A refusal is final, but a submission that failed in another way may have arrived. If Spanner
+/// refuses an object that exists, there is no operation with the ID.
+#[test]
+fn a_failed_submission_may_have_arrived_unless_it_was_refused() {
+    use tonic::Code::{AlreadyExists, NotFound, Unavailable, Unknown};
+
+    for (codes, sent, may_have_arrived) in [
+        (&[AlreadyExists, NotFound][..], 2, false),
+        (&[Unknown], 1, true),
+        (&[Unavailable], 10, true),
+    ] {
+        let failure = |code: &tonic::Code| Err(tonic::Status::new(*code, "mock failure"));
+        let (result, requests) = run(codes.iter().map(failure).collect());
+        let (error, unsettled) = result.unwrap_err();
+        assert_eq!(error.vendor_code, codes[0] as i32);
+        assert_eq!((requests.len(), unsettled), (sent, may_have_arrived));
+    }
 }
 
 fn pending() -> std::result::Result<WireOperation, tonic::Status> {
@@ -277,9 +341,9 @@ fn polling_outlasts_a_reset_stream_a_deadline_and_the_quota() {
     assert_eq!(requests.len(), 5);
 }
 
-/// Polling can repeat a read, so a poll gets a deadline. The submission can't be repeated.
+/// A submission may take longer: the emulator only answers once it applied the change.
 #[test]
-fn a_silent_poll_is_followed_by_another_and_only_polls_have_a_deadline() {
+fn a_silent_poll_is_followed_by_another() {
     let poll_timeout = Duration::from_millis(200);
     let (result, requests) = run_with(State {
         responses: vec![pending(), done()].into(),
@@ -292,26 +356,26 @@ fn a_silent_poll_is_followed_by_another_and_only_polls_have_a_deadline() {
     assert!(requests.len() >= 3, "{}", requests.len());
 }
 
+/// Refusing a poll leaves open how the change ends, while a refused submission never arrived.
 #[test]
-fn a_proxy_refusing_a_poll_ends_polling_but_a_failing_one_does_not() {
+fn a_proxys_refusal_is_final_but_its_failures_are_not() {
     for refusal in [401, 403, 404] {
-        let (result, requests) = run_with(State {
-            responses: vec![pending()].into(),
-            proxy_replies: vec![refusal].into(),
-            ..Default::default()
-        });
-        let error = result.unwrap_err();
-        assert_eq!(
-            error.status,
-            Status::IO,
-            "HTTP {refusal}: {}",
-            error.message
-        );
-        assert_eq!(requests.len(), 1, "HTTP {refusal}");
+        for passed in [0, 1] {
+            let mut proxy_replies = vec![None; passed];
+            proxy_replies.push(Some(refusal));
+            let (result, requests) = run_with(State {
+                responses: vec![pending(), done()].into(),
+                proxy_replies: proxy_replies.into(),
+                ..Default::default()
+            });
+            let (error, unsettled) = result.unwrap_err();
+            assert_eq!(error.status, Status::IO, "{error}");
+            assert_eq!((requests.len(), unsettled), (passed, passed == 1));
+        }
     }
     let (result, requests) = run_with(State {
         responses: vec![pending(), done()].into(),
-        proxy_replies: vec![500, 502, 503].into(),
+        proxy_replies: vec![Some(500), None, Some(502), Some(503)].into(),
         ..Default::default()
     });
     result.unwrap();

@@ -230,9 +230,11 @@ Each deadline includes the client's retries. When it expires, the call returns `
 | `spanner.rpc.timeout_seconds.fetch` | Each later chunk. The limit restarts for every chunk, so nothing bounds the total time to read a result. |
 | `spanner.rpc.timeout_seconds.update` | A DML transaction with its reruns, a manual commit, each table lookup and each chunk of an ingest, or DDL until it finishes. |
 
-Without an `update` timeout, the driver waits for DDL as long as it takes. Failing to reach Spanner
-during the wait only ends it after 24 hours, or at once if a proxy answers with 401, 403 or 404. The
-schema change keeps running when the wait ends early.
+Without an `update` timeout, the driver waits for DDL as long as it takes. It outlasts lost
+connections, but gives up if it can't submit the schema change within 10 attempts or an hour, or if
+Spanner then doesn't answer for 24 hours. It also stops when Spanner or a proxy refuses to report the
+progress, for example because the access token has expired. A submitted schema change keeps running
+after that.
 
 ## Retry tuning
 

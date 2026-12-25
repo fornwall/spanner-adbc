@@ -504,8 +504,7 @@ struct Target {
     anonymous_default: bool,
 }
 
-/// The data client, database path and lazily built admin client. Clones share channels and the
-/// session.
+/// The data client, the database path and what runs DDL. Clones share channels and the session.
 #[derive(Clone, Debug)]
 pub(crate) struct Connected {
     pub(crate) client: DatabaseClient,

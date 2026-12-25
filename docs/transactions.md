@@ -50,8 +50,10 @@ A failed `commit()` keeps the buffered work, so you can commit it again or roll 
 
 A write that timed out, was cancelled, lost its connection or failed with `UNKNOWN` or `INTERNAL`
 may still have been applied, and the error says so. Running or committing it again could apply it
-twice, so check the data first. `rollback()` discards the buffer of a manual transaction. DDL can
-also take effect after a timeout or cancel.
+twice, so check the data first. `rollback()` discards the buffer of a manual transaction.
+
+DDL can also take effect after a timeout, a cancel or any other error that says so. Check the schema
+before running it again.
 
 DML that is cancelled or times out during its transaction's first request can hold its locks until
 Spanner aborts the idle transaction, normally after about 10 seconds. The client doesn't know the

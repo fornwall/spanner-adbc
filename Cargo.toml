@@ -100,6 +100,8 @@ google-cloud-gax-internal = { git = "https://github.com/googleapis/google-cloud-
 # Wire messages for the two DDL RPCs; already used by the Spanner client.
 prost = "0.14"
 prost-types = "0.14"
+# IDs for schema changes; already used by the Spanner client.
+uuid = { version = "1", default-features = false, features = ["v4"] }
 tracing = { version = "0.1", optional = true }
 log = { version = "0.4", optional = true }
 

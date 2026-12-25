@@ -404,8 +404,8 @@ impl Fault {
     }
 }
 
-/// A TCP proxy in front of a server. The driver opens its admin connection at the first DDL, so
-/// that one can be silent while the connection for data works.
+/// A TCP proxy in front of a server. The driver opens a connection for each schema change, so that
+/// one can be silent while the connection for data works.
 struct Proxy {
     endpoint: String,
     fault: watch::Sender<Fault>,
@@ -1542,11 +1542,17 @@ fn a_deadline_ends_an_unanswered_call() {
     let error = execute_error(&mut statement);
     assert_eq!(error.status, Status::InvalidArguments, "{error}");
 
-    // The driver opens its admin connection for the first DDL.
-    proxy.set(Fault::Silent);
     let mut statement = prepare(&mut connection, "DROP TABLE t");
+    // It gets as far as the server, which doesn't implement it.
+    let error = execute_error(&mut statement);
+    assert_eq!(error.status, Status::NotImplemented, "{error}");
+    // Each schema change opens a connection. One left from the last change could be dead by now.
+    proxy.set(Fault::Silent);
     configure(&mut statement, &[(OPTION_RPC_TIMEOUT_UPDATE, "0.1")]);
-    assert_timed_out(execute_error(&mut statement), OPTION_RPC_TIMEOUT_UPDATE);
+    let error = execute_error(&mut statement);
+    let notes = error.message.matches("may still be applied").count();
+    assert_eq!(notes, 1, "{error}");
+    assert_timed_out(error, OPTION_RPC_TIMEOUT_UPDATE);
 }
 
 /// A value that the driver can't decode fails the result, which must not end as if it were
