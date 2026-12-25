@@ -13,6 +13,9 @@
 //! strings bind as `JSON`; Arrow `Null` leaves inference to SQL. Mutations use the target column's
 //! type instead.
 
+use std::fmt::Write;
+use std::ops::RangeInclusive;
+
 use adbc_core::error::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
@@ -22,7 +25,6 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, Decimal128Array, RecordBatch, downcast_dictionary_array};
 use arrow_schema::{DataType, Field, TimeUnit};
-use chrono::{DateTime, Datelike, NaiveDate, SecondsFormat, Utc};
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::StatementBuilder;
 use google_cloud_spanner::types::{self, Type};
@@ -361,50 +363,85 @@ fn date64_days(target: Target<'_>, millis: i64) -> Result<i64> {
     Ok(millis / 86_400_000)
 }
 
+/// Days since 1970-01-01 that `DATE` and `TIMESTAMP` can hold: 0001-01-01 through 9999-12-31.
+const SPANNER_DAYS: RangeInclusive<i64> = -719_162..=2_932_896;
+
 /// Format days since the Unix epoch as the Spanner `DATE` wire form, `YYYY-MM-DD`.
 fn date_string(target: Target<'_>, days: i64) -> Result<String> {
-    // Chrono counts 0001-01-01 as day 1; 1970-01-01 is day 719_163.
-    let date = i32::try_from(days + 719_163)
-        .ok()
-        .and_then(NaiveDate::from_num_days_from_ce_opt)
-        .filter(|date| (1..=9999).contains(&date.year()))
-        .ok_or_else(|| {
-            invalid_argument(format!(
-                "cannot bind {target} as DATE: {days} days since 1970-01-01 is out of range; Spanner supports 0001-01-01 through 9999-12-31"
-            ))
-        })?;
-    // `Display` writes `YYYY-MM-DD` for these years without parsing a format string per call.
-    Ok(date.to_string())
+    if !SPANNER_DAYS.contains(&days) {
+        return Err(invalid_argument(format!(
+            "cannot bind {target} as DATE: {days} days since 1970-01-01 is out of range; Spanner supports 0001-01-01 through 9999-12-31"
+        )));
+    }
+    let mut text = String::with_capacity(10);
+    push_date(&mut text, days);
+    Ok(text)
 }
 
 /// Format a UTC timestamp at its source precision, rejecting years outside Spanner's range.
 /// Negative subsecond values retain their exact instant (for example, -1 ns ends in .999999999Z).
 fn timestamp_string(target: Target<'_>, unit: TimeUnit, value: i64) -> Result<String> {
-    let (ts, format) = match unit {
-        TimeUnit::Second => (
-            DateTime::<Utc>::from_timestamp(value, 0),
-            SecondsFormat::Secs,
-        ),
-        TimeUnit::Millisecond => (
-            DateTime::<Utc>::from_timestamp_millis(value),
-            SecondsFormat::Millis,
-        ),
-        TimeUnit::Microsecond => (
-            DateTime::<Utc>::from_timestamp_micros(value),
-            SecondsFormat::Micros,
-        ),
-        // `from_timestamp_nanos` is infallible: every `i64` nanosecond count is in range.
-        TimeUnit::Nanosecond => (
-            Some(DateTime::<Utc>::from_timestamp_nanos(value)),
-            SecondsFormat::Nanos,
-        ),
+    let (per_second, fraction_digits) = match unit {
+        TimeUnit::Second => (1, 0),
+        TimeUnit::Millisecond => (1_000, 3),
+        TimeUnit::Microsecond => (1_000_000, 6),
+        TimeUnit::Nanosecond => (1_000_000_000, 9),
     };
-    let ts = ts.filter(|ts| (1..=9999).contains(&ts.year())).ok_or_else(|| {
-        invalid_argument(format!(
+    let seconds = value.div_euclid(per_second);
+    let days = seconds.div_euclid(86_400);
+    if !SPANNER_DAYS.contains(&days) {
+        return Err(invalid_argument(format!(
             "cannot bind {target} as TIMESTAMP: {value} ({unit:?}) is out of range; Spanner supports years 0001 through 9999"
-        ))
-    })?;
-    Ok(ts.to_rfc3339_opts(format, true))
+        )));
+    }
+    let second = seconds.rem_euclid(86_400) as u32;
+    let mut text = String::with_capacity(30);
+    push_date(&mut text, days);
+    for (separator, part) in [
+        ('T', second / 3_600),
+        (':', second / 60 % 60),
+        (':', second % 60),
+    ] {
+        text.push(separator);
+        push_digits(&mut text, part, 2);
+    }
+    if fraction_digits > 0 {
+        text.push('.');
+        push_digits(
+            &mut text,
+            value.rem_euclid(per_second) as u32,
+            fraction_digits,
+        );
+    }
+    text.push('Z');
+    Ok(text)
+}
+
+/// Append a day in [`SPANNER_DAYS`] as `YYYY-MM-DD`.
+fn push_date(text: &mut String, days: i64) {
+    // Howard Hinnant's `civil_from_days`, the inverse of the read path's `date_days`: years start
+    // in March so that the leap day comes last, and the calendar repeats every 146,097 days.
+    let days = (days + 719_468) as u32;
+    let (era, day_of_era) = (days / 146_097, days % 146_097);
+    let year_of_era =
+        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (year_of_era * 365 + year_of_era / 4 - year_of_era / 100);
+    let month_from_march = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
+    let month = (month_from_march + 2) % 12 + 1;
+    let year = era * 400 + year_of_era + u32::from(month <= 2);
+    push_digits(text, year, 4);
+    for part in [month, day] {
+        text.push('-');
+        push_digits(text, part, 2);
+    }
+}
+
+/// Append `value` in decimal, zero-padded to `width` digits.
+fn push_digits(text: &mut String, value: u32, width: u32) {
+    for place in (0..width).rev() {
+        text.push(char::from(b'0' + (value / 10_u32.pow(place) % 10) as u8));
+    }
 }
 
 /// Format a `Decimal128` cell, whose scale is at most 38, as a Spanner `NUMERIC` at scale 9. A
@@ -432,13 +469,12 @@ fn numeric_string(target: Target<'_>, array: &Decimal128Array, row: usize) -> Re
             array.value_as_string(row)
         ))
     })?;
-    let magnitude = unscaled.unsigned_abs();
-    Ok(format!(
-        "{}{}.{:09}",
-        if unscaled < 0 { "-" } else { "" },
-        magnitude / 1_000_000_000,
-        magnitude % 1_000_000_000
-    ))
+    // Zero-pad to one integer digit and nine fractional ones, plus any sign.
+    let width = if unscaled < 0 { 11 } else { 10 };
+    let mut text = String::with_capacity(40);
+    write!(text, "{unscaled:0width$}").expect("writing to a String cannot fail");
+    text.insert(text.len() - 9, '.');
+    Ok(text)
 }
 
 /// Map an ingest field to DDL, rejecting types the value encoder cannot bind before any DDL runs.

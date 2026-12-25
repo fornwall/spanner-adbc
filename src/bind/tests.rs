@@ -361,6 +361,39 @@ fn temporal_binding_accepts_spanner_range_boundaries() {
     }
 }
 
+/// The read path's parsers, themselves tested against chrono, read back what binding writes.
+#[test]
+fn temporal_text_parses_back_to_the_same_value() {
+    use crate::conversion::{parse_date_days, parse_timestamp_micros, parse_timestamp_nanos};
+    let target = Target::Parameter("t");
+    // 23 is coprime to the 146,097 days of the 400-year calendar cycle, so none is skipped.
+    for days in SPANNER_DAYS.step_by(23) {
+        let text = date_string(target, days).unwrap();
+        assert_eq!(parse_date_days(&text), Some(days as i32), "{text}");
+    }
+    for (unit, micros) in [
+        (TimeUnit::Second, 1_000_000),
+        (TimeUnit::Millisecond, 1_000),
+        (TimeUnit::Microsecond, 1),
+    ] {
+        for instant in
+            (-62_135_596_800_000_000..253_402_300_800_000_000).step_by(31_415_926_535_897)
+        {
+            let value = instant / micros;
+            let text = timestamp_string(target, unit, value).unwrap();
+            assert_eq!(
+                parse_timestamp_micros(&text),
+                Some(value * micros),
+                "{text}"
+            );
+        }
+    }
+    for value in (i64::MIN..=i64::MAX).step_by(1_837_465_920_183_746) {
+        let text = timestamp_string(target, TimeUnit::Nanosecond, value).unwrap();
+        assert_eq!(parse_timestamp_nanos(&text), Some(value), "{text}");
+    }
+}
+
 #[test]
 fn temporal_binding_rejects_values_spanner_cannot_store() {
     let day = 86_400_000;

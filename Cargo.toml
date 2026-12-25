@@ -95,9 +95,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 base64 = "0.23"
 # Static bearer-token headers; must match google-cloud-auth's http major version.
 http = "1"
-# Format bound DATE and TIMESTAMP values; results decode without it. arrow-array enables its
-# clock feature regardless.
-chrono = { version = "0.4", default-features = false, features = ["std"] }
 arbitrary = { version = "1", features = ["derive"], optional = true }
 # Forward structured gRPC status details into ADBC errors.
 google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
@@ -158,6 +155,8 @@ debug = true
 [dev-dependencies]
 tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
 proptest = "1"
+# Independent reference for DATE and TIMESTAMP text, and the clock for token lifetimes.
+chrono = { version = "0.4", default-features = false, features = ["now"] }
 # Load the driver through the C ABI; keep the ADBC release aligned with adbc_core.
 adbc_driver_manager = "0.25"
 # Independent ABI definitions for raw lifecycle tests, separate from src/ffi/abi.rs.
