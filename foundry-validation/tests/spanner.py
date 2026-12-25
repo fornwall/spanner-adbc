@@ -1,5 +1,4 @@
 # Spanner dialect and capability overrides for https://github.com/adbc-drivers/validation.
-import os
 import re
 from pathlib import Path
 
@@ -27,7 +26,7 @@ class SpannerQuirks(model.DriverQuirks):
     driver_name = "spanner-adbc"
     vendor_name = "Google Cloud Spanner"
     vendor_version = None  # Spanner exposes no server version
-    short_version = "emulator"
+    short_version = "googlesql"  # Only a label in test ids
 
     features = model.DriverFeatures(
         connection_get_table_schema=True,
@@ -63,10 +62,7 @@ class SpannerQuirks(model.DriverQuirks):
         secondary_schema="validation_schema",
     )
 
-    # Database options are filled in by get_quirks() for the selected backend.
-    setup = model.DriverSetup(
-        database={"uri": model.FromEnv("ADBC_SPANNER_URI")},
-    )
+    setup = model.DriverSetup(database={"uri": model.FromEnv("ADBC_SPANNER_URI")})
 
     @property
     def queries_paths(self) -> tuple[Path]:
@@ -104,7 +100,7 @@ class SpannerQuirks(model.DriverQuirks):
         return super().query_override(context, default)
 
     def quote_one_identifier(self, identifier: str) -> str:
-        return "`" + identifier.replace("`", "``") + "`"
+        return f"`{identifier}`"
 
     @property
     def sample_ddl_constraints(self) -> list[str]:
@@ -138,19 +134,3 @@ class SpannerQuirks(model.DriverQuirks):
         if "not found" in text:
             return table_name is None or table_name.lower() in text
         return False
-
-
-def get_quirks(vendor_version: str | None = None) -> SpannerQuirks:
-    q = SpannerQuirks()
-    database = {"uri": model.FromEnv("ADBC_SPANNER_URI")}
-    if endpoint := os.environ.get("SPANNER_OMNI_ENDPOINT"):
-        if os.environ.get("SPANNER_EMULATOR_HOST"):
-            raise ValueError("Configure only one of SPANNER_OMNI_ENDPOINT and SPANNER_EMULATOR_HOST")
-        database.update({"spanner.instance_type": "omni", "spanner.endpoint": endpoint})
-        q.short_version = "omni"
-    elif os.environ.get("SPANNER_EMULATOR_HOST"):
-        database["spanner.emulator"] = "true"
-    if vendor_version is not None:
-        q.short_version = vendor_version
-    q.setup = model.DriverSetup(database=database)
-    return q

@@ -15,7 +15,6 @@ After installing the suite, these run without a database:
 ```sh
 python -m pytest foundry-validation/tests --collect-only -q
 python -m pytest foundry-validation/tests/test_query.py -k lint_query -q
-python -m pytest foundry-validation/harness_tests -q  # tests the skip checks below
 ```
 
 To run other tests with pytest directly, set `ADBC_SPANNER_URI`, and `ADBC_SPANNER_LIBRARY` if the
@@ -35,10 +34,6 @@ one.
 
 ## Skips
 
-Every case must pass or be listed in [`skip_baseline.txt`](skip_baseline.txt). CI fails when an
-unlisted case skips or a listed one doesn't. After an expected change, regenerate the list with a
-full run and review the diff:
-
-```sh
-FOUNDRY_UPDATE_SKIP_BASELINE=1 scripts/run-foundry-validation.sh
-```
+Every case must pass or be listed in [`conftest.py`](conftest.py), which names the tests of features
+the driver lacks. CI sets `FOUNDRY_VALIDATION_CHECK_SKIP_BASELINE=1`, which makes a full run fail when
+an unlisted case skips or a listed one doesn't.

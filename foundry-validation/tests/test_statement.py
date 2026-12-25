@@ -5,5 +5,5 @@ from . import spanner
 
 
 def pytest_generate_tests(metafunc) -> None:
-    quirks = [spanner.get_quirks(metafunc.config.getoption("vendor_version"))]
+    quirks = [spanner.SpannerQuirks()]
     return adbc_drivers_validation.tests.statement.generate_tests(quirks, metafunc)

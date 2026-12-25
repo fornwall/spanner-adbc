@@ -2,23 +2,18 @@ import os
 import sys
 from pathlib import Path
 
-import adbc_drivers_validation.model
 import pytest
 
 from . import spanner
 
 
-def pytest_addoption(parser):
-    parser.addoption("--vendor-version", action="store", default=None)
+@pytest.fixture(scope="session")
+def driver() -> spanner.SpannerQuirks:
+    return spanner.SpannerQuirks()
 
 
 @pytest.fixture(scope="session")
-def driver(request, pytestconfig) -> adbc_drivers_validation.model.DriverQuirks:
-    return spanner.get_quirks(pytestconfig.getoption("vendor_version"))
-
-
-@pytest.fixture(scope="session")
-def driver_path(driver) -> str:
+def driver_path() -> str:
     if library := os.environ.get("ADBC_SPANNER_LIBRARY"):
         return str(Path(library).resolve())
     library = {
