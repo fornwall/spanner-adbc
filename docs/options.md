@@ -229,8 +229,8 @@ schema change keeps running when the wait ends early.
 
 ## Retry tuning
 
-`spanner.retry.*` limits how requests are retried after transient errors, except when connecting,
-partitioning a query or running DDL.
+`spanner.retry.*` limits how requests are retried after transient errors, except when connecting or
+running DDL.
 
 | Limit set | DML and commits | Queries, `THEN RETURN` and BatchWrite |
 | --- | --- | --- |
@@ -238,6 +238,7 @@ partitioning a query or running DDL.
 | `max_attempts` | That many attempts | That many attempts |
 | `max_elapsed_seconds` | That much time | No limit |
 
-Partitioned DML has no limit unless `max_attempts` is set. To limit the time spent on it or on the
-second group, use the [timeouts](#rpc-timeouts). They are also the only limit on rerunning
-transactions that Spanner aborts.
+Partitioned DML and partitioning a query begin with requests that are retried without limit,
+whatever these options say. Use the [timeouts](#rpc-timeouts) to limit them, and the time spent on
+the second group. The timeouts are also the only limit on rerunning transactions that Spanner
+aborts.
