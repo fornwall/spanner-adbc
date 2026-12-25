@@ -4,12 +4,11 @@
 //! there is more, a background task prefetches it. Rows are converted as they arrive, so only Arrow
 //! data waits for the caller.
 
-use std::sync::Arc;
 use std::time::Duration;
 
 use adbc_core::error::{Result, Status};
 use arrow_array::{RecordBatch, RecordBatchReader};
-use arrow_schema::{ArrowError, Schema, SchemaRef};
+use arrow_schema::{ArrowError, SchemaRef};
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement as SpannerSql;
 use tokio::task::JoinHandle;
@@ -214,15 +213,10 @@ pub(crate) async fn stream_bound_query(
     precision: TimestampPrecision,
     fetch_timeout: Option<Duration>,
 ) -> Result<SpannerBatchReader> {
-    let mut result_set = match statements.next() {
-        Some(statement) => Some(snapshot.execute_query(statement?).await?),
-        // No bound rows: an empty reader.
-        None => None,
-    };
-    let schema = match &result_set {
-        Some(rs) => build_schema(rs.metadata(), precision)?,
-        None => Arc::new(Schema::empty()),
-    };
+    let statement = statements.next().expect("only called with bound rows")?;
+    let rs = snapshot.execute_query(statement).await?;
+    let schema = build_schema(rs.metadata(), precision)?;
+    let mut result_set = Some(rs);
     let first = pull_batch(&mut result_set, &schema, batch_size).await?;
     let source = ResultSetChunks {
         result_set,

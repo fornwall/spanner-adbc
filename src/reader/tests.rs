@@ -1,4 +1,7 @@
+use std::sync::Arc;
+
 use adbc_core::{Connection, Optionable, Statement};
+use arrow_schema::Schema;
 use spanner_grpc_mock::MockSpanner;
 use spanner_grpc_mock::google::spanner::v1;
 use tokio::sync::mpsc;
