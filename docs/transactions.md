@@ -35,7 +35,8 @@ because the Google Cloud client can't keep a read/write transaction open between
 - `THEN RETURN` and partitioned DML need autocommit.
 
 Turning autocommit back on commits pending work, and statements on other threads wait for that
-commit. If it fails, the connection stays in manual mode.
+commit. A statement's own timeout and cancel don't end the wait, but the connection's do. If the
+commit fails, the connection stays in manual mode.
 
 ## DDL
 
