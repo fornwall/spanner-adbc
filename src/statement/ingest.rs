@@ -314,7 +314,7 @@ impl SpannerStatement {
             &self.client,
             &self.cancel.current(),
             &self.config,
-            mutations,
+            &mut mutations.into_iter(),
         ) {
             // A commit reports no row count, but each insert mutation is one row.
             Ok(()) => Ok(rows.len() as i64),

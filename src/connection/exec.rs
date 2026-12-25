@@ -87,8 +87,14 @@ pub(crate) fn run_batch_txn(
     last_statements: bool,
 ) -> Result<i64> {
     if statements.is_empty() {
-        return write_mutations_txn(runtime, client, cancel, config, mutations.iter().cloned())
-            .map(|()| 0);
+        return write_mutations_txn(
+            runtime,
+            client,
+            cancel,
+            config,
+            &mut mutations.iter().cloned(),
+        )
+        .map(|()| 0);
     }
     // Commit priority and transaction tag go on the runner, the request tag on the batch.
     let mut batch = config
@@ -136,18 +142,13 @@ pub(crate) fn run_batch_txn(
 ///
 /// The client converts each mutation as it consumes them, so a caller that must keep its
 /// mutations can pass a cloning iterator instead of a cloned buffer.
-pub(crate) fn write_mutations_txn<I>(
+pub(crate) fn write_mutations_txn(
     runtime: &SharedRuntime,
     client: &DatabaseClient,
     cancel: &CancelSignal,
     config: &SharedConfig,
-    mutations: I,
-) -> Result<()>
-where
-    I: IntoIterator<Item = Mutation>,
-    I::IntoIter: ExactSizeIterator,
-{
-    let mutations = mutations.into_iter();
+    mutations: &mut dyn ExactSizeIterator<Item = Mutation>,
+) -> Result<()> {
     if mutations.len() == 0 {
         return Ok(());
     }
