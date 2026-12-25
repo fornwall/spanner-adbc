@@ -1,6 +1,6 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::Instant;
 
 /// A Rust caller may use the synchronous API, and drop the last handle, from an async task.
 #[test]
@@ -21,6 +21,22 @@ fn works_and_drops_inside_a_multi_thread_runtime() {
         assert_eq!(result.unwrap(), 2);
         drop(runtime);
     });
+}
+
+/// A DNS lookup runs on a blocking thread. One could hold up the exit of a program whose connect
+/// had already timed out.
+#[test]
+fn dropping_the_runtime_does_not_wait_for_a_blocking_call() {
+    let runtime = new_runtime().unwrap();
+    let (start, started) = std::sync::mpsc::channel();
+    let blocked = Duration::from_secs(60);
+    runtime.spawn_blocking(move || {
+        start.send(Instant::now()).unwrap();
+        std::thread::sleep(blocked);
+    });
+    let started = started.recv().unwrap();
+    drop(runtime);
+    assert!(started.elapsed() < blocked);
 }
 
 /// `spawn_blocking` on a current-thread runtime, such as the `#[tokio::test]` default, is the

@@ -4,6 +4,7 @@
 use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
+use std::time::Duration;
 
 use adbc_core::CancelHandle;
 use adbc_core::error::{Error, Result, Status};
@@ -56,6 +57,9 @@ impl Drop for DriverRuntime {
             // Tokio panics when a runtime is dropped inside another runtime's context, such as
             // the last handle dropped by a Rust caller's async task.
             runtime.shutdown_background();
+        } else {
+            // Dropping it would also wait for DNS lookups to end, which can't be cancelled.
+            runtime.shutdown_timeout(Duration::from_secs(1));
         }
     }
 }
