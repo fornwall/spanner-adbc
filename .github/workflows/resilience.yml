@@ -33,6 +33,8 @@ jobs:
 
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
+        with:
+          cache: resilience
 
       # Build before starting the disposable emulator and proxy containers.
       - name: Build
