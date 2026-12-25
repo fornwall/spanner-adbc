@@ -102,6 +102,12 @@ class SpannerQuirks(model.DriverQuirks):
     def quote_one_identifier(self, identifier: str) -> str:
         return f"`{identifier}`"
 
+    def drop_table(self, *, table_name: str, **arguments) -> str:
+        # With IF EXISTS, Omni makes a schema change of several seconds even if there is no table.
+        # Without it the statement fails at once, which only the constraint tests don't expect.
+        arguments["if_exists"] = table_name.startswith("constraint_")
+        return super().drop_table(table_name=table_name, **arguments)
+
     @property
     def sample_ddl_constraints(self) -> list[str]:
         # Parents precede children. Spanner has no UNIQUE table constraint.
