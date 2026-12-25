@@ -2,12 +2,11 @@
 //! paths (chunked write-only commits, or non-atomic BatchWrite).
 
 use std::collections::HashSet;
-use std::ops::Range;
 
 use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{IngestMode, OptionStatement, OptionValue};
+use arrow_array::RecordBatch;
 use arrow_array::cast::AsArray;
-use arrow_array::{Array, RecordBatch};
 use arrow_schema::Schema;
 use google_cloud_spanner::mutation::{Mutation, MutationGroup};
 
@@ -213,12 +212,12 @@ impl SpannerStatement {
     /// In autocommit mode each chunk commits in its own write-only transaction, because Spanner
     /// limits a commit to about 80,000 mutations (roughly rows times columns, plus index entries)
     /// and 100 MB. An ingest that fits one chunk stays atomic. A chunk that still exceeds the
-    /// mutation limit is split; see [`write_mutation_range`](Self::write_mutation_range).
+    /// mutation limit is split; see [`write_chunk`](Self::write_chunk).
     fn run_ingest_mutations(&self, table: &str) -> Result<Option<i64>> {
         let target = bind::mutation_table(self.target_db_schema.as_deref(), table);
         if !lock_txn(&self.txn).autocommit() {
             // Build outside the connection-wide txn lock, since it is O(rows).
-            let mutations = self.build_range_mutations(&target, 0..self.bound_rows())?;
+            let mutations = insert_mutations(&target, rows_of(&self.bound))?;
             let mut txn = lock_txn(&self.txn);
             if !txn.autocommit() {
                 // This re-checks the kind, which a concurrent statement may have fixed meanwhile.
@@ -228,18 +227,17 @@ impl SpannerStatement {
             // Autocommit was enabled (committing the manual transaction) while building; fall
             // through to the autocommit path.
         }
-        // Mutations are built from the batches per chunk, so nothing is copied up front in case a
-        // chunk has to be split.
         let mut total = 0_i64;
-        for chunk in chunk_ranges(&self.bound) {
+        for_each_chunk(&self.bound, &target, |rows, mutations| {
             total += if self.ingest_batch_write {
                 // BatchWrite applies each row's group independently, so the per-commit mutation
                 // limit, and the split that works around it, don't apply.
-                self.batch_write_chunk(self.build_range_mutations(&target, chunk)?, total)?
+                self.batch_write_chunk(mutations, total)?
             } else {
-                self.write_mutation_range(&target, chunk, total)?
+                self.write_chunk(&target, rows, mutations, total)?
             };
-        }
+            Ok(())
+        })?;
         Ok(Some(total))
     }
 
@@ -295,41 +293,21 @@ impl SpannerStatement {
         }))
     }
 
-    /// Build insert mutations for the flattened row range `rows` of the bound batches.
-    fn build_range_mutations(&self, target: &str, rows: Range<usize>) -> Result<Vec<Mutation>> {
-        let mut mutations = Vec::with_capacity(rows.len());
-        let mut base = 0_usize;
-        for batch in &self.bound {
-            // Intersect with this batch's rows, as batch-local offsets.
-            let lo = rows.start.max(base) - base;
-            let hi = rows.end.min(base + batch.num_rows()) - base;
-            for row in lo..hi {
-                mutations.push(bind::insert_mutation(target, batch, row)?);
-            }
-            base += batch.num_rows();
-            if base >= rows.end {
-                break;
-            }
-        }
-        Ok(mutations)
-    }
-
-    /// Commit `rows` in one write-only transaction, splitting the range in half and retrying if
-    /// Spanner rejects it for too many mutations. Returns the number of rows written.
+    /// Commit the `mutations` of `rows` in one write-only transaction. If Spanner rejects it for too
+    /// many mutations, build and commit each half of the rows instead. Returns the number of rows
+    /// written.
     ///
     /// Chunks are sized by rows times columns, but the commit also counts secondary-index entries
     /// the driver can't see, so an indexed table can still exceed the limit. Other errors, and a
     /// single row that is still too large, propagate. A split chunk is not atomic; `prior_total`
-    /// counts the rows committed before this range, for the error if it fails.
-    fn write_mutation_range(
+    /// counts the rows committed before this one, for the error if it fails.
+    fn write_chunk(
         &self,
         target: &str,
-        rows: Range<usize>,
+        rows: &[BoundRow<'_>],
+        mutations: Vec<Mutation>,
         prior_total: i64,
     ) -> Result<i64> {
-        let mutations = self.build_range_mutations(target, rows.clone())?;
-        // A commit reports no row count, but each insert mutation is one row.
-        let count = mutations.len() as i64;
         // Write-only transactions have replay protection, so internal retries on `ABORTED` still
         // apply the mutations once.
         match write_mutations_txn(
@@ -339,12 +317,16 @@ impl SpannerStatement {
             &self.config,
             mutations,
         ) {
-            Ok(()) => Ok(count),
+            // A commit reports no row count, but each insert mutation is one row.
+            Ok(()) => Ok(rows.len() as i64),
             Err(error) if rows.len() > 1 && is_mutation_limit_exceeded(&error) => {
-                let mid = rows.start + rows.len() / 2;
-                let left = self.write_mutation_range(target, rows.start..mid, prior_total)?;
-                let right = self.write_mutation_range(target, mid..rows.end, prior_total + left)?;
-                Ok(left + right)
+                let (left, right) = rows.split_at(rows.len() / 2);
+                let mut written = 0;
+                for half in [left, right] {
+                    let mutations = insert_mutations(target, half.iter().copied())?;
+                    written += self.write_chunk(target, half, mutations, prior_total + written)?;
+                }
+                Ok(written)
             }
             Err(error) => Err(note_rows_already_committed(error, prior_total)),
         }
@@ -456,59 +438,59 @@ fn note_rows_already_committed(error: Error, committed: i64) -> Error {
     annotate(error, |message| format!("{message} ({})", notes.join("; ")))
 }
 
-/// The batch's Arrow bytes per row. Counts only the rows a sliced batch references: a slice keeps
-/// its parent's buffers, so their capacity would make every row of a small slice look huge and
-/// commit it alone. Dictionary values, list children and view buffers are still counted whole,
-/// which errs high, the safe direction for a budget.
-fn estimated_row_bytes(batch: &RecordBatch) -> usize {
-    let bytes: usize = batch
-        .columns()
-        .iter()
-        .map(|column| {
-            column
-                .to_data()
-                .get_slice_memory_size()
-                .unwrap_or_else(|_| column.get_array_memory_size())
-        })
-        .sum();
-    bytes / batch.num_rows().max(1)
-}
-
 /// Mutations per ingest chunk. Spanner allows about 80,000 per commit, but secondary-index entries
 /// the driver can't see count too, so stay at a quarter of that.
-const INGEST_CHUNK_MUTATION_LIMIT: u64 = 20_000;
+const INGEST_CHUNK_MUTATION_LIMIT: usize = 20_000;
 
 /// Approximate bytes per ingest chunk. Well under Spanner's 100 MB commit limit and typical 10 MB
-/// gRPC request limits, because the per-row estimate is rough.
-const INGEST_CHUNK_BYTE_BUDGET: u64 = 4 * 1024 * 1024;
+/// gRPC request limits.
+const INGEST_CHUNK_BYTE_BUDGET: usize = 4 * 1024 * 1024;
 
-/// Cut the bound rows, numbered across batches, into non-empty chunks for one commit each. Each
-/// row costs its column count in mutations.
-fn chunk_ranges(batches: &[RecordBatch]) -> Vec<Range<usize>> {
-    let mut chunks = Vec::new();
-    let (mut start, mut row) = (0, 0);
-    let (mut mutations, mut bytes) = (0_u64, 0_u64);
-    for batch in batches {
-        let columns = batch.num_columns() as u64;
-        let row_bytes = estimated_row_bytes(batch) as u64;
-        for _ in 0..batch.num_rows() {
-            // A chunk's first row always fits, so an oversized row gets a chunk of its own.
-            if row > start
-                && (mutations + columns > INGEST_CHUNK_MUTATION_LIMIT
-                    || bytes + row_bytes > INGEST_CHUNK_BYTE_BUDGET)
-            {
-                chunks.push(start..row);
-                (start, mutations, bytes) = (row, 0, 0);
-            }
-            mutations += columns;
-            bytes += row_bytes;
-            row += 1;
+/// A bound row: its batch and its index there.
+type BoundRow<'a> = (&'a RecordBatch, usize);
+
+fn rows_of(batches: &[RecordBatch]) -> impl Iterator<Item = BoundRow<'_>> {
+    batches
+        .iter()
+        .flat_map(|batch| (0..batch.num_rows()).map(move |row| (batch, row)))
+}
+
+fn insert_mutations<'a>(
+    target: &str,
+    rows: impl Iterator<Item = BoundRow<'a>>,
+) -> Result<Vec<Mutation>> {
+    rows.map(|(batch, row)| Ok(bind::insert_mutation(target, batch, row)?.0))
+        .collect()
+}
+
+/// Cut the rows of `batches`, in order, into chunks for one commit each, and call `write` with each
+/// chunk's rows and insert mutations before building the next. Each row costs its column count in
+/// mutations.
+fn for_each_chunk<'a>(
+    batches: &'a [RecordBatch],
+    target: &str,
+    mut write: impl FnMut(&[BoundRow<'a>], Vec<Mutation>) -> Result<()>,
+) -> Result<()> {
+    let (mut rows, mut mutations, mut bytes) = (Vec::new(), Vec::new(), 0);
+    for (batch, row) in rows_of(batches) {
+        let (mutation, row_bytes) = bind::insert_mutation(target, batch, row)?;
+        // A chunk's first row always fits, so an oversized row gets a chunk of its own.
+        if !rows.is_empty()
+            && ((rows.len() + 1) * batch.num_columns() > INGEST_CHUNK_MUTATION_LIMIT
+                || bytes + row_bytes > INGEST_CHUNK_BYTE_BUDGET)
+        {
+            write(&rows, std::mem::take(&mut mutations))?;
+            rows.clear();
+            bytes = 0;
         }
+        rows.push((batch, row));
+        mutations.push(mutation);
+        bytes += row_bytes;
     }
-    if row > start {
-        chunks.push(start..row);
+    if rows.is_empty() {
+        return Ok(());
     }
-    chunks
+    write(&rows, mutations)
 }
 
 #[cfg(test)]

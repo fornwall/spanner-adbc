@@ -1,12 +1,10 @@
-#![allow(
-    clippy::single_range_in_vec_init,
-    reason = "a list of one chunk is a single range"
-)]
-
 use std::sync::Arc;
 
 use adbc_core::error::Status;
-use arrow_array::{ArrayRef, BinaryArray, Int64Array, RecordBatchOptions, StringArray};
+use arrow_array::{
+    Array, ArrayRef, DictionaryArray, Int32Array, Int64Array, RecordBatchOptions, StringArray,
+    StringViewArray,
+};
 use arrow_schema::{DataType, Field, Schema};
 
 use super::*;
@@ -27,57 +25,83 @@ fn int_batch(rows: usize, columns: usize) -> RecordBatch {
     .unwrap()
 }
 
-/// A batch of `rows` rows with one binary column of `bytes`-byte values.
-fn binary_batch(rows: usize, bytes: usize) -> RecordBatch {
-    let value = vec![0_u8; bytes];
-    RecordBatch::try_new(
-        Arc::new(Schema::new(vec![Field::new("b", DataType::Binary, false)])),
-        vec![Arc::new(BinaryArray::from_iter_values(
-            std::iter::repeat_n(&value, rows),
-        ))],
-    )
-    .unwrap()
+fn one_column(array: impl Array + 'static) -> RecordBatch {
+    RecordBatch::try_from_iter([("c", Arc::new(array) as ArrayRef)]).unwrap()
+}
+
+/// The number of rows in each chunk that an ingest of `batches` commits.
+fn chunk_sizes(batches: &[RecordBatch]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    for_each_chunk(batches, "t", |rows, mutations| {
+        assert_eq!(rows.len(), mutations.len());
+        sizes.push(rows.len());
+        Ok(())
+    })
+    .unwrap();
+    sizes
 }
 
 #[test]
 fn ingest_chunks_cut_at_the_mutation_limit_across_batches() {
-    let per_chunk = (INGEST_CHUNK_MUTATION_LIMIT / 10) as usize;
-    assert_eq!(chunk_ranges(&[int_batch(per_chunk, 10)]), [0..per_chunk]);
-    assert_eq!(
-        chunk_ranges(&[int_batch(per_chunk + 1, 10)]),
-        [0..per_chunk, per_chunk..per_chunk + 1]
-    );
-    // Rows are numbered across batches, and a chunk can span them.
+    let per_chunk = INGEST_CHUNK_MUTATION_LIMIT / 10;
+    assert_eq!(chunk_sizes(&[int_batch(per_chunk, 10)]), [per_chunk]);
+    assert_eq!(chunk_sizes(&[int_batch(per_chunk + 1, 10)]), [per_chunk, 1]);
+    // A chunk can span batches.
     let half = per_chunk / 2 + 1;
     assert_eq!(
-        chunk_ranges(&[int_batch(half, 10), int_batch(0, 10), int_batch(half, 10)]),
-        [0..per_chunk, per_chunk..2 * half]
+        chunk_sizes(&[int_batch(half, 10), int_batch(0, 10), int_batch(half, 10)]),
+        [per_chunk, 2]
     );
     // 20,000 / 3 rounds down.
-    assert_eq!(
-        chunk_ranges(&[int_batch(6_667, 3)]),
-        [0..6_666, 6_666..6_667]
-    );
+    assert_eq!(chunk_sizes(&[int_batch(6_667, 3)]), [6_666, 1]);
 }
 
 #[test]
 fn ingest_chunks_cut_at_the_byte_budget() {
     // Two rows of just under 2 MiB fit the 4 MiB budget; a third doesn't.
-    let batch = binary_batch(5, 2 * 1024 * 1024 - 8);
-    assert_eq!(chunk_ranges(&[batch]), [0..2, 2..4, 4..5]);
+    let value = "x".repeat(2 * 1024 * 1024 - 8);
+    let batch = one_column(StringArray::from(vec![value.as_str(); 5]));
+    assert_eq!(chunk_sizes(&[batch]), [2, 2, 1]);
+}
+
+/// The budget holds for the rows' own values, whether or not they share memory or are alike.
+#[test]
+fn ingest_chunks_measure_each_row() {
+    let value = "x".repeat(1024 * 1024 - 8);
+    let shared_by_keys = DictionaryArray::new(
+        Int32Array::from(vec![0; 8]),
+        Arc::new(StringArray::from(vec![value.as_str()])),
+    );
+    assert_eq!(chunk_sizes(&[one_column(shared_by_keys)]), [4, 4]);
+
+    let view = StringViewArray::from_iter_values([value.as_str()]);
+    let shared_by_views = StringViewArray::new(
+        vec![view.views()[0]; 8].into(),
+        view.data_buffers().to_vec(),
+        None,
+    );
+    assert_eq!(chunk_sizes(&[one_column(shared_by_views)]), [4, 4]);
+
+    // The average row is small, but the large ones come first.
+    let large_then_small = (0..1_000).map(|row| if row < 8 { value.as_str() } else { "" });
+    let uneven = one_column(StringArray::from_iter_values(large_then_small));
+    assert_eq!(chunk_sizes(std::slice::from_ref(&uneven))[0], 4);
+    // A slice doesn't count the rest of its parent's buffers.
+    assert_eq!(chunk_sizes(&[uneven.slice(8, 992)]), [992]);
 }
 
 #[test]
 fn ingest_chunks_never_starve_on_an_oversized_row() {
-    let batch = binary_batch(3, INGEST_CHUNK_BYTE_BUDGET as usize + 1);
-    assert_eq!(chunk_ranges(&[batch]), [0..1, 1..2, 2..3]);
-    assert_eq!(chunk_ranges(&[int_batch(100_000, 0)]), [0..100_000]);
+    let value = "x".repeat(INGEST_CHUNK_BYTE_BUDGET + 1);
+    let batch = one_column(StringArray::from(vec![value.as_str(); 3]));
+    assert_eq!(chunk_sizes(&[batch]), [1, 1, 1]);
+    assert_eq!(chunk_sizes(&[int_batch(100_000, 0)]), [100_000]);
 }
 
 #[test]
 fn ingest_of_zero_rows_emits_no_chunks() {
-    assert!(chunk_ranges(&[]).is_empty());
-    assert!(chunk_ranges(&[int_batch(0, 10)]).is_empty());
+    assert!(chunk_sizes(&[]).is_empty());
+    assert!(chunk_sizes(&[int_batch(0, 10)]).is_empty());
 }
 
 #[test]
@@ -181,29 +205,4 @@ fn ingest_mode_parses_both_spellings_and_rejects_unknown() {
     let error = ingest_mode_option(&key, OptionValue::Int(1)).unwrap_err();
     assert_eq!(error.status, Status::InvalidArguments);
     assert!(error.message.contains("adbc.ingest.mode"), "{error}");
-}
-
-/// A small slice of a large batch keeps the parent's buffers; counting them would put each of its
-/// rows in a commit of its own.
-#[test]
-fn row_size_estimate_counts_only_a_slices_rows() {
-    let rows = 200_000;
-    let batch = RecordBatch::try_new(
-        Arc::new(Schema::new(vec![
-            Field::new("id", DataType::Int64, false),
-            Field::new("name", DataType::Utf8, false),
-        ])),
-        vec![
-            Arc::new(Int64Array::from_iter_values(0..rows)),
-            Arc::new(StringArray::from_iter_values(
-                (0..rows).map(|i| format!("{i:0>32}")),
-            )),
-        ],
-    )
-    .unwrap();
-    // 8 bytes of id, 4 of offset and 32 of string per row.
-    let slice = batch.slice(1_000, 10);
-    assert_eq!(estimated_row_bytes(&slice), 44);
-    assert_eq!(estimated_row_bytes(&batch), 44);
-    assert_eq!(chunk_ranges(&[slice]), [0..10]);
 }

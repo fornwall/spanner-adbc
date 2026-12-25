@@ -190,15 +190,31 @@ fn dictionary_values(mut data_type: &DataType) -> &DataType {
     data_type
 }
 
-/// Build an insert mutation using the same value encoding as query parameters.
-/// Mutation values take their type from the target column; column names are unquoted.
-pub(crate) fn insert_mutation(table: &str, batch: &RecordBatch, row: usize) -> Result<Mutation> {
+/// Build an insert mutation using the same value encoding as query parameters, and measure its
+/// values' approximate wire size. Mutation values take their type from the target column; column
+/// names are unquoted.
+pub(crate) fn insert_mutation(
+    table: &str,
+    batch: &RecordBatch,
+    row: usize,
+) -> Result<(Mutation, usize)> {
     let mut builder = Mutation::new_insert_builder(table);
+    let mut bytes = 0;
     for (field, column) in batch.schema_ref().fields().iter().zip(batch.columns()) {
         let value = cell_value(Target::Column(field.name()), column.as_ref(), row)?;
+        bytes += wire_bytes(&value);
         builder = builder.set(field.name().clone()).to(value);
     }
-    Ok(builder.build())
+    Ok((builder.build(), bytes))
+}
+
+/// The approximate protobuf size of a value: about 4 bytes of framing plus the payload, which is
+/// text for everything but floats, booleans and nulls.
+fn wire_bytes(value: &Value) -> usize {
+    4 + match value.as_list() {
+        Some(elements) => elements.iter().map(wire_bytes).sum(),
+        None => value.as_str().map_or(8, str::len),
+    }
 }
 
 /// Run the mutation value conversion over `batch` and discard the values, so an ingest can reject
