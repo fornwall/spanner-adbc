@@ -825,23 +825,19 @@ fn bound_statements(
     batches: &[RecordBatch],
     bind_by_name: bool,
 ) -> Result<Box<dyn Iterator<Item = Result<SpannerSql>> + Send>> {
-    let groups = batches
-        .iter()
-        .filter(|batch| batch.num_rows() > 0)
-        .map(|batch| {
-            let names = bind::resolve_parameter_names(sql, batch, bind_by_name)?;
-            Ok((names, batch.clone()))
-        })
-        .collect::<Result<Vec<_>>>()?;
-    Ok(Box::new(groups.into_iter().flat_map(
-        move |(names, batch)| {
-            let builder = builder.clone();
-            (0..batch.num_rows()).map(move |row| {
-                bind::bind_params(builder.clone(), &names, &batch, row)
-                    .map(|builder| builder.build())
-            })
-        },
-    )))
+    // Bound batches share one schema. Zero rows run nothing, whether or not they fit the SQL.
+    let names = match batches.iter().find(|batch| batch.num_rows() > 0) {
+        Some(batch) => bind::resolve_parameter_names(sql, batch, bind_by_name)?,
+        None => Vec::new(),
+    };
+    let batches = batches.to_vec();
+    let rows = batches.into_iter().flat_map(|batch| {
+        let batch = Arc::new(batch);
+        (0..batch.num_rows()).map(move |row| (batch.clone(), row))
+    });
+    Ok(Box::new(rows.map(move |(batch, row)| {
+        bind::bind_params(builder.clone(), &names, &batch, row).map(|builder| builder.build())
+    })))
 }
 
 /// Parse a string option, naming `key` in the error.
