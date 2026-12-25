@@ -6,6 +6,7 @@
 use std::time::{Duration, Instant};
 
 use google_cloud_auth::credentials::Credentials;
+use google_cloud_gax::error::rpc::Code;
 use google_cloud_gax::options::RequestOptions;
 use google_cloud_gax::retry_policy::{NeverRetry, RetryPolicy};
 use google_cloud_gax::retry_result::RetryResult;
@@ -150,9 +151,13 @@ async fn call<T: Message + Clone + 'static>(
 /// Return the error of a failed poll if it should end the wait, `waited` after the submission.
 ///
 /// A poll that failed for a reason the data plane retries, such as a lost connection, says nothing
-/// about the running operation.
+/// about the running operation. Neither does one that was late or over the admin API's quota.
 fn poll_again(error: Error, waited: Duration) -> Result<()> {
-    let result = if error.is_timeout() {
+    let late_or_throttled = match error.status().map(|status| status.code) {
+        Some(code) => matches!(code, Code::DeadlineExceeded | Code::ResourceExhausted),
+        None => error.is_timeout(),
+    };
+    let result = if late_or_throttled {
         RetryResult::Continue(error)
     } else if refused_by_proxy(&error) {
         RetryResult::Permanent(error)

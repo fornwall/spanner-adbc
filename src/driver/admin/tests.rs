@@ -259,15 +259,22 @@ fn done() -> std::result::Result<WireOperation, tonic::Status> {
     })
 }
 
+/// None of these says anything about the operation.
 #[test]
-fn polling_outlasts_a_reset_stream() {
+fn polling_outlasts_a_reset_stream_a_deadline_and_the_quota() {
     let (result, requests) = run_with(State {
-        responses: vec![pending(), done()].into(),
+        responses: vec![
+            pending(),
+            Err(tonic::Status::deadline_exceeded("try again")),
+            Err(tonic::Status::resource_exhausted("quota exceeded")),
+            done(),
+        ]
+        .into(),
         reset_polls: 1,
         ..Default::default()
     });
     result.unwrap();
-    assert_eq!(requests.len(), 3);
+    assert_eq!(requests.len(), 5);
 }
 
 /// Polling can repeat a read, so a poll gets a deadline. The submission can't be repeated.
