@@ -6,11 +6,9 @@ use std::time::Duration;
 
 use adbc_core::Database;
 use google_cloud_lro::Poller;
-use google_cloud_spanner::client::{Spanner, SpannerBuilderExt};
-use google_cloud_spanner::omni::InstanceType;
+use google_cloud_spanner::client::Spanner;
+use google_cloud_spanner_admin_database_v1::client::DatabaseAdmin;
 use google_cloud_spanner_admin_instance_v1::model::Instance;
-
-pub(crate) mod omni;
 
 pub(crate) struct TestTarget {
     pub(crate) project: String,
@@ -42,48 +40,36 @@ impl TestTarget {
         }
         uri
     }
-
-    pub(crate) async fn spanner(&self) -> Spanner {
-        let mut builder = Spanner::builder();
-        if let Some(endpoint) = &self.omni_endpoint {
-            builder = builder
-                .with_instance_type(InstanceType::Omni)
-                .with_endpoint(endpoint);
-        }
-        builder.build().await.expect("build setup Spanner client")
-    }
 }
 
-/// Create the emulator instance and the test database if they are missing, then apply `ddl`,
-/// which must be idempotent. Runs once per test binary: overlapping `create_instance` calls make
-/// the emulator report `Instance not found`.
-pub(crate) fn ensure_database_once(target: &TestTarget, ddl: &[&str]) {
+/// Create the emulator instance and the test database if they are missing. Runs once per test
+/// binary: overlapping `create_instance` calls make the emulator report `Instance not found`.
+pub(crate) fn ensure_database_once(target: &TestTarget) {
     static DONE: Mutex<bool> = Mutex::new(false);
     // After a failed setup `done` stays false, so the next test retries it instead of every later
     // test failing on the poisoned lock.
     let mut done = DONE.lock().unwrap_or_else(PoisonError::into_inner);
     if !*done {
-        tokio::runtime::Runtime::new()
-            .expect("build setup runtime")
-            .block_on(ensure_database(target, ddl));
+        // scripts/with-omni.sh creates the database with Omni's CLI.
+        if target.omni_endpoint.is_none() {
+            block_on(create_database(target));
+        }
         *done = true;
     }
 }
 
-async fn ensure_database(target: &TestTarget, ddl: &[&str]) {
-    let ddl: Vec<String> = ddl.iter().map(|statement| statement.to_string()).collect();
-    if let Some(endpoint) = &target.omni_endpoint {
-        // scripts/with-omni.sh creates the database with Omni's CLI.
-        if !ddl.is_empty() {
-            omni::update_ddl(endpoint, target.database_path(), ddl, Vec::new())
-                .await
-                .expect("create the Omni test tables");
-        }
-        return;
-    }
-    let spanner = target.spanner().await;
+pub(crate) fn block_on<T>(future: impl Future<Output = T>) -> T {
+    tokio::runtime::Runtime::new()
+        .expect("build setup runtime")
+        .block_on(future)
+}
 
-    // Creation fails with `AlreadyExists` when an earlier run or test binary got there first.
+/// Creation fails with `AlreadyExists` when an earlier run or test binary got there first.
+async fn create_database(target: &TestTarget) {
+    let spanner = Spanner::builder()
+        .build()
+        .await
+        .expect("build setup Spanner client");
     if target.is_emulator {
         let instance_admin = spanner
             .instance_admin_builder()
@@ -107,28 +93,22 @@ async fn ensure_database(target: &TestTarget, ddl: &[&str]) {
             .until_done()
             .await;
     }
-    let database_admin = spanner
-        .database_admin_builder()
-        .build()
+    let _ = database_admin(&spanner)
         .await
-        .expect("build database admin client");
-    let _ = database_admin
         .create_database()
         .set_parent(target.instance_path())
         .set_create_statement(format!("CREATE DATABASE `{}`", target.database))
         .poller()
         .until_done()
         .await;
-    if !ddl.is_empty() {
-        database_admin
-            .update_database_ddl()
-            .set_database(target.database_path())
-            .set_statements(ddl)
-            .poller()
-            .until_done()
-            .await
-            .expect("create the test tables");
-    }
+}
+
+pub(crate) async fn database_admin(spanner: &Spanner) -> DatabaseAdmin {
+    spanner
+        .database_admin_builder()
+        .build()
+        .await
+        .expect("build database admin client")
 }
 
 /// Open a connection, retrying briefly: a new emulator database can be invisible to the data

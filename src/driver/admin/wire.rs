@@ -1,5 +1,5 @@
 //! Wire types for the DDL subset of google.spanner.admin.database.v1 and google.longrunning.
-//! Unused operation fields are skipped. Shared with the integration fixture transport.
+//! Unused operation fields are skipped.
 
 use prost::Message;
 

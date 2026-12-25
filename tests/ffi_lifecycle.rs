@@ -33,7 +33,7 @@ fn setup(test: &str) -> Option<TestTarget> {
         eprintln!("no Spanner target set; skipping {test}");
         return None;
     };
-    ensure_database_once(&target, &[]);
+    ensure_database_once(&target);
     Some(target)
 }
 
