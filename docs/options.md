@@ -10,7 +10,8 @@ or `db_kwargs`, `conn_kwargs` and `adbc_stmt_kwargs` in Python.
   its new statements, or on a single statement.
 
 A new statement copies its connection's shared options, transaction tag and isolation level. Later
-changes to the connection don't affect it, except to `adbc.connection.readonly`.
+changes to the connection don't affect it, except to `adbc.connection.autocommit` and
+`adbc.connection.readonly`.
 
 Rules for values:
 
