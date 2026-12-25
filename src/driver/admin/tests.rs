@@ -323,9 +323,21 @@ fn done() -> std::result::Result<WireOperation, tonic::Status> {
     })
 }
 
-/// None of these says anything about the operation.
+#[test]
+fn polls_slow_down_to_one_every_two_seconds() {
+    let next = |interval: &Duration| Some(next_poll_interval(*interval));
+    let schedule = std::iter::successors(Some(FIRST_POLL_INTERVAL), next);
+    let schedule: Vec<_> = schedule.take(10).map(|wait| wait.as_millis()).collect();
+    assert_eq!(
+        schedule,
+        [500, 600, 720, 864, 1036, 1244, 1492, 1791, 2000, 2000]
+    );
+}
+
+/// None of these says anything about the operation, nor makes the driver poll sooner.
 #[test]
 fn polling_outlasts_a_reset_stream_a_deadline_and_the_quota() {
+    let started = Instant::now();
     let (result, requests) = run_with(State {
         responses: vec![
             pending(),
@@ -339,6 +351,7 @@ fn polling_outlasts_a_reset_stream_a_deadline_and_the_quota() {
     });
     result.unwrap();
     assert_eq!(requests.len(), 5);
+    assert!(started.elapsed() >= Duration::from_millis(500 + 600 + 720 + 860));
 }
 
 /// A submission may take longer: the emulator only answers once it applied the change.

@@ -115,7 +115,7 @@ impl DatabaseAdmin {
         let mut interval = FIRST_POLL_INTERVAL;
         while !operation.done {
             tokio::time::sleep(interval).await;
-            interval = interval.mul_f64(1.2).min(MAX_POLL_INTERVAL);
+            interval = next_poll_interval(interval);
             match self.poll(&client, &name).await {
                 Ok(polled) => {
                     operation = polled;
@@ -175,6 +175,10 @@ async fn call<T: Message + Clone + 'static>(
         )
         .await?;
     Ok(response.into_inner())
+}
+
+fn next_poll_interval(interval: Duration) -> Duration {
+    interval.mul_f64(1.2).min(MAX_POLL_INTERVAL)
 }
 
 /// Return the error of a failed poll if it should end the wait, `silence` after the last answer.
