@@ -1,6 +1,4 @@
 use std::ffi::CString;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -60,7 +58,7 @@ fn get(database: &mut AdbcDatabase, key: &str) -> std::result::Result<String, Ad
         release_error(&mut error);
         return Err(status);
     }
-    let mut buffer = vec![0_i8; length];
+    let mut buffer = vec![0; length];
     let status = unsafe {
         get_option_string(
             &raw mut *database,
@@ -310,6 +308,9 @@ fn a_panic_while_creating_a_database_does_not_stop_later_ones() {
 #[cfg(unix)]
 #[test]
 fn a_forked_child_creates_databases_on_one_new_runtime() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
     let done = AtomicBool::new(false);
     let failure = std::thread::scope(|scope| {
         for _ in 0..4 {

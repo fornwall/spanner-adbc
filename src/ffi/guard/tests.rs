@@ -35,14 +35,14 @@ fn passes_through_ordinary_results() {
 
 #[test]
 fn write_string_and_bytes_report_the_required_size_without_writing() {
-    let mut buffer = [0_i8; 2];
+    let mut buffer = [0; 2];
     let mut length = buffer.len();
     unsafe { write_string("hello", buffer.as_mut_ptr(), &raw mut length) }.unwrap();
     // Too small: only the required size is reported.
     assert_eq!(length, 6);
     assert_eq!(buffer, [0, 0]);
 
-    let mut buffer = [0_i8; 6];
+    let mut buffer = [0; 6];
     let mut length = buffer.len();
     unsafe { write_string("hello", buffer.as_mut_ptr(), &raw mut length) }.unwrap();
     assert_eq!(length, 6);
