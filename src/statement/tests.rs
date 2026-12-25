@@ -800,10 +800,10 @@ mod manual_txn {
     }
 
     /// Queries on `Missing` fail with `INVALID_ARGUMENT`, as Spanner reports an unknown table, and
-    /// a table probe finds no `Missing` table, never answers for `Stuck`, and finds column `C` in
-    /// any other. Other queries return one row, and the transaction id when they begin inline; on
-    /// `Ancient` it is a TIMESTAMP outside `Timestamp(Nanosecond)`. Batch DML reports one row per
-    /// statement; commits follow `commits`.
+    /// a table probe finds no `Missing` table and column `C` in any other. Queries and probes on
+    /// `Stuck` get no answer. Other queries return one row, and the transaction id when they begin
+    /// inline; on `Ancient` it is a TIMESTAMP outside `Timestamp(Nanosecond)`. Batch DML reports
+    /// one row per statement; commits follow `commits`.
     fn start_with(commits: CommitScript) -> MockServer {
         let recorded = Arc::new(Recorded::default());
         let selectors = Selectors::default();
@@ -848,12 +848,12 @@ mod manual_txn {
                     }];
                 }
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
+                if request.sql.contains("Stuck") || probed_table.as_deref() == Some("Stuck") {
+                    tokio::spawn(async move { tx.closed().await });
+                    return Ok(tonic::Response::new(rx));
+                }
                 match probed_table.as_deref() {
                     Some("Missing") => response.values.clear(),
-                    Some("Stuck") => {
-                        tokio::spawn(async move { tx.closed().await });
-                        return Ok(tonic::Response::new(rx));
-                    }
                     Some(_) => {
                         response.values = vec![prost_types::Value {
                             kind: Some(prost_types::value::Kind::StringValue("C".into())),
@@ -1234,6 +1234,24 @@ mod manual_txn {
         assert!(server.recorded.commits.lock().unwrap().is_empty());
     }
 
+    /// Run `call`, and cancel it once the server has received its first query.
+    fn cancel_during<T>(
+        server: &MockServer,
+        statement: &mut SpannerStatement,
+        call: impl FnOnce(&mut SpannerStatement) -> T,
+    ) -> T {
+        let cancel = statement.get_cancel_handle();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while server.selectors.lock().unwrap().is_empty() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                cancel.try_cancel().unwrap();
+            });
+            call(statement)
+        })
+    }
+
     /// The ingest goes on when its table probe fails, but not when the caller cancelled it.
     #[test]
     fn cancel_during_the_append_probe_buffers_nothing() {
@@ -1243,19 +1261,24 @@ mod manual_txn {
         statement
             .set_option(OptionStatement::TargetTable, OptionValue::from("Stuck"))
             .unwrap();
-        let cancel = statement.get_cancel_handle();
-        let result = std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while server.selectors.lock().unwrap().is_empty() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-                cancel.try_cancel().unwrap();
-            });
-            statement.execute_update()
-        });
+        let result = cancel_during(&server, &mut statement, |s| s.execute_update());
         assert_eq!(result.unwrap_err().status, Status::Cancelled);
         connection.commit().unwrap();
         assert!(server.recorded.commits.lock().unwrap().is_empty());
+    }
+
+    /// A failed probe leaves the types unknown, but a cancel, such as Ctrl+C during Python's
+    /// `adbc_prepare`, must reach the caller.
+    #[test]
+    fn cancel_during_the_parameter_probe_is_reported() {
+        let server = start();
+        let mut connection = connect(&server);
+        let mut statement = connection.new_statement().unwrap();
+        statement
+            .set_sql_query("SELECT c FROM Stuck WHERE c = @p")
+            .unwrap();
+        let result = cancel_during(&server, &mut statement, |s| s.get_parameter_schema());
+        assert_eq!(result.unwrap_err().status, Status::Cancelled);
     }
 
     /// A query whose parameter fails to bind runs nothing, so it must not fix the manual

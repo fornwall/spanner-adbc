@@ -758,12 +758,15 @@ impl Statement for SpannerStatement {
                 bound_fields.insert(name.clone(), field.as_ref().clone().with_name(name));
             }
         }
-        // Parameters the probe can't type, or a failed probe, get `Null`, which ADBC defines as
-        // "unknown type".
+        // Parameters the probe can't type get `Null`, which ADBC defines as "unknown type". So do
+        // all of them when the probe fails other than by a cancel.
         let types = if names.iter().all(|name| bound_fields.contains_key(name)) {
             BTreeMap::new()
         } else {
-            self.plan_parameter_types(sql).unwrap_or_default()
+            match self.plan_parameter_types(sql) {
+                Err(error) if error.status == Status::Cancelled => return Err(error),
+                types => types.unwrap_or_default(),
+            }
         };
         let fields: Vec<Field> = names
             .into_iter()
