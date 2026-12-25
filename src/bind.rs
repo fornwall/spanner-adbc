@@ -19,9 +19,9 @@ use std::ops::RangeInclusive;
 use adbc_core::error::Result;
 use arrow_array::cast::AsArray;
 use arrow_array::types::{
-    Date32Type, Date64Type, Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type,
-    Int64Type, TimestampMicrosecondType, TimestampMillisecondType, TimestampNanosecondType,
-    TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
+    Date32Type, Date64Type, Decimal128Type, Float16Type, Float32Type, Float64Type, Int8Type,
+    Int16Type, Int32Type, Int64Type, TimestampMicrosecondType, TimestampMillisecondType,
+    TimestampNanosecondType, TimestampSecondType, UInt8Type, UInt16Type, UInt32Type,
 };
 use arrow_array::{Array, Decimal128Array, RecordBatch, downcast_dictionary_array};
 use arrow_schema::{DataType, Field, TimeUnit};
@@ -218,8 +218,8 @@ fn wire_bytes(value: &Value) -> usize {
 }
 
 /// Run the mutation value conversion over `batch` and discard the values, so an ingest can reject
-/// a bad value before its DDL runs. A column whose values always convert once its type is accepted
-/// is checked on its first row only.
+/// a bad value before its DDL runs. Converting the first row checks a column's type, and later rows
+/// are only converted if a stored value might be bad.
 ///
 /// A non-nullable field's nulls are bad values too, since the create modes make it a `NOT NULL`
 /// column. Arrow only checks physical nulls, which miss a valid dictionary key that selects a null
@@ -233,20 +233,42 @@ pub(crate) fn check_ingest_values(batch: &RecordBatch) -> Result<()> {
                 field.name()
             )));
         }
-        let rows = if values_always_convert(column.data_type()) {
-            batch.num_rows().min(1)
-        } else {
-            batch.num_rows()
-        };
-        for row in 0..rows {
+        for row in 0..batch.num_rows() {
             cell_value(Target::Column(field.name()), column.as_ref(), row)?;
+            if row == 0 && stored_values_convert(column.as_ref()) {
+                break;
+            }
         }
     }
     Ok(())
 }
 
-/// Whether every value of `data_type` converts once its type is accepted. An unsupported type
-/// fails on any row.
+/// Whether every value stored in `column`, whose type is supported, converts. `false` isn't final:
+/// a value may only be out of range under a null, and nested values aren't looked at.
+fn stored_values_convert(column: &dyn Array) -> bool {
+    match column.data_type() {
+        DataType::Date32 => {
+            let days = column.as_primitive::<Date32Type>().values();
+            days.iter().all(|&days| SPANNER_DAYS.contains(&days.into()))
+        }
+        DataType::Timestamp(unit, _) => {
+            let per_day = 86_400 * units_per_second(*unit);
+            let values = timestamps(column, *unit);
+            values
+                .iter()
+                .all(|value| SPANNER_DAYS.contains(&value.div_euclid(per_day)))
+        }
+        DataType::Decimal128(_, scale) => {
+            let values = column.as_primitive::<Decimal128Type>().values();
+            values
+                .iter()
+                .all(|&value| numeric_units(value, *scale).is_some())
+        }
+        data_type => values_always_convert(data_type),
+    }
+}
+
+/// Whether every value of `data_type` converts once its type is accepted.
 fn values_always_convert(data_type: &DataType) -> bool {
     match dictionary_values(data_type) {
         DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
@@ -321,17 +343,7 @@ fn cell_value(target: Target<'_>, column: &dyn Array, row: usize) -> Result<Valu
             date_string(target, date64_days(target, millis)?)?.into()
         }
         DataType::Timestamp(unit, _) => {
-            let value = match unit {
-                TimeUnit::Second => column.as_primitive::<TimestampSecondType>().value(row),
-                TimeUnit::Millisecond => {
-                    column.as_primitive::<TimestampMillisecondType>().value(row)
-                }
-                TimeUnit::Microsecond => {
-                    column.as_primitive::<TimestampMicrosecondType>().value(row)
-                }
-                TimeUnit::Nanosecond => column.as_primitive::<TimestampNanosecondType>().value(row),
-            };
-            timestamp_string(target, *unit, value)?.into()
+            timestamp_string(target, *unit, timestamps(column, *unit)[row])?.into()
         }
         DataType::Decimal128(_, _) => numeric_string(target, column.as_primitive(), row)?.into(),
         _ => return Err(unsupported(target, data_type)),
@@ -344,6 +356,16 @@ fn list_value(target: Target<'_>, elements: &dyn Array) -> Result<Value> {
         .map(|i| cell_value(target, elements, i))
         .collect::<Result<Vec<Value>>>()
         .map(Value::from)
+}
+
+/// The values stored in a timestamp column.
+fn timestamps(column: &dyn Array, unit: TimeUnit) -> &[i64] {
+    match unit {
+        TimeUnit::Second => column.as_primitive::<TimestampSecondType>().values(),
+        TimeUnit::Millisecond => column.as_primitive::<TimestampMillisecondType>().values(),
+        TimeUnit::Microsecond => column.as_primitive::<TimestampMicrosecondType>().values(),
+        TimeUnit::Nanosecond => column.as_primitive::<TimestampNanosecondType>().values(),
+    }
 }
 
 /// What a converted value is bound to, for error messages.
@@ -397,12 +419,7 @@ fn date_string(target: Target<'_>, days: i64) -> Result<String> {
 /// Format a UTC timestamp at its source precision, rejecting years outside Spanner's range.
 /// Negative subsecond values retain their exact instant (for example, -1 ns ends in .999999999Z).
 fn timestamp_string(target: Target<'_>, unit: TimeUnit, value: i64) -> Result<String> {
-    let (per_second, fraction_digits) = match unit {
-        TimeUnit::Second => (1, 0),
-        TimeUnit::Millisecond => (1_000, 3),
-        TimeUnit::Microsecond => (1_000_000, 6),
-        TimeUnit::Nanosecond => (1_000_000_000, 9),
-    };
+    let per_second = units_per_second(unit);
     let seconds = value.div_euclid(per_second);
     let days = seconds.div_euclid(86_400);
     if !SPANNER_DAYS.contains(&days) {
@@ -421,16 +438,25 @@ fn timestamp_string(target: Target<'_>, unit: TimeUnit, value: i64) -> Result<St
         text.push(separator);
         push_digits(&mut text, part, 2);
     }
-    if fraction_digits > 0 {
+    if per_second > 1 {
         text.push('.');
         push_digits(
             &mut text,
             value.rem_euclid(per_second) as u32,
-            fraction_digits,
+            per_second.ilog10(),
         );
     }
     text.push('Z');
     Ok(text)
+}
+
+fn units_per_second(unit: TimeUnit) -> i64 {
+    match unit {
+        TimeUnit::Second => 1,
+        TimeUnit::Millisecond => 1_000,
+        TimeUnit::Microsecond => 1_000_000,
+        TimeUnit::Nanosecond => 1_000_000_000,
+    }
 }
 
 /// Append a day in [`SPANNER_DAYS`] as `YYYY-MM-DD`.
@@ -460,13 +486,11 @@ fn push_digits(text: &mut String, value: u32, width: u32) {
     }
 }
 
-/// Format a `Decimal128` cell, whose scale is at most 38, as a Spanner `NUMERIC` at scale 9. A
-/// value that `NUMERIC` can't hold exactly is an error naming it: Spanner would reject it with a
-/// failed precondition, and rounding would change the data.
-fn numeric_string(target: Target<'_>, array: &Decimal128Array, row: usize) -> Result<String> {
-    let value = array.value(row);
-    let shift = 9 - i32::from(array.scale());
-    let unscaled = match u32::try_from(shift) {
+/// Rescale a `Decimal128` value, whose scale is at most 38, to `NUMERIC`'s scale 9, or `None` if
+/// `NUMERIC` can't hold it exactly.
+fn numeric_units(value: i128, scale: i8) -> Option<i128> {
+    let shift = 9 - i32::from(scale);
+    let units = match u32::try_from(shift) {
         // A zero fits at any scale, even where the multiplier overflows.
         Ok(shift) => match 10_i128.checked_pow(shift) {
             Some(multiplier) => value.checked_mul(multiplier),
@@ -476,9 +500,15 @@ fn numeric_string(target: Target<'_>, array: &Decimal128Array, row: usize) -> Re
             let divisor = 10_i128.pow(shift.unsigned_abs());
             (value % divisor == 0).then(|| value / divisor)
         }
-    }
-    .filter(|unscaled| unscaled.unsigned_abs() < 10_u128.pow(38))
-    .ok_or_else(|| {
+    };
+    units.filter(|units| units.unsigned_abs() < 10_u128.pow(38))
+}
+
+/// Format a `Decimal128` cell as a Spanner `NUMERIC`. A value that `NUMERIC` can't hold exactly is
+/// an error naming it: Spanner would reject it with a failed precondition, and rounding would
+/// change the data.
+fn numeric_string(target: Target<'_>, array: &Decimal128Array, row: usize) -> Result<String> {
+    let units = numeric_units(array.value(row), array.scale()).ok_or_else(|| {
         invalid_argument(format!(
             "cannot bind {target} as NUMERIC: {} does not fit Spanner's NUMERIC, which holds up \
              to 29 integer and 9 fractional digits (precision 38, scale 9)",
@@ -486,9 +516,9 @@ fn numeric_string(target: Target<'_>, array: &Decimal128Array, row: usize) -> Re
         ))
     })?;
     // Zero-pad to one integer digit and nine fractional ones, plus any sign.
-    let width = if unscaled < 0 { 11 } else { 10 };
+    let width = if units < 0 { 11 } else { 10 };
     let mut text = String::with_capacity(40);
-    write!(text, "{unscaled:0width$}").expect("writing to a String cannot fail");
+    write!(text, "{units:0width$}").expect("writing to a String cannot fail");
     text.insert(text.len() - 9, '.');
     Ok(text)
 }

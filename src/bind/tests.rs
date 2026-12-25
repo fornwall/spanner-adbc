@@ -969,6 +969,54 @@ fn ingest_value_check_fails_where_mutation_building_would() {
     assert!(check_ingest_values(&b.slice(0, 1)).is_ok());
 }
 
+/// Checking a column's stored values at once agrees with converting each, at the edges of every
+/// range.
+#[test]
+fn stored_values_convert_if_each_of_them_does() {
+    let edges = |per_second: i64| {
+        let (first, end) = (-62_135_596_800, 253_402_300_800);
+        vec![
+            first * per_second - 1,
+            first * per_second,
+            end * per_second - 1,
+            end * per_second,
+        ]
+    };
+    let decimals = |scale| {
+        Decimal128Array::from(vec![10_i128.pow(38), 10_i128.pow(38) - 1, 10, 1])
+            .with_precision_and_scale(38, scale)
+            .unwrap()
+    };
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Date32Array::from(vec![
+            -719_163, -719_162, 2_932_896, 2_932_897,
+        ])),
+        Arc::new(TimestampSecondArray::from(edges(1))),
+        Arc::new(TimestampMillisecondArray::from(edges(1_000))),
+        Arc::new(TimestampMicrosecondArray::from(edges(1_000_000))),
+        Arc::new(decimals(9)),
+        Arc::new(decimals(10)),
+    ];
+    for column in columns {
+        for row in 0..column.len() {
+            let converts = cell_value(Target::Column("c"), column.as_ref(), row).is_ok();
+            assert_eq!(
+                stored_values_convert(column.slice(row, 1).as_ref()),
+                converts,
+                "row {row} of {column:?}"
+            );
+        }
+        assert!(!stored_values_convert(column.as_ref()), "{column:?}");
+    }
+    // A bad value under a null is never sent, so the ingest goes ahead.
+    let hidden = Date32Array::new(
+        vec![0, i32::MAX].into(),
+        Some(NullBuffer::from(vec![true, false])),
+    );
+    assert!(!stored_values_convert(&hidden));
+    assert!(check_ingest_values(&column_batch(Arc::new(hidden))).is_ok());
+}
+
 #[test]
 fn mutation_table_joins_schema_with_a_dot() {
     assert_eq!(mutation_table(None, "Users"), "Users");
