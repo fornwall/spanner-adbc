@@ -267,7 +267,7 @@ impl SpannerStatement {
                 };
             }
         };
-        for (bound, column) in schema.fields().iter().zip(target.fields()) {
+        for (i, (bound, column)) in schema.fields().iter().zip(target.fields()).enumerate() {
             let rule = match (
                 bind::holds_binary(bound.data_type()),
                 bind::holds_binary(column.data_type()),
@@ -276,6 +276,11 @@ impl SpannerStatement {
                 (Some(false), Some(true)) => "BYTES and PROTO columns only take binary data",
                 _ => continue,
             };
+            // NULLs fit any column. pandas often types a column without values as floats.
+            let mut columns = self.bound.iter().map(|batch| batch.column(i));
+            if columns.all(|column| column.logical_null_count() == column.len()) {
+                continue;
+            }
             return Err(err(
                 format!(
                     "bulk ingest append into table {table:?} failed: the bound data is \

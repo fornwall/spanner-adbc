@@ -723,7 +723,7 @@ mod manual_txn {
     use adbc_core::error::Status;
     use adbc_core::options::{OptionConnection, OptionStatement, OptionValue};
     use adbc_core::{Connection, Optionable, Statement};
-    use arrow_array::{ArrayRef, BinaryArray, RecordBatch, StringArray};
+    use arrow_array::{ArrayRef, BinaryArray, RecordBatch, RecordBatchIterator, StringArray};
     use arrow_schema::{DataType, Field, Schema};
     use spanner_grpc_mock::MockSpanner;
     use spanner_grpc_mock::google::spanner::v1;
@@ -1322,6 +1322,31 @@ mod manual_txn {
 
         connection.commit().unwrap();
         assert!(server.recorded.commits.lock().unwrap().is_empty());
+    }
+
+    /// NULLs fit any column. pandas often types a column without values as floats.
+    #[test]
+    fn an_append_checks_the_type_of_a_column_only_if_it_has_values() {
+        let server = start();
+        let mut connection = connect(&server);
+        // Column `c` is a STRING.
+        let bytes = |values: Vec<Option<&[u8]>>| {
+            let values: ArrayRef = Arc::new(BinaryArray::from(values));
+            RecordBatch::try_from_iter_with_nullable([("c", values, true)]).unwrap()
+        };
+        let mut append = |batches: [RecordBatch; 2]| {
+            let mut statement = ingest(&mut connection, 0);
+            let schema = batches[0].schema();
+            let batches = RecordBatchIterator::new(batches.map(Ok), schema);
+            statement.bind_stream(Box::new(batches)).unwrap();
+            statement.execute_update()
+        };
+        let written = append([bytes(vec![None, None]), bytes(vec![])]);
+        assert_eq!(written.unwrap(), Some(2));
+        assert_eq!(server.recorded.commits.lock().unwrap().len(), 1);
+        let error = append([bytes(vec![None]), bytes(vec![None, Some(b"v")])]).unwrap_err();
+        assert_eq!(error.status, Status::AlreadyExists, "{error}");
+        assert_eq!(server.recorded.commits.lock().unwrap().len(), 1);
     }
 
     /// Run `call`, and cancel it once the server has received its first query.
