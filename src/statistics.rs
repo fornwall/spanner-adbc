@@ -66,7 +66,6 @@ pub(crate) fn collect_statistics(
     table_name: Option<&str>,
 ) -> Result<Vec<SchemaStatistics>> {
     let bound = config.read_staleness.multi_use_timestamp_bound();
-    let client = client.clone();
     let discovery = pattern_query(
         config,
         DISCOVERY_SQL,
@@ -77,7 +76,7 @@ pub(crate) fn collect_statistics(
         .timeouts
         .block_on_query(runtime, cancel, async move {
             // Discovery and aggregate scans share one snapshot, including for stale reads.
-            let txn = crate::staleness::multi_use(&client, bound).await?;
+            let txn = crate::staleness::multi_use(client, bound).await?;
             let prepared = prepare_tables(&query_txn(&txn, discovery).await?)?;
             // `buffered` keeps input order.
             let batches: Vec<RecordBatch> = stream::iter(
