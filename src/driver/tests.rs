@@ -447,7 +447,7 @@ fn connect_timeout_option_round_trips() {
 }
 
 /// The client retries a refused connection without limit, and a listener that accepts but never
-/// answers stalls the session RPC. The connect timeout ends both, and nothing is cached.
+/// answers stalls the session RPC. The connect timeout ends both.
 #[test]
 fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
     crate::mock_server::assert_no_emulator_host();
@@ -469,9 +469,9 @@ fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
         std::thread::spawn(move || {
             let start = std::time::Instant::now();
             let error = db.new_connection().unwrap_err();
-            let _ = sender.send((db, error, start.elapsed()));
+            let _ = sender.send((error, start.elapsed()));
         });
-        let (db, error, elapsed) = receiver
+        let (error, elapsed) = receiver
             .recv_timeout(Duration::from_secs(60))
             .expect("connecting must end at the connect timeout");
         assert_eq!(error.status, Status::Timeout, "{}", error.message);
@@ -488,7 +488,6 @@ fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
             error.message
         );
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
-        assert!(db.connected.lock().unwrap().is_none());
     }
 }
 

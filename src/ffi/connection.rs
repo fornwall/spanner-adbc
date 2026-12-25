@@ -2,10 +2,11 @@
 
 use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_void};
+use std::time::Instant;
 
+use adbc_core::Connection;
 use adbc_core::error::Result;
 use adbc_core::options::{InfoCode, ObjectDepth, OptionConnection};
-use adbc_core::{Connection, Database};
 use arrow_array::RecordBatchReader;
 use arrow_array::ffi::FFI_ArrowSchema;
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
@@ -43,9 +44,11 @@ pub(super) unsafe extern "C" fn connection_init(
     unsafe {
         with_state(connection, error, |state| {
             let options = state.pending(KIND)?;
+            // Before the lock, which another call holds while it connects.
+            let called = Instant::now();
             let mut database = lock_state(database)?;
             let database = database.ready(super::database::KIND)?;
-            let ready = database.new_connection_with_opts(options.to_vec())?;
+            let ready = database.new_connection_since(called, options.to_vec())?;
             // Install cancellation before publishing a state that can start operations.
             install_cancel_handle(connection, ready.get_cancel_handle());
             *state = State::Ready(ready);

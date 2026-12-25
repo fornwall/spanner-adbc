@@ -1,15 +1,17 @@
 use std::ffi::CString;
+use std::time::{Duration, Instant};
 
 use super::*;
 use crate::ffi::abi::{
     ADBC_STATUS_INVALID_ARGUMENT, ADBC_STATUS_INVALID_STATE, ADBC_STATUS_NOT_FOUND,
-    ADBC_STATUS_NOT_IMPLEMENTED, ADBC_STATUS_OK,
+    ADBC_STATUS_NOT_IMPLEMENTED, ADBC_STATUS_OK, ADBC_STATUS_TIMEOUT, AdbcConnection,
 };
+use crate::ffi::connection::connection_init;
 use crate::ffi::handle::{new_handle, release_handle};
 use crate::ffi::options::{get_option_string, set_option_int, set_option_string};
 use crate::ffi::test_support::{null, release_error, zeroed, zeroed_error};
 
-/// Nothing here connects, so the database need not exist.
+/// Nothing here reaches a server, so the database need not exist.
 const DATABASE: &str = "projects/a-project/instances/an-instance/databases/a-database";
 
 fn pending() -> AdbcDatabase {
@@ -245,6 +247,49 @@ fn a_failed_init_keeps_the_buffered_options_for_a_retry() {
         get(&mut database, crate::OPTION_ENDPOINT).unwrap(),
         "http://127.0.0.1:1"
     );
+    assert_eq!(release(&mut database), ADBC_STATUS_OK);
+}
+
+/// Calls that waited for a failed connect share its error. If each tried again, the last would
+/// wait for all of their timeouts.
+#[test]
+fn connections_waiting_for_a_failed_connect_fail_with_it() {
+    crate::mock_server::assert_no_emulator_host();
+    let mut database = initialized();
+    let address = (&raw mut database) as usize;
+    let connect = || {
+        let mut connection: AdbcConnection = zeroed();
+        unsafe {
+            assert_eq!(new_handle(&raw mut connection, null()), ADBC_STATUS_OK);
+            assert_eq!(
+                connection_init(&raw mut connection, address as *mut AdbcDatabase, null()),
+                ADBC_STATUS_TIMEOUT
+            );
+            assert_eq!(release_handle(&raw mut connection, null()), ADBC_STATUS_OK);
+        }
+    };
+    // Both threads must make their call within the timeout, however slow the machine is.
+    let mut timeout = Duration::from_millis(125);
+    loop {
+        let seconds = timeout.as_secs_f64().to_string();
+        assert_eq!(
+            set(&mut database, crate::OPTION_RPC_TIMEOUT_CONNECT, &seconds),
+            ADBC_STATUS_OK
+        );
+        let start = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(connect);
+            scope.spawn(connect);
+        });
+        if start.elapsed() < 2 * timeout {
+            break;
+        }
+        assert!(timeout < Duration::from_secs(4), "each call timed out");
+        timeout *= 2;
+    }
+    let start = Instant::now();
+    connect();
+    assert!(start.elapsed() >= timeout, "a later call must try again");
     assert_eq!(release(&mut database), ADBC_STATUS_OK);
 }
 

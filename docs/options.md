@@ -102,7 +102,7 @@ expires, creating the connection returns `Timeout`, or `Unauthenticated` if the 
 supplied a token, for example because ADC found none. The next connection tries again.
 
 Connecting can't be cancelled, and Python handles Ctrl+C only when the call returns. Connections
-created at the same time wait for the first to build the client, without counting that wait.
+created at the same time wait for the first to build the client, and fail with it.
 
 ## Connection-only options
 

@@ -9,8 +9,8 @@ use uri::{URI_FORM, is_plaintext_endpoint};
 pub(crate) use uri::{URI_QUERY_OPTIONS, URI_SECRET_OPTIONS, ensure_scheme};
 
 use adbc_core::constants::{ADBC_OPTION_PASSWORD, ADBC_OPTION_URI, ADBC_OPTION_USERNAME};
-use adbc_core::error::{Result, Status};
-use adbc_core::options::{OptionDatabase, OptionValue};
+use adbc_core::error::{Error, Result, Status};
+use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Driver, Optionable};
 use google_cloud_auth::credentials::Credentials;
 use google_cloud_gax::client_builder::internal::ClientConfig;
@@ -34,7 +34,7 @@ use crate::{
     OPTION_RPC_TIMEOUT_CONNECT,
 };
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::OnceCell;
 
 /// The [`OPTION_RPC_TIMEOUT_CONNECT`] default. A healthy connect takes well under a second; this
@@ -126,8 +126,9 @@ pub struct SpannerDatabase {
     quota_project: Option<String>,
     /// [`OPTION_RPC_TIMEOUT_CONNECT`] as set; `None` means the default and `0` no deadline.
     connect_timeout_secs: Option<f64>,
-    /// The shared client stack, built by the first connection and cleared by `set_option`.
-    connected: Mutex<Option<Connected>>,
+    /// The shared client stack, or when building it last failed and why. Built by the first
+    /// connection and cleared by `set_option`.
+    connected: Mutex<Option<std::result::Result<Connected, (Instant, Error)>>>,
 }
 
 impl std::fmt::Debug for SpannerDatabase {
@@ -157,7 +158,7 @@ impl std::fmt::Debug for SpannerDatabase {
                 "connected",
                 // `connect_shared` holds the lock while connecting; don't wait for it.
                 &match self.connected.try_lock() {
-                    Ok(cached) => cached.as_ref().map(|_| "<client stack>"),
+                    Ok(cached) => matches!(*cached, Some(Ok(_))).then_some("<client stack>"),
                     Err(TryLockError::WouldBlock) => Some("<connecting>"),
                     Err(TryLockError::Poisoned(_)) => Some("<poisoned>"),
                 },
@@ -422,8 +423,9 @@ impl SpannerDatabase {
         })
     }
 
-    /// Return the shared client stack, building it on first use. A failed build is not cached.
-    fn connect_shared(&self) -> Result<Connected> {
+    /// Return the shared client stack, building it on first use. Calls made before a failed build
+    /// ended share its failure; the next call builds again.
+    fn connect_shared(&self, called: Instant) -> Result<Connected> {
         // Holding the lock through the build avoids duplicate client stacks. Only caller threads
         // take it, so the build cannot deadlock with tasks on the driver's runtime. A build that
         // panicked stored nothing, so its poison doesn't matter.
@@ -431,12 +433,30 @@ impl SpannerDatabase {
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(connected) = cached.as_ref() {
-            return Ok(connected.clone());
+        match &*cached {
+            Some(Ok(connected)) => return Ok(connected.clone()),
+            // Building again for each waiting call would add a whole connect timeout every time.
+            Some(Err((failed, error))) if *failed > called => return Err(error.clone()),
+            _ => {}
         }
-        let connected = self.connect()?;
-        *cached = Some(connected.clone());
-        Ok(connected)
+        let connected = self.connect();
+        *cached = Some(connected.clone().map_err(|error| (Instant::now(), error)));
+        connected
+    }
+
+    /// Create a connection for a call made at `called`, which the C ABI takes before waiting for
+    /// its own lock on the database.
+    pub(crate) fn new_connection_since(
+        &self,
+        called: Instant,
+        opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
+    ) -> Result<SpannerConnection> {
+        let connected = self.connect_shared(called)?;
+        let mut connection = SpannerConnection::new(self.runtime.clone(), connected);
+        for (key, value) in opts {
+            connection.set_option(key, value)?;
+        }
+        Ok(connection)
     }
 }
 
@@ -603,21 +623,14 @@ impl Database for SpannerDatabase {
     type ConnectionType = SpannerConnection;
 
     fn new_connection(&self) -> Result<Self::ConnectionType> {
-        Ok(SpannerConnection::new(
-            self.runtime.clone(),
-            self.connect_shared()?,
-        ))
+        self.new_connection_with_opts([])
     }
 
     fn new_connection_with_opts(
         &self,
-        opts: impl IntoIterator<Item = (adbc_core::options::OptionConnection, OptionValue)>,
+        opts: impl IntoIterator<Item = (OptionConnection, OptionValue)>,
     ) -> Result<Self::ConnectionType> {
-        let mut connection = self.new_connection()?;
-        for (key, value) in opts {
-            connection.set_option(key, value)?;
-        }
-        Ok(connection)
+        self.new_connection_since(Instant::now(), opts)
     }
 }
 
