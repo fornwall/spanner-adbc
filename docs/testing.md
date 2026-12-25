@@ -17,8 +17,8 @@ without one. Set `ADBC_TEST_REQUIRE_TARGET=1`, as CI does, to make them fail ins
 | Value conversion benchmark | `cargo bench --bench conversion` |
 
 Unit and mock server tests fail while `SPANNER_EMULATOR_HOST` is set, because the client then sends
-their requests to that host. See the [Python benchmarks](../python/benchmarks/README.md) for timing
-and profiling whole queries.
+their requests to that host. To time or profile whole queries, use the
+[Python benchmark](../python/benchmarks/README.md).
 
 CI runs the test suites on pushes to `main` and on pull requests, on the emulator and on Omni but
 never on Cloud Spanner. Fuzzing runs nightly. A new test binary that needs a backend must be added
