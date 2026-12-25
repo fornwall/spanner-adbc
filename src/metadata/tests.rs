@@ -3,7 +3,6 @@
 use std::sync::Arc;
 
 use adbc_core::error::Status;
-use adbc_core::options::OptionValue;
 use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
@@ -102,7 +101,7 @@ fn configured() -> SharedConfig {
             "include:eu-west1:read_only".into(),
         )
         .unwrap();
-    config.retry.set_max_attempts(OptionValue::Int(3)).unwrap();
+    config.retry.max_attempts = Some(3);
     config
 }
 

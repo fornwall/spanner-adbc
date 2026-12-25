@@ -45,6 +45,8 @@ fn rejects_bad_attempts() {
         s("1.5"),
         OptionValue::Double(2.5),
         OptionValue::Double(f64::NAN),
+        OptionValue::Double(f64::INFINITY),
+        OptionValue::Double(1e300),
         s("abc"),
         OptionValue::Bytes(vec![1]),
         OptionValue::Int(i64::from(u32::MAX) + 1),

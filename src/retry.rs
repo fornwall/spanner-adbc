@@ -78,12 +78,6 @@ pub(crate) struct RetryConfig {
 }
 
 impl RetryConfig {
-    /// Set `spanner.retry.max_attempts`; an empty string unsets it.
-    pub(crate) fn set_max_attempts(&mut self, value: OptionValue) -> Result<()> {
-        self.max_attempts = parse_max_attempts(value)?;
-        Ok(())
-    }
-
     /// The retry time budget. The value was validated when set, so conversion cannot fail.
     ///
     /// Capped at [`MAX_ELAPSED_LIMIT`]: gax adds the limit to an `Instant` before every attempt,
@@ -170,32 +164,22 @@ impl RetryConfig {
 
 /// Parse `spanner.retry.max_attempts` from an integer, a whole double or a numeric string. `1`
 /// disables retries; an empty string unsets it.
-fn parse_max_attempts(value: OptionValue) -> Result<Option<u32>> {
-    let reject = || {
+pub(crate) fn parse_max_attempts(value: OptionValue) -> Result<Option<u32>> {
+    let attempts = match &value {
+        OptionValue::String(s) if s.trim().is_empty() => return Ok(None),
+        OptionValue::String(s) => s.trim().parse().ok(),
+        OptionValue::Int(i) => u32::try_from(*i).ok(),
+        OptionValue::Double(d) if d.fract() == 0.0 => u32::try_from(*d as i64).ok(),
+        _ => None,
+    };
+    attempts.filter(|&n| n > 0).map(Some).ok_or_else(|| {
         invalid_argument(format!(
             "option {} expects a whole number of attempts from 1 to {}, got {}",
             crate::OPTION_RETRY_MAX_ATTEMPTS,
             u32::MAX,
             crate::options::shown(&value)
         ))
-    };
-    let attempts: i64 = match &value {
-        OptionValue::String(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
-                return Ok(None);
-            }
-            trimmed.parse::<i64>().map_err(|_| reject())?
-        }
-        OptionValue::Int(i) => *i,
-        // Accept the `set_option_double` shape only when it is a whole number.
-        OptionValue::Double(d) if d.is_finite() && d.fract() == 0.0 => *d as i64,
-        _ => return Err(reject()),
-    };
-    if !(1..=i64::from(u32::MAX)).contains(&attempts) {
-        return Err(reject());
-    }
-    Ok(Some(attempts as u32))
+    })
 }
 
 #[cfg(test)]

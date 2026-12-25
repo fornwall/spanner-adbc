@@ -15,7 +15,7 @@ use crate::directed_read::DirectedRead;
 use crate::error::invalid_argument;
 use crate::query_options::QueryOptionsConfig;
 use crate::request::{CommitStats, RequestConfig, parse_max_commit_delay, parse_priority};
-use crate::retry::RetryConfig;
+use crate::retry::{RetryConfig, parse_max_attempts};
 use crate::staleness::{ReadStaleness, parse_read_bound};
 use crate::timeout::RpcTimeouts;
 
@@ -269,7 +269,7 @@ impl SharedConfig {
             OPTION_RPC_TIMEOUT_QUERY => self.timeouts.query = timeout(value)?,
             OPTION_RPC_TIMEOUT_UPDATE => self.timeouts.update = timeout(value)?,
             OPTION_RPC_TIMEOUT_FETCH => self.timeouts.fetch = timeout(value)?,
-            OPTION_RETRY_MAX_ATTEMPTS => self.retry.set_max_attempts(value)?,
+            OPTION_RETRY_MAX_ATTEMPTS => self.retry.max_attempts = parse_max_attempts(value)?,
             OPTION_RETRY_MAX_ELAPSED_SECONDS => self.retry.max_elapsed_seconds = seconds(value)?,
             OPTION_RETRY_BACKOFF_INITIAL_SECONDS => {
                 self.retry.backoff_initial_seconds = seconds(value)?
