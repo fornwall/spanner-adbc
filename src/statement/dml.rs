@@ -43,7 +43,7 @@ impl SpannerStatement {
             &self.client,
             &self.cancel.current(),
             &self.config,
-            &statements,
+            statements,
             &[],
             true,
         )

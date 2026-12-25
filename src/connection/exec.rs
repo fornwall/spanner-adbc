@@ -82,7 +82,7 @@ pub(crate) fn run_batch_txn(
     client: &DatabaseClient,
     cancel: &CancelSignal,
     config: &SharedConfig,
-    statements: &[SpannerSql],
+    statements: Vec<SpannerSql>,
     mutations: &[Mutation],
     last_statements: bool,
 ) -> Result<i64> {
@@ -96,7 +96,7 @@ pub(crate) fn run_batch_txn(
         .apply_to_batch_dml(config.request.apply_to_batch_dml(BatchDmlBuilder::new()))
         .set_last_statements(last_statements);
     for statement in statements {
-        batch = batch.add_statement(statement.clone());
+        batch = batch.add_statement(statement);
     }
     let batch = batch.build();
     let runner = runner_builder(

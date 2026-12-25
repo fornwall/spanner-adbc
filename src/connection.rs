@@ -120,7 +120,7 @@ impl SpannerConnection {
             &self.client,
             &self.cancel.begin_operation(),
             &self.config,
-            &writes.statements,
+            writes.statements.clone(),
             &writes.mutations,
             // Not the transaction's last request: Spanner applies the mutations at commit.
             false,
