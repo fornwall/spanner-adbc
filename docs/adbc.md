@@ -39,6 +39,12 @@ A query's `execute()` returns once the first batch has arrived, and later batche
 the background. A `;`-separated batch must be all DML, which runs atomically, or all DDL. DML with
 `THEN RETURN` must be the only statement and needs autocommit.
 
+Large results that are open but not being read block the connections to Spanner that other queries
+share. Once six are open, or three on the emulator, the next `execute()` can hang, or fail with
+`Timeout` if a [`query` timeout](options.md#rpc-timeouts) is set. This can happen sooner while other
+threads run queries. Read or close some first, or set the environment variable
+`SPANNER_NUM_CHANNELS` to at least the number you need.
+
 `prepare()` doesn't contact Spanner, so errors in the SQL appear at execution.
 
 Cancelling stops the current call and the fetching of its results. A commit or schema change that
