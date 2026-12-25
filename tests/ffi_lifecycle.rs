@@ -284,29 +284,6 @@ fn ffi_drop_half_consumed_stream_then_connection_still_works() {
     assert_eq!(drain_rows(probe.execute().expect("fresh query")), 1000);
 }
 
-/// The native Rust variant of [`ffi_drop_half_consumed_stream_then_connection_still_works`].
-#[test]
-fn drop_half_consumed_reader_then_connection_still_works() {
-    let Some(target) = setup("drop_half_consumed_reader_then_connection_still_works") else {
-        return;
-    };
-
-    let mut driver = SpannerDriver::try_new().expect("create driver");
-    let (_database, mut connection) = connect(&mut driver, &target);
-
-    for _ in 0..5 {
-        let mut statement = streaming_statement(&mut connection, 10_000, 500);
-        let mut reader = statement.execute().expect("execute large query");
-        let first = reader.next().expect("first batch").expect("first batch ok");
-        assert_eq!(first.num_rows(), 500);
-        drop(reader);
-    }
-
-    let mut probe = connection.new_statement().expect("new statement");
-    probe.set_sql_query(rows_sql(1000)).unwrap();
-    assert_eq!(drain_rows(probe.execute().expect("fresh query")), 1000);
-}
-
 /// Releasing each object twice reports `INVALID_STATE`, as does cancelling a released statement.
 /// One `FFI_AdbcError` is reused throughout, released twice between uses to check idempotency.
 /// The managed wrappers cannot do this: their `Drop` releases once.
