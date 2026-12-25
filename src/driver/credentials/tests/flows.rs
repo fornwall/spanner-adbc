@@ -376,7 +376,7 @@ fn a_new_connection_replaces_a_refused_token() {
     ]);
     let server = BreakableServer::start();
     let mut db = database_with_path();
-    db.endpoint = Some(server.endpoint().into());
+    db.endpoint = Some(server.server.endpoint.as_str().into());
     db.keyfile_json = Some(user_json(&url).to_string());
     db.new_connection().unwrap();
     server.break_clients(&db, Breakage::TokenRefused);

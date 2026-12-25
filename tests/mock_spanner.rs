@@ -14,12 +14,13 @@ use adbc_core::error::{Error, Status};
 use adbc_core::options::{ObjectDepth, OptionConnection, OptionDatabase};
 use adbc_core::{CancelHandle, Connection, Database, Driver, Optionable, Statement};
 use arrow_array::cast::AsArray;
-use arrow_array::{ArrayRef, Date32Array, RecordBatch, RecordBatchIterator, StringArray};
+use arrow_array::{
+    ArrayRef, BinaryArray, Date32Array, RecordBatch, RecordBatchIterator, StringArray,
+};
 use arrow_schema::{ArrowError, DataType, Field, Schema, TimeUnit};
 use prost::Message;
 use prost_types::{Timestamp, Value};
 use spanner_adbc::*;
-use spanner_grpc_mock::MockSpanner;
 use spanner_grpc_mock::google::rpc;
 use spanner_grpc_mock::google::spanner::v1;
 use tokio::io::AsyncReadExt;
@@ -32,7 +33,7 @@ use v1::transaction_selector::Selector;
 
 #[path = "../src/mock_server.rs"]
 mod mock_server;
-use mock_server::{DATABASE_URI, MockServer, emulator_database};
+use mock_server::*;
 
 const SELECT: &str = "SELECT c FROM t";
 const INSERT: &str = "INSERT INTO t (c) VALUES ('x')";
@@ -41,269 +42,6 @@ const DROP: &str = "DROP TABLE t";
 const BOUND_INSERT: &str = "INSERT INTO t (c) VALUES (@c)";
 const BOUND_RETURNING: &str = "INSERT INTO t (c) VALUES (@c) THEN RETURN c";
 const PARTITION: &[u8] = include_bytes!("../fuzz/seeds/partition/enveloped-query-descriptor");
-
-/// The requests an RPC received, in order.
-struct Log<Q>(Arc<Mutex<Vec<Q>>>);
-
-impl<Q> Log<Q> {
-    /// The requests since the last call.
-    fn take(&self) -> Vec<Q> {
-        std::mem::take(&mut self.0.lock().unwrap())
-    }
-
-    /// The only request since the last call.
-    #[track_caller]
-    fn one(&self) -> Q {
-        let mut requests = self.take();
-        assert_eq!(requests.len(), 1);
-        requests.remove(0)
-    }
-}
-
-type Messages<T> = tokio::sync::mpsc::Receiver<tonic::Result<T>>;
-
-/// Answers a request, given how many came before it.
-type Answer<Q, R> = Box<dyn FnMut(usize, &Q) -> tonic::Result<R> + Send>;
-
-/// How the server answers. By default everything succeeds; see [`answer`] for queries, and each DML
-/// statement changes one row.
-struct Script {
-    query: Answer<v1::ExecuteSqlRequest, Messages<v1::PartialResultSet>>,
-    batch_dml: Answer<v1::ExecuteBatchDmlRequest, v1::ExecuteBatchDmlResponse>,
-    commit: Answer<v1::CommitRequest, v1::CommitResponse>,
-    batch_write: Answer<v1::BatchWriteRequest, Messages<v1::BatchWriteResponse>>,
-}
-
-impl Default for Script {
-    fn default() -> Self {
-        Self {
-            query: Box::new(|_, request| Ok(answer(request))),
-            batch_dml: Box::new(|_, request| {
-                let mut transaction = begun(&request.transaction);
-                let result = |_| v1::ResultSet {
-                    metadata: Some(v1::ResultSetMetadata {
-                        transaction: transaction.take(),
-                        ..Default::default()
-                    }),
-                    stats: Some(row_count(1)),
-                    ..Default::default()
-                };
-                Ok(v1::ExecuteBatchDmlResponse {
-                    result_sets: request.statements.iter().map(result).collect(),
-                    ..Default::default()
-                })
-            }),
-            commit: Box::new(|_, _| Ok(v1::CommitResponse::default())),
-            batch_write: Box::new(|_, request| {
-                let groups = 0..request.mutation_groups.len() as i32;
-                Ok(stream([Ok(written(groups))]))
-            }),
-        }
-    }
-}
-
-/// A server that follows a [`Script`] and logs the requests.
-struct Spanner {
-    server: MockServer,
-    sessions: Log<v1::CreateSessionRequest>,
-    queries: Log<v1::ExecuteSqlRequest>,
-    batch_dml: Log<v1::ExecuteBatchDmlRequest>,
-    begins: Log<v1::BeginTransactionRequest>,
-    commits: Log<v1::CommitRequest>,
-    batch_writes: Log<v1::BatchWriteRequest>,
-}
-
-fn serve(script: Script) -> Spanner {
-    /// The log of an RPC and its handler.
-    fn logged<Q: Clone + Send + 'static, R: 'static>(
-        mut answer: Answer<Q, R>,
-    ) -> (
-        Log<Q>,
-        impl FnMut(tonic::Request<Q>) -> tonic::Result<tonic::Response<R>> + Send + 'static,
-    ) {
-        let log = Arc::<Mutex<Vec<Q>>>::default();
-        let requests = log.clone();
-        let mut earlier = 0;
-        let handler = move |request: tonic::Request<Q>| {
-            let request = request.into_inner();
-            requests.lock().unwrap().push(request.clone());
-            earlier += 1;
-            answer(earlier - 1, &request).map(tonic::Response::new)
-        };
-        (Log(log), handler)
-    }
-
-    let mut mock = MockSpanner::new();
-    let (sessions, handler) = logged(Box::new(|_, request: &v1::CreateSessionRequest| {
-        Ok(v1::Session {
-            name: format!("{}/sessions/mock", request.database),
-            multiplexed: true,
-            ..Default::default()
-        })
-    }));
-    mock.expect_create_session().returning(handler);
-    let (queries, handler) = logged(script.query);
-    mock.expect_execute_streaming_sql().returning(handler);
-    let (batch_dml, handler) = logged(script.batch_dml);
-    mock.expect_execute_batch_dml().returning(handler);
-    let (begins, handler) = logged(Box::new(|_, _: &v1::BeginTransactionRequest| {
-        Ok(transaction())
-    }));
-    mock.expect_begin_transaction().returning(handler);
-    let (commits, handler) = logged(script.commit);
-    mock.expect_commit().returning(handler);
-    let (batch_writes, handler) = logged(script.batch_write);
-    mock.expect_batch_write().returning(handler);
-    mock.expect_partition_query().returning(|_| {
-        Ok(tonic::Response::new(v1::PartitionResponse {
-            partitions: vec![v1::Partition {
-                partition_token: b"partition".to_vec(),
-            }],
-            ..Default::default()
-        }))
-    });
-    Spanner {
-        server: MockServer::serve(mock),
-        sessions,
-        queries,
-        batch_dml,
-        begins,
-        commits,
-        batch_writes,
-    }
-}
-
-impl Spanner {
-    fn connect(&self) -> SpannerConnection {
-        self.server.connect()
-    }
-
-    /// Whether no query or write arrived since the last look at each log.
-    fn is_idle(&self) -> bool {
-        self.queries.take().is_empty()
-            && self.batch_dml.take().is_empty()
-            && self.begins.take().is_empty()
-            && self.commits.take().is_empty()
-            && self.batch_writes.take().is_empty()
-    }
-}
-
-/// The transaction that a request begins, whose id the client expects in the answer.
-fn begun(selector: &Option<v1::TransactionSelector>) -> Option<v1::Transaction> {
-    let begins = matches!(selector.as_ref()?.selector, Some(Selector::Begin(_)));
-    begins.then(transaction)
-}
-
-fn transaction() -> v1::Transaction {
-    v1::Transaction {
-        id: b"begun".to_vec(),
-        read_timestamp: Some(Timestamp {
-            seconds: 1,
-            nanos: 123_456_789,
-        }),
-        ..Default::default()
-    }
-}
-
-/// A response stream that sends `messages` and ends.
-fn stream<T: std::fmt::Debug>(messages: impl IntoIterator<Item = tonic::Result<T>>) -> Messages<T> {
-    sent(messages).1
-}
-
-/// A response stream that sends `messages` and then stays silent.
-fn silent_after<T: std::fmt::Debug + Send + 'static>(
-    messages: impl IntoIterator<Item = tonic::Result<T>>,
-) -> Messages<T> {
-    let (sender, receiver) = sent(messages);
-    tokio::spawn(async move { sender.closed().await });
-    receiver
-}
-
-fn sent<T: std::fmt::Debug>(
-    messages: impl IntoIterator<Item = tonic::Result<T>>,
-) -> (tokio::sync::mpsc::Sender<tonic::Result<T>>, Messages<T>) {
-    let (sender, receiver) = tokio::sync::mpsc::channel(10);
-    for message in messages {
-        sender.try_send(message).unwrap();
-    }
-    (sender, receiver)
-}
-
-fn wire_type(code: TypeCode) -> v1::Type {
-    v1::Type {
-        code: code as i32,
-        ..Default::default()
-    }
-}
-
-fn row_type<'a>(fields: impl IntoIterator<Item = (&'a str, v1::Type)>) -> v1::StructType {
-    let field = |(name, r#type): (&str, _)| v1::struct_type::Field {
-        name: name.into(),
-        r#type: Some(r#type),
-    };
-    v1::StructType {
-        fields: fields.into_iter().map(field).collect(),
-    }
-}
-
-/// The first message of a result, with the values of its rows.
-fn first<'a>(
-    request: &v1::ExecuteSqlRequest,
-    fields: impl IntoIterator<Item = (&'a str, v1::Type)>,
-    values: impl IntoIterator<Item = impl Into<Value>>,
-) -> v1::PartialResultSet {
-    v1::PartialResultSet {
-        metadata: Some(v1::ResultSetMetadata {
-            row_type: Some(row_type(fields)),
-            transaction: begun(&request.transaction),
-            ..Default::default()
-        }),
-        values: values.into_iter().map(Into::into).collect(),
-        resume_token: b"1".to_vec(),
-        ..Default::default()
-    }
-}
-
-/// The first message of a result with one STRING column, `c`.
-fn text<const N: usize>(
-    request: &v1::ExecuteSqlRequest,
-    values: [&str; N],
-) -> v1::PartialResultSet {
-    first(request, [("c", wire_type(TypeCode::String))], values)
-}
-
-/// A row that answers each of the driver's metadata queries with the column `c` of a table `t`. It
-/// reads their columns by position: the schema or column, the table, the column and its type.
-fn metadata(request: &v1::ExecuteSqlRequest) -> v1::PartialResultSet {
-    let mut fields = vec![("", wire_type(TypeCode::String)); 8];
-    fields.extend([TypeCode::Int64, TypeCode::Bool].map(|code| ("", wire_type(code))));
-    let values = ["c", "t", "c", "STRING(MAX)", "", "", "", "", "1"].map(Value::from);
-    first(request, fields, values.into_iter().chain([false.into()]))
-}
-
-/// Answers a query with the row `v`, and one for metadata with [`metadata`].
-fn answer(request: &v1::ExecuteSqlRequest) -> Messages<v1::PartialResultSet> {
-    let result = match request.sql.contains("INFORMATION_SCHEMA") {
-        true => metadata(request),
-        false => text(request, ["v"]),
-    };
-    stream([Ok(result)])
-}
-
-fn row_count(count: i64) -> v1::ResultSetStats {
-    v1::ResultSetStats {
-        row_count: Some(v1::result_set_stats::RowCount::RowCountExact(count)),
-        ..Default::default()
-    }
-}
-
-/// Reports that the mutation groups `indexes` were written.
-fn written(indexes: impl IntoIterator<Item = i32>) -> v1::BatchWriteResponse {
-    v1::BatchWriteResponse {
-        indexes: indexes.into_iter().collect(),
-        ..Default::default()
-    }
-}
 
 /// Sets `options`, which must read back as they were set.
 #[track_caller]
@@ -432,7 +170,7 @@ struct Proxy {
 
 impl Proxy {
     /// Ends each connection after `limit` bytes from the server.
-    fn start(server: &Spanner, limit: u64) -> Self {
+    fn start(server: &MockServer, limit: u64) -> Self {
         async fn forward(
             mut client: TcpStream,
             upstream: String,
@@ -463,7 +201,7 @@ impl Proxy {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let listener = runtime.block_on(TcpListener::bind("127.0.0.1:0")).unwrap();
         let endpoint = format!("http://{}", listener.local_addr().unwrap());
-        let upstream = server.server.endpoint.replace("http://", "");
+        let upstream = server.endpoint.replace("http://", "");
         let (fault, watched) = watch::channel(Fault::None);
         runtime.spawn(async move {
             while let Ok((client, _)) = listener.accept().await {
@@ -516,7 +254,7 @@ fn omni_connects_without_credentials() {
     let options = [
         (OptionDatabase::Uri, DATABASE_URI),
         (OPTION_INSTANCE_TYPE.into(), "omni"),
-        (OPTION_ENDPOINT.into(), &server.server.endpoint),
+        (OPTION_ENDPOINT.into(), &server.endpoint),
     ];
     let options = options.map(|(key, value)| (key, value.into()));
     let mut driver = SpannerDriver::try_new().unwrap();
@@ -530,7 +268,7 @@ fn omni_connects_without_credentials() {
 #[test]
 fn connections_share_a_client_until_an_option_is_set() {
     let server = serve(Script::default());
-    let mut database = emulator_database(&server.server.endpoint);
+    let mut database = emulator_database(&server.endpoint);
     assert!(server.sessions.take().is_empty());
     let _connections = [(); 2].map(|()| database.new_connection().unwrap());
     server.sessions.one();
@@ -539,7 +277,7 @@ fn connections_share_a_client_until_an_option_is_set() {
         debug.contains(r#"connected: Some("<client stack>")"#),
         "{debug}"
     );
-    let endpoint = server.server.endpoint.as_str();
+    let endpoint = server.endpoint.as_str();
     configure(&mut database, &[(OPTION_ENDPOINT, endpoint)]);
     database.new_connection().unwrap();
     server.sessions.one();
@@ -557,7 +295,7 @@ fn a_panic_in_async_code_leaves_the_driver_usable() {
         assert!(runtime.build().unwrap().block_on(called).is_err());
     }
     let server = serve(Script::default());
-    let endpoint = server.server.endpoint.as_str();
+    let endpoint = server.endpoint.as_str();
     let mut database = emulator_database(endpoint);
     assert_panics(|| drop(database.new_connection()));
     let mut connection = database.new_connection().unwrap();
@@ -569,6 +307,28 @@ fn a_panic_in_async_code_leaves_the_driver_usable() {
     assert_panics(|| set_autocommit(&mut connection, true));
     connection.commit().unwrap();
     server.commits.one();
+}
+
+/// Threads have 128 KiB of stack by default with musl, where the released library needs 103 KiB.
+/// Debug builds, as here, need about 450, and 900 if the calls build their futures on the stack.
+#[test]
+fn the_deepest_calls_fit_on_a_small_stack() {
+    let server = serve(Script::default());
+    let calls = || {
+        let mut connection = server.connect();
+        let all = ObjectDepth::All;
+        let objects = connection.get_objects(all, None, None, None, None, None);
+        assert_eq!(values(objects.unwrap()), ["d"]);
+        // The server sends no statistics, which the driver finds out after the deepest calls.
+        assert!(connection.get_statistics(None, None, None, false).is_err());
+        assert_eq!(fetch(&mut prepare(&mut connection, SELECT)), ["v"]);
+        let ingested = append(&mut connection, numbered(1)).execute_update();
+        assert_eq!(ingested.unwrap(), Some(1));
+    };
+    std::thread::scope(|scope| {
+        let thread = std::thread::Builder::new().stack_size(640 << 10);
+        thread.spawn_scoped(scope, calls).unwrap();
+    });
 }
 
 /// The only catalog is the database. `get_objects` asks for columns and constraints only if a table
@@ -685,10 +445,13 @@ fn invalid_requests_send_nothing() {
             ("s`", "t", numbered(1)),
             ("", "t", named("")),
             ("", "t", named("c`d")),
-            // One row more than the first chunk.
+            // The value is in the second batch and the second chunk.
             ("", "t", last_out_of_range(20_001)),
         ] {
-            let mut ingest = append(&mut connection, rows);
+            let mut ingest = append(&mut connection, rows.clone());
+            let batches = [rows.slice(0, 1), rows.slice(1, rows.num_rows() - 1)];
+            let batches = RecordBatchIterator::new(batches.map(Ok), rows.schema());
+            ingest.bind_stream(Box::new(batches)).unwrap();
             configure(
                 &mut ingest,
                 &[
@@ -728,16 +491,24 @@ fn invalid_requests_send_nothing() {
         let mut statement = prepare(&mut connection, sql);
         let schema = statement.execute_schema().unwrap_err();
         let partitions = statement.execute_partitions().err().unwrap();
-        for error in [schema, partitions] {
+        for (error, call) in [
+            (schema, "execute_schema"),
+            (partitions, "execute_partitions"),
+        ] {
             assert_eq!(error.status, Status::InvalidArguments, "{error}");
-            assert!(error.message.contains("only supports queries"), "{error}");
+            let reason = format!("{call} only supports queries");
+            assert!(error.message.contains(&reason), "{error}");
         }
     }
     let mut statement = prepare(&mut connection, &batch([RETURNING; 2]));
     let returning = execute_error(&mut statement);
     let substrait = statement.set_substrait_plan(b"plan").unwrap_err();
-    for error in [returning, substrait] {
+    for (error, instead) in [
+        (returning, "each statement separately"),
+        (substrait, "set_sql_query"),
+    ] {
         assert_eq!(error.status, Status::NotImplemented, "{error}");
+        assert!(error.message.contains(instead), "{error}");
     }
     assert!(server.is_idle());
 }
@@ -1110,7 +881,7 @@ fn retry_limits_bound_each_kind_of_call() {
         assert!(objects.is_err());
     }
     type Call = fn(&mut SpannerConnection);
-    type Attempts = fn(&Spanner) -> usize;
+    type Attempts = fn(&MockServer) -> usize;
     let [queries, batch_dml, commits, batch_writes]: [Attempts; 4] = [
         |s| s.queries.take().len(),
         |s| s.batch_dml.take().len(),
@@ -1142,6 +913,7 @@ fn retry_limits_bound_each_kind_of_call() {
                 batch_dml: Box::new(|earlier, _| Err(failure(earlier))),
                 commit: Box::new(|earlier, _| Err(failure(earlier))),
                 batch_write: Box::new(|earlier, _| Err(failure(earlier))),
+                ..Default::default()
             });
             let mut connection = server.connect();
             configure(&mut connection, &FAST_RETRIES);
@@ -1298,6 +1070,9 @@ fn a_manual_transaction_is_either_queries_or_dml() {
     set_autocommit(&mut connection, false);
     let mut select = prepare(&mut connection, SELECT);
 
+    // A write of zero rows is none.
+    let mut empty = append(&mut connection, numbered(0));
+    empty.execute_update().unwrap();
     assert_eq!(select.execute_update().unwrap(), None);
     let error = prepare(&mut connection, INSERT)
         .execute_update()
@@ -1329,6 +1104,7 @@ fn a_manual_transaction_is_either_queries_or_dml() {
     ] {
         let error = error.unwrap();
         assert_eq!(error.status, Status::InvalidState);
+        assert!(error.message.contains("began with DML"), "{error}");
         assert!(error.message.contains("read-your-writes"), "{error}");
     }
     connection.rollback().unwrap();
@@ -1447,7 +1223,7 @@ fn large_unread_results_do_not_block_the_next_query() {
     const ROWS: usize = 8;
     let server = serve(Script {
         query: Box::new(|_, request| {
-            let mut row = text(request, [&"x".repeat(1024 * 1024)]);
+            let mut row = text(request, ["x".repeat(1024 * 1024).as_str()]);
             Ok(stream((0..ROWS).map(|_| {
                 let sent = row.clone();
                 row.metadata = None;
@@ -1500,6 +1276,22 @@ fn a_repeated_commit_sends_all_writes_again() {
     assert_eq!(mutations.collect::<Vec<_>>(), [2; 3]);
 }
 
+/// The rows that an aborted attempt returned aren't part of the result.
+#[test]
+fn an_aborted_commit_returns_the_rows_of_the_rerun_only() {
+    let server = serve(Script {
+        commit: Box::new(|earlier, _| match earlier % 2 {
+            0 => Err(tonic::Status::aborted("mock failure")),
+            _ => Ok(v1::CommitResponse::default()),
+        }),
+        ..Default::default()
+    });
+    let mut returning = prepare(&mut server.connect(), RETURNING);
+    assert_eq!(fetch(&mut returning), ["v"]);
+    assert_eq!(returning.execute_update().unwrap(), Some(1));
+    assert_eq!(server.commits.take().len(), 4);
+}
+
 /// Spanner's errors don't know the driver's ways past the mutation limit, nor do they say that a
 /// commit without an answer may have been applied.
 #[test]
@@ -1539,23 +1331,35 @@ fn a_failed_commit_says_what_to_do() {
     }
 }
 
-/// A read-only connection rejects a commit of DML buffered before it became read-only, also when
-/// enabling autocommit would commit it, and keeps the DML for a later commit.
+/// A read-only connection rejects writes, and a commit of DML buffered before it became read-only,
+/// also when enabling autocommit would commit it. It keeps that DML for a later commit.
 #[test]
 fn a_read_only_connection_keeps_buffered_dml() {
     let server = serve(Script::default());
     let mut connection = server.connect();
     let read_only = |connection: &mut SpannerConnection, enabled: bool| {
-        let option = OptionConnection::ReadOnly;
-        connection.set_option(option, enabled.into()).unwrap();
+        configure(
+            connection,
+            &[("adbc.connection.readonly", &enabled.to_string())],
+        );
     };
     set_autocommit(&mut connection, false);
     assert_eq!(update(&mut connection, INSERT), None);
     read_only(&mut connection, true);
 
-    let error = connection.commit().unwrap_err();
-    assert_eq!(error.status, Status::InvalidState);
-    assert!(error.message.contains("read-only"), "{error}");
+    let mut insert = prepare(&mut connection, INSERT);
+    let mut drop = prepare(&mut connection, DROP);
+    let mut ingest = append(&mut connection, numbered(1));
+    for error in [
+        insert.execute_update().err(),
+        drop.execute_update().err(),
+        ingest.execute_update().err(),
+        connection.commit().err(),
+    ] {
+        let error = error.unwrap();
+        assert_eq!(error.status, Status::InvalidState);
+        assert!(error.message.contains("read-only"), "{error}");
+    }
     let autocommit = OptionConnection::AutoCommit;
     let error = connection.set_option(autocommit.clone(), true.into());
     assert_eq!(error.unwrap_err().status, Status::InvalidState);
@@ -1607,6 +1411,8 @@ fn dml_during_a_commit_is_not_part_of_it() {
         let reader = released.execute().unwrap();
         set_autocommit(&mut connection, false);
         update(&mut connection, INSERT);
+        let mut ingest = append(&mut connection, numbered(1));
+        ingest.execute_update().unwrap();
         let mut late = prepare(&mut connection, LATE);
         let handle = connection.get_cancel_handle();
         let (committed, late) = std::thread::scope(|scope| {
@@ -1650,6 +1456,9 @@ fn dml_during_a_commit_is_not_part_of_it() {
             committed.unwrap();
             assert_eq!(batches(), [[LATE]]);
         }
+        let commits = server.commits.take();
+        let mutations: Vec<_> = commits.iter().map(|c| c.mutations.len()).collect();
+        assert_eq!(mutations, [1, usize::from(cancel)]);
     }
 }
 
@@ -1850,7 +1659,7 @@ fn bind_stream_rejects_a_batch_with_another_schema() {
 }
 
 /// A `SELECT` with one row per batch, whose result stays silent after three rows.
-fn silent_select() -> (Spanner, SpannerStatement) {
+fn silent_select() -> (MockServer, SpannerStatement) {
     let server = serve(Script {
         query: Box::new(|_, request| Ok(silent_after([Ok(text(request, ["1", "2", "3"]))]))),
         ..Default::default()
@@ -1858,6 +1667,37 @@ fn silent_select() -> (Spanner, SpannerStatement) {
     let mut statement = prepare(&mut server.connect(), SELECT);
     configure(&mut statement, &[(OPTION_ROWS_PER_BATCH, "1")]);
     (server, statement)
+}
+
+/// The client starts a stream over that breaks before its first resume token. If the table changed
+/// in between, the new stream has other columns, and its rows must not end up under the old names.
+#[test]
+fn a_restarted_stream_brings_its_own_columns() {
+    let server = serve(Script {
+        query: Box::new(|earlier, request| {
+            let (names, broken) = match earlier {
+                0 => (
+                    &["a", "b"][..],
+                    Some(tonic::Status::unavailable("mock failure")),
+                ),
+                _ => (&["b", "a", "c"][..], None),
+            };
+            // Each value is the name of its column.
+            let fields = names
+                .iter()
+                .map(|name| (*name, wire_type(TypeCode::String)));
+            let mut row = first(request, fields, names.iter().copied());
+            row.resume_token.clear();
+            Ok(stream([Ok(row)].into_iter().chain(broken.map(Err))))
+        }),
+        ..Default::default()
+    });
+    let mut select = prepare(&mut server.connect(), "SELECT * FROM t");
+    let batch = select.execute().unwrap().next().unwrap().unwrap();
+    assert_eq!(batch.num_columns(), 3);
+    for (field, column) in batch.schema().fields().iter().zip(batch.columns()) {
+        assert_eq!(column.as_string::<i32>().value(0), field.name());
+    }
 }
 
 /// A cancel ends the result it was meant for, wherever its reader is. Another execution doesn't
@@ -1874,6 +1714,7 @@ fn a_cancelled_reader_stays_cancelled() {
         let mut later = statement.execute().unwrap();
         let (rows, error) = read_to_error(&mut reader);
         assert_eq!((rows, error.status), (0, Status::Cancelled));
+        assert!(error.message.contains("cancelled"), "{error}");
         later.next().unwrap().unwrap();
     }
 }
@@ -1894,13 +1735,14 @@ fn a_cancel_interrupts_a_waiting_reader() {
 }
 
 /// Spanner stops working on a result that nobody reads any more, even while the driver waits for
-/// more of it.
+/// more of it or holds a batch that nobody took.
 #[test]
-fn dropping_a_reader_ends_its_call() {
+fn dropping_or_cancelling_a_reader_ends_its_call() {
     let (opened, calls) = mpsc::channel();
     let server = serve(Script {
-        query: Box::new(move |_, request| {
-            let (sender, receiver) = sent([Ok(text(request, ["1"]))]);
+        query: Box::new(move |earlier, request| {
+            let rows = ["1", "2", "3"].into_iter().take(1 + earlier);
+            let (sender, receiver) = sent([Ok(text(request, rows))]);
             opened.send(sender).unwrap();
             Ok(receiver)
         }),
@@ -1908,9 +1750,19 @@ fn dropping_a_reader_ends_its_call() {
     });
     let mut statement = prepare(&mut server.connect(), SELECT);
     configure(&mut statement, &[(OPTION_ROWS_PER_BATCH, "1")]);
-    drop(statement.execute().unwrap());
     let runtime = tokio::runtime::Runtime::new().unwrap();
-    runtime.block_on(calls.recv().unwrap().closed());
+    for cancel in [false, true, true] {
+        let mut reader = Some(statement.execute().unwrap());
+        let call = calls.recv().unwrap();
+        assert!(!call.is_closed());
+        if cancel {
+            statement.get_cancel_handle().try_cancel().unwrap();
+        } else {
+            reader = None;
+        }
+        runtime.block_on(call.closed());
+        drop(reader);
+    }
 }
 
 /// A deadline ends a call that Spanner doesn't answer, and names its option.
@@ -2211,8 +2063,10 @@ fn a_failed_ingest_commit_is_not_repeated() {
         let error = ingest.execute_update().unwrap_err();
         assert_eq!(error.status, expected, "{error}");
         assert_eq!(error.vendor_code, code as i32, "{error}");
-        assert!(error.message.contains("mock failure"), "{error}");
         assert!(error.message.contains(note), "{error}");
+        // Only a commit that may have landed adds a note after Spanner's message.
+        let unannotated = error.message.ends_with("mock failure");
+        assert_eq!(unannotated, code != Cancelled, "{error}");
         server.commits.one();
         assert_eq!(server.queries.take().len(), queries, "{error}");
     }
@@ -2246,6 +2100,30 @@ fn only_an_invalid_query_can_mean_a_missing_table() {
         let missing = error.message.contains("table `s`.`t` not found");
         assert_eq!(missing, expected == Status::NotFound, "{error}");
     }
+}
+
+/// NULLs fit any column. pandas often types a column without values as floats.
+#[test]
+fn an_append_checks_the_type_of_a_column_only_if_it_has_values() {
+    let server = serve(Script::default());
+    let mut connection = server.connect();
+    // The column `c` is a STRING.
+    let mut append_bytes = |batches: [&[Option<&[u8]>]; 2]| {
+        let batches = batches.map(|values| {
+            let column: ArrayRef = Arc::new(BinaryArray::from(values.to_vec()));
+            RecordBatch::try_from_iter_with_nullable([("c", column, true)]).unwrap()
+        });
+        let mut ingest = append(&mut connection, batches[0].clone());
+        let schema = batches[0].schema();
+        let batches = RecordBatchIterator::new(batches.map(Ok), schema);
+        ingest.bind_stream(Box::new(batches)).unwrap();
+        ingest.execute_update()
+    };
+    assert_eq!(append_bytes([&[None, None], &[]]).unwrap(), Some(2));
+    server.commits.one();
+    let error = append_bytes([&[None], &[None, Some(b"v")]]).unwrap_err();
+    assert_eq!(error.status, Status::AlreadyExists, "{error}");
+    assert!(server.commits.take().is_empty());
 }
 
 /// `BatchWrite` applies rows independently and answers for each. The error keeps the status and

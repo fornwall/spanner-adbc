@@ -51,6 +51,7 @@ fn numeric_parsers_name_the_option_and_echo_the_value() {
         None
     );
 
+    assert_eq!(positive_usize(OptionValue::Int(5), "o").unwrap(), 5);
     let error = positive_usize(OptionValue::Int(0), "o").unwrap_err();
     assert_eq!(
         error.message,

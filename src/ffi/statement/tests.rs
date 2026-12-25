@@ -18,6 +18,7 @@ use crate::ffi::options::{
     set_option_double, set_option_int, set_option_string,
 };
 use crate::ffi::test_support::{null, zeroed};
+use crate::mock_server::{DATABASE_URI, MockServer, Script, sent, serve};
 
 const TARGET_TABLE: &str = "adbc.ingest.target_table";
 
@@ -186,50 +187,28 @@ struct MockStatement {
     statement: AdbcStatement,
     connection: AdbcConnection,
     database: AdbcDatabase,
-    server: tokio::task::JoinHandle<()>,
-    _runtime: tokio::runtime::Runtime,
+    _server: MockServer,
 }
 
 impl MockStatement {
     fn start() -> Self {
-        Self::start_with(|_| {})
+        Self::start_with(Script::default())
     }
 
-    /// `script` adds expectations after the one serving sessions.
-    fn start_with(script: impl FnOnce(&mut spanner_grpc_mock::MockSpanner)) -> Self {
-        use spanner_grpc_mock::MockSpanner;
-        use spanner_grpc_mock::google::spanner::v1;
-
+    fn start_with(script: Script) -> Self {
         use crate::ffi::database::database_init;
         use crate::ffi::handle::new_handle;
 
         crate::mock_server::assert_no_emulator_host();
-        let mut mock = MockSpanner::new();
-        mock.expect_create_session().returning(|request| {
-            Ok(tonic::Response::new(v1::Session {
-                name: format!("{}/sessions/mock", request.into_inner().database),
-                multiplexed: true,
-                ..Default::default()
-            }))
-        });
-        script(&mut mock);
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .unwrap();
-        let (endpoint, server) = runtime
-            .block_on(spanner_grpc_mock::start("127.0.0.1:0", mock))
-            .unwrap();
-
+        let server = serve(script);
         let mut database: AdbcDatabase = zeroed();
         assert_eq!(
             unsafe { new_handle(&raw mut database, null()) },
             ADBC_STATUS_OK
         );
         for (name, value) in [
-            ("uri", "spanner:///projects/p/instances/i/databases/d"),
-            (crate::OPTION_ENDPOINT, endpoint.as_str()),
+            ("uri", DATABASE_URI),
+            (crate::OPTION_ENDPOINT, server.endpoint.as_str()),
             (crate::OPTION_EMULATOR, "true"),
         ] {
             let (name, value) = (key(name), key(value));
@@ -270,8 +249,7 @@ impl MockStatement {
             statement,
             connection,
             database,
-            server,
-            _runtime: runtime,
+            _server: server,
         }
     }
 }
@@ -283,7 +261,6 @@ impl Drop for MockStatement {
             release_handle(&raw mut self.connection, null());
             release_handle(&raw mut self.database, null());
         }
-        self.server.abort();
     }
 }
 
@@ -344,69 +321,6 @@ fn binding_an_array_that_disagrees_with_its_schema_keeps_the_statement_usable() 
     );
 }
 
-/// Serves batch DML reporting one affected row per statement, commits, and queries returning one
-/// row.
-fn serve_dml_and_queries(mock: &mut spanner_grpc_mock::MockSpanner) {
-    use spanner_grpc_mock::google::spanner::v1;
-
-    mock.expect_execute_batch_dml().returning(|request| {
-        let request = request.into_inner();
-        let inline_begin = matches!(
-            request
-                .transaction
-                .as_ref()
-                .and_then(|t| t.selector.as_ref()),
-            Some(v1::transaction_selector::Selector::Begin(_))
-        );
-        let result_sets = (0..request.statements.len())
-            .map(|i| v1::ResultSet {
-                metadata: Some(v1::ResultSetMetadata {
-                    transaction: (i == 0 && inline_begin).then(|| v1::Transaction {
-                        id: b"rw-txn".to_vec(),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }),
-                stats: Some(v1::ResultSetStats {
-                    row_count: Some(v1::result_set_stats::RowCount::RowCountExact(1)),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            })
-            .collect();
-        Ok(tonic::Response::new(v1::ExecuteBatchDmlResponse {
-            result_sets,
-            ..Default::default()
-        }))
-    });
-    mock.expect_commit()
-        .returning(|_| Ok(tonic::Response::new(v1::CommitResponse::default())));
-    mock.expect_execute_streaming_sql().returning(|_| {
-        let row = v1::PartialResultSet {
-            metadata: Some(v1::ResultSetMetadata {
-                row_type: Some(v1::StructType {
-                    fields: vec![v1::struct_type::Field {
-                        name: "c".into(),
-                        r#type: Some(v1::Type {
-                            code: v1::TypeCode::String as i32,
-                            ..Default::default()
-                        }),
-                    }],
-                }),
-                ..Default::default()
-            }),
-            values: vec![prost_types::Value {
-                kind: Some(prost_types::value::Kind::StringValue("v".into())),
-            }],
-            last: true,
-            ..Default::default()
-        };
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
-        tx.try_send(Ok(row)).unwrap();
-        Ok(tonic::Response::new(rx))
-    });
-}
-
 /// Run `sql` through `AdbcStatementExecuteQuery`, with a result stream unless `stream` is false.
 /// Returns `rows_affected`, which starts at a sentinel so a missing write shows, and the rows read.
 fn execute_query(statement: *mut AdbcStatement, sql: &str, stream: bool) -> (i64, usize) {
@@ -445,7 +359,7 @@ fn execute_query(statement: *mut AdbcStatement, sql: &str, stream: bool) -> (i64
 /// so DML must report its affected-row count there too, for `cursor.rowcount`.
 #[test]
 fn execute_query_reports_the_dml_row_count_with_or_without_a_stream() {
-    let mut mock = MockStatement::start_with(serve_dml_and_queries);
+    let mut mock = MockStatement::start();
     let s = &raw mut mock.statement;
     let update = "UPDATE t SET c = 'x' WHERE TRUE";
     let batch = "UPDATE t SET c = 'x' WHERE TRUE; DELETE FROM t WHERE TRUE";
@@ -490,12 +404,13 @@ fn cancel_ends_the_waiting_call_of_a_statement_and_of_a_connection() {
     use crate::ffi::connection::connection_get_table_schema;
 
     let (arrived, held) = std::sync::mpsc::channel();
-    let mut mock = MockStatement::start_with(|mock| {
-        mock.expect_execute_streaming_sql().returning(move |_| {
-            let (answer, response) = tokio::sync::mpsc::channel(1);
+    let mut mock = MockStatement::start_with(Script {
+        query: Box::new(move |_, _| {
+            let (answer, response) = sent([]);
             arrived.send(answer).unwrap();
-            Ok(tonic::Response::new(response))
-        });
+            Ok(response)
+        }),
+        ..Default::default()
     });
     let (statement, connection) = (&raw mut mock.statement, &raw mut mock.connection);
     let (query, table) = (key("SELECT 1"), key("t"));
