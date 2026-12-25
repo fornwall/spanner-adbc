@@ -99,8 +99,8 @@ spanner://localhost:9010/projects/<p>/instances/<i>/databases/<d>
 ### Connect timeout
 
 The deadline covers credentials, connecting and creating a session, including retries. When it
-expires, creating the connection returns `Timeout`, or `Unauthenticated` if the credentials never
-supplied a token, for example because ADC found none. The next connection tries again.
+expires, creating the connection returns `Timeout`, or `Unauthenticated` if fetching a token kept
+failing, for example because ADC found none. The next connection tries again.
 
 Connecting can't be cancelled, and Python handles Ctrl+C only when the call returns. Connections
 created at the same time wait for the first to build the client, and fail with it.
