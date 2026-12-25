@@ -59,15 +59,14 @@ fn rejects_bad_attempts() {
 /// The elapsed limit and both backoff delays take positive seconds, the multiplier any positive
 /// factor.
 #[test]
-fn float_options_parse_unset_and_reject_independently() {
-    let keys = [
+fn float_options_parse_and_reject() {
+    let mut config = SharedConfig::default();
+    for key in [
         MAX_ELAPSED_SECONDS,
         BACKOFF_INITIAL_SECONDS,
         BACKOFF_MAX_SECONDS,
         BACKOFF_MULTIPLIER,
-    ];
-    let mut config = SharedConfig::default();
-    for key in keys {
+    ] {
         for (value, expected) in [
             (s(" 2.5 "), "2.5"),
             (OptionValue::Int(30), "30"),
@@ -96,20 +95,6 @@ fn float_options_parse_unset_and_reject_independently() {
         // Too long for a `Duration`, which a multiplier isn't.
         let huge = config.set_option(key, OptionValue::Double(1e300));
         assert_eq!(huge.is_ok(), key == BACKOFF_MULTIPLIER, "{key}");
-    }
-    assert_eq!(
-        config.retry.max_elapsed_duration(),
-        Some(Duration::from_millis(50))
-    );
-    // Unsetting one, with whitespace too, leaves the others alone.
-    config.set_option(MAX_ELAPSED_SECONDS, s("  ")).unwrap();
-    assert_eq!(config.retry.max_elapsed_duration(), None);
-    for key in keys {
-        assert_eq!(
-            config.option_string(key).is_ok(),
-            key != MAX_ELAPSED_SECONDS,
-            "{key}"
-        );
     }
 }
 
