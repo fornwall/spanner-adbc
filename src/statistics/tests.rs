@@ -128,37 +128,24 @@ fn build_table_query_pairs_each_aggregate_with_its_plan_entry() {
 }
 
 #[test]
-fn prepare_tables_groups_discovery_rows_by_table_and_applies_the_filter() {
+fn prepare_tables_groups_discovery_rows_by_table() {
     let strings = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
     // `Empty` has no visible columns, so its row has NULL columns.
     let discovery = RecordBatch::try_from_iter([
-        ("TABLE_SCHEMA", strings(vec![Some(""); 4])),
+        ("TABLE_SCHEMA", strings(vec![Some(""); 3])),
         (
             "TABLE_NAME",
-            strings(vec![
-                Some("Empty"),
-                Some("Users"),
-                Some("Users"),
-                Some("Other"),
-            ]),
+            strings(vec![Some("Empty"), Some("Users"), Some("Users")]),
         ),
-        (
-            "COLUMN_NAME",
-            strings(vec![None, Some("Id"), Some("Tags"), Some("Id")]),
-        ),
+        ("COLUMN_NAME", strings(vec![None, Some("Id"), Some("Tags")])),
         (
             "SPANNER_TYPE",
-            strings(vec![
-                None,
-                Some("INT64"),
-                Some("ARRAY<INT64>"),
-                Some("INT64"),
-            ]),
+            strings(vec![None, Some("INT64"), Some("ARRAY<INT64>")]),
         ),
     ])
     .unwrap();
 
-    let prepared = prepare_tables(&discovery, |_, table| table != "Other").unwrap();
+    let prepared = prepare_tables(&discovery).unwrap();
     let tables: Vec<_> = prepared
         .iter()
         .map(|p| (p.table.as_str(), p.sql.as_str()))

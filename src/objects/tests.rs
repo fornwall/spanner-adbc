@@ -22,9 +22,21 @@ fn s(value: &str) -> Option<&str> {
     Some(value)
 }
 
-/// An `All`-depth fetch: the unnamed schema holds `Users` and `Orgs`, with a two-column foreign
-/// key from `Users` to the primary key of `Orgs`, and `INFORMATION_SCHEMA` holds one view.
-fn sample_batches() -> ObjectBatches {
+/// The rows of an `All`-depth fetch. The unnamed schema holds `Users` and `Orgs`, with a
+/// two-column foreign key from `Users` to the primary key of `Orgs`. `INFORMATION_SCHEMA` holds one
+/// view, and `empty` nothing.
+fn sample() -> (RecordBatch, (RecordBatch, RecordBatch)) {
+    let tables = str_batch(vec![
+        (
+            "SCHEMA_NAME",
+            vec![s(""), s(""), s("INFORMATION_SCHEMA"), s("empty")],
+        ),
+        ("TABLE_NAME", vec![s("Users"), s("Orgs"), s("TABLES"), None]),
+        (
+            "TABLE_TYPE",
+            vec![s("BASE TABLE"), s("BASE TABLE"), s("VIEW"), None],
+        ),
+    ]);
     let columns = RecordBatch::try_from_iter([
         ("TABLE_SCHEMA", strs(vec![s(""); 5])),
         (
@@ -85,102 +97,83 @@ fn sample_batches() -> ObjectBatches {
         ),
     ])
     .unwrap();
-    ObjectBatches {
-        schemata: str_batch(vec![("SCHEMA_NAME", vec![s(""), s("INFORMATION_SCHEMA")])]),
-        tables: Some(str_batch(vec![
-            ("TABLE_SCHEMA", vec![s(""), s(""), s("INFORMATION_SCHEMA")]),
-            ("TABLE_NAME", vec![s("Users"), s("Orgs"), s("TABLES")]),
-            (
-                "TABLE_TYPE",
-                vec![s("BASE TABLE"), s("BASE TABLE"), s("VIEW")],
-            ),
-        ])),
-        columns: Some(columns),
-        // In the query's ORDER BY order. The check constraint has no key columns.
-        constraints: Some(str_batch(vec![
-            ("TABLE_SCHEMA", vec![s(""); 6]),
-            (
-                "TABLE_NAME",
-                vec![
-                    s("Orgs"),
-                    s("Orgs"),
-                    s("Users"),
-                    s("Users"),
-                    s("Users"),
-                    s("Users"),
-                ],
-            ),
-            (
-                "CONSTRAINT_NAME",
-                vec![
-                    s("PK_Orgs"),
-                    s("PK_Orgs"),
-                    s("CK_Users"),
-                    s("FK_Users_Orgs"),
-                    s("FK_Users_Orgs"),
-                    s("PK_Users"),
-                ],
-            ),
-            (
-                "CONSTRAINT_TYPE",
-                vec![
-                    s("PRIMARY KEY"),
-                    s("PRIMARY KEY"),
-                    s("CHECK"),
-                    s("FOREIGN KEY"),
-                    s("FOREIGN KEY"),
-                    s("PRIMARY KEY"),
-                ],
-            ),
-            (
-                "COLUMN_NAME",
-                vec![
-                    s("Region"),
-                    s("Id"),
-                    None,
-                    s("OrgId"),
-                    s("OrgRegion"),
-                    s("Id"),
-                ],
-            ),
-            ("REF_SCHEMA", vec![None, None, None, s(""), s(""), None]),
-            (
-                "REF_TABLE",
-                vec![None, None, None, s("Orgs"), s("Orgs"), None],
-            ),
-            (
-                "REF_COLUMN",
-                vec![None, None, None, s("Id"), s("Region"), None],
-            ),
-        ])),
-    }
-}
-
-fn no_filters() -> ObjectFilters<'static> {
-    ObjectFilters {
-        db_schema: None,
-        table_name: None,
-        table_type: None,
-        column_name: None,
-    }
+    // In the query's ORDER BY order. `CK_Users` reads no column.
+    let constraints = str_batch(vec![
+        ("TABLE_SCHEMA", vec![s(""); 6]),
+        (
+            "TABLE_NAME",
+            vec![
+                s("Orgs"),
+                s("Orgs"),
+                s("Users"),
+                s("Users"),
+                s("Users"),
+                s("Users"),
+            ],
+        ),
+        (
+            "CONSTRAINT_NAME",
+            vec![
+                s("PK_Orgs"),
+                s("PK_Orgs"),
+                s("CK_Users"),
+                s("FK_Users_Orgs"),
+                s("FK_Users_Orgs"),
+                s("PK_Users"),
+            ],
+        ),
+        (
+            "CONSTRAINT_TYPE",
+            vec![
+                s("PRIMARY KEY"),
+                s("PRIMARY KEY"),
+                s("CHECK"),
+                s("FOREIGN KEY"),
+                s("FOREIGN KEY"),
+                s("PRIMARY KEY"),
+            ],
+        ),
+        (
+            "COLUMN_NAME",
+            vec![
+                s("Region"),
+                s("Id"),
+                None,
+                s("OrgId"),
+                s("OrgRegion"),
+                s("Id"),
+            ],
+        ),
+        ("REF_SCHEMA", vec![None, None, None, s(""), s(""), None]),
+        (
+            "REF_TABLE",
+            vec![None, None, None, s("Orgs"), s("Orgs"), None],
+        ),
+        (
+            "REF_COLUMN",
+            vec![None, None, None, s("Id"), s("Region"), None],
+        ),
+    ]);
+    (tables, (columns, constraints))
 }
 
 #[test]
-fn assemble_objects_builds_the_hierarchy_in_batch_order() {
-    let schemas = assemble_objects(&sample_batches(), &no_filters()).unwrap();
+fn assemble_builds_the_hierarchy_in_batch_order() {
+    let (tables, details) = sample();
+    let schemas = assemble(&tables, Some(&details)).unwrap();
 
-    let names: Vec<_> = schemas.iter().map(|s| s.name.as_str()).collect();
-    assert_eq!(names, ["", "INFORMATION_SCHEMA"]);
-    let tables: Vec<_> = schemas[0].tables.iter().map(|t| t.name.as_str()).collect();
+    let names: Vec<_> = schemas.iter().map(|s| s.name).collect();
+    assert_eq!(names, ["", "INFORMATION_SCHEMA", "empty"]);
+    let tables: Vec<_> = schemas[0].tables.iter().map(|t| t.name).collect();
     assert_eq!(tables, ["Users", "Orgs"]);
     assert_eq!(schemas[1].tables[0].table_type, "VIEW");
     assert!(schemas[1].tables[0].columns.is_empty());
+    assert!(schemas[2].tables.is_empty());
 
-    let users = &schemas[0].tables[0];
-    let columns: Vec<_> = users
+    let columns: Vec<_> = schemas[0].tables[0]
         .columns
         .iter()
-        .map(|c| (c.name.as_str(), c.ordinal, c.nullable, c.type_name.as_str()))
+        .map(|c| (c.name, c.ordinal, c.nullable, c.type_name))
         .collect();
     assert_eq!(
         columns,
@@ -193,8 +186,9 @@ fn assemble_objects_builds_the_hierarchy_in_batch_order() {
 }
 
 #[test]
-fn assemble_objects_groups_constraint_rows_into_constraints() {
-    let schemas = assemble_objects(&sample_batches(), &no_filters()).unwrap();
+fn assemble_groups_constraint_rows_into_constraints() {
+    let (tables, details) = sample();
+    let schemas = assemble(&tables, Some(&details)).unwrap();
     let constraints = |table: usize| {
         schemas[0].tables[table]
             .constraints
@@ -203,15 +197,10 @@ fn assemble_objects_groups_constraint_rows_into_constraints() {
                 let usages = c.usages.as_ref().map(|usages| {
                     usages
                         .iter()
-                        .map(|u| format!("{}.{}.{}", u.db_schema, u.table, u.column))
+                        .map(|u| (u.db_schema, u.table, u.column))
                         .collect::<Vec<_>>()
                 });
-                (
-                    c.name.as_str(),
-                    c.constraint_type.as_str(),
-                    c.columns.clone(),
-                    usages,
-                )
+                (c.name, c.constraint_type, c.columns.clone(), usages)
             })
             .collect::<Vec<_>>()
     };
@@ -223,87 +212,16 @@ fn assemble_objects_groups_constraint_rows_into_constraints() {
             (
                 "FK_Users_Orgs",
                 "FOREIGN KEY",
-                vec!["OrgId".to_string(), "OrgRegion".to_string()],
-                Some(vec![".Orgs.Id".to_string(), ".Orgs.Region".to_string()]),
+                vec!["OrgId", "OrgRegion"],
+                Some(vec![("", "Orgs", "Id"), ("", "Orgs", "Region")]),
             ),
-            ("PK_Users", "PRIMARY KEY", vec!["Id".to_string()], None),
+            ("PK_Users", "PRIMARY KEY", vec!["Id"], None),
         ]
     );
     assert_eq!(
         constraints(1),
-        [(
-            "PK_Orgs",
-            "PRIMARY KEY",
-            vec!["Region".to_string(), "Id".to_string()],
-            None
-        )]
+        [("PK_Orgs", "PRIMARY KEY", vec!["Region", "Id"], None)]
     );
-}
-
-#[test]
-fn assemble_objects_applies_every_filter_client_side() {
-    // The batches are unfiltered, as if the push-down had matched everything.
-    let types = ["BASE TABLE"];
-    let schemas = assemble_objects(
-        &sample_batches(),
-        &ObjectFilters {
-            db_schema: Some(""),
-            table_name: Some("User%"),
-            table_type: Some(&types),
-            column_name: Some("Org%"),
-        },
-    )
-    .unwrap();
-    assert_eq!(schemas.len(), 1, "INFORMATION_SCHEMA is filtered out");
-    assert_eq!(schemas[0].name, "");
-    let tables: Vec<_> = schemas[0].tables.iter().map(|t| t.name.as_str()).collect();
-    assert_eq!(tables, ["Users"], "Orgs does not match `User%`");
-    let users = &schemas[0].tables[0];
-    let columns: Vec<_> = users.columns.iter().map(|c| c.name.as_str()).collect();
-    assert_eq!(columns, ["OrgRegion", "OrgId"], "Id does not match `Org%`");
-    assert_eq!(
-        users.constraints.len(),
-        3,
-        "constraints ignore the column filter"
-    );
-
-    // A table_type filter matching nothing keeps the schemas, with no tables.
-    let types = ["NO SUCH TYPE"];
-    let schemas = assemble_objects(
-        &sample_batches(),
-        &ObjectFilters {
-            table_type: Some(&types),
-            ..no_filters()
-        },
-    )
-    .unwrap();
-    assert_eq!(schemas.len(), 2);
-    assert!(schemas.iter().all(|s| s.tables.is_empty()));
-
-    // An empty table_type list is no filter.
-    let schemas = assemble_objects(
-        &sample_batches(),
-        &ObjectFilters {
-            table_type: Some(&[]),
-            ..no_filters()
-        },
-    )
-    .unwrap();
-    let tables = schemas.iter().map(|s| s.tables.len()).sum::<usize>();
-    assert_eq!(tables, 3);
-}
-
-#[test]
-fn assemble_objects_yields_bare_schemas_when_only_schemata_was_fetched() {
-    let batches = ObjectBatches {
-        tables: None,
-        columns: None,
-        constraints: None,
-        ..sample_batches()
-    };
-    let schemas = assemble_objects(&batches, &no_filters()).unwrap();
-    assert_eq!(schemas.len(), 2);
-    assert!(schemas.iter().all(|s| s.tables.is_empty()));
 }
 
 /// The `catalog_db_schemas` list.
@@ -328,20 +246,21 @@ fn child_list(list: &ListArray, name: &str) -> ListArray {
 /// Each depth fills its own level and leaves the levels below it null.
 #[test]
 fn build_fills_levels_down_to_the_requested_depth() {
-    let schemas = || assemble_objects(&sample_batches(), &no_filters()).unwrap();
+    let (tables, details) = sample();
+    let schemas = assemble(&tables, Some(&details)).unwrap();
 
-    let batch = build(ObjectDepth::Catalogs, CATALOG, schemas()).unwrap();
+    let batch = build(ObjectDepth::Catalogs, CATALOG, &schemas).unwrap();
     assert_eq!(batch.schema(), GET_OBJECTS_SCHEMA.clone());
     assert_eq!(batch.num_rows(), 1, "one catalog: the database");
     let catalog = batch.column(0).as_any().downcast_ref::<StringArray>();
     assert_eq!(catalog.unwrap().value(0), CATALOG);
     assert!(schemas_list(&batch).is_null(0));
 
-    let batch = build(ObjectDepth::Schemas, CATALOG, schemas()).unwrap();
-    assert_eq!(schemas_list(&batch).value(0).len(), 2);
+    let batch = build(ObjectDepth::Schemas, CATALOG, &schemas).unwrap();
+    assert_eq!(schemas_list(&batch).value(0).len(), 3);
     assert!(child_list(schemas_list(&batch), "db_schema_tables").is_null(0));
 
-    let batch = build(ObjectDepth::Tables, CATALOG, schemas()).unwrap();
+    let batch = build(ObjectDepth::Tables, CATALOG, &schemas).unwrap();
     let tables = child_list(schemas_list(&batch), "db_schema_tables");
     assert_eq!(tables.value(0).len(), 2);
     for name in ["table_columns", "table_constraints"] {
@@ -352,7 +271,7 @@ fn build_fills_levels_down_to_the_requested_depth() {
     }
 
     for depth in [ObjectDepth::Columns, ObjectDepth::All] {
-        let batch = build(depth, CATALOG, schemas()).unwrap();
+        let batch = build(depth, CATALOG, &schemas).unwrap();
         assert_eq!(batch.schema(), GET_OBJECTS_SCHEMA.clone());
         let tables = child_list(schemas_list(&batch), "db_schema_tables");
         assert_eq!(child_list(&tables, "table_columns").value(0).len(), 3);
@@ -365,31 +284,28 @@ fn build_fills_levels_down_to_the_requested_depth() {
 #[test]
 fn filters_matching_nothing_yield_empty_lists_not_null() {
     for depth in [ObjectDepth::Schemas, ObjectDepth::Tables, ObjectDepth::All] {
-        let batch = build(depth, CATALOG, Vec::new()).unwrap();
+        let batch = build(depth, CATALOG, &[]).unwrap();
         let schemas = schemas_list(&batch);
         assert!(schemas.is_valid(0), "{depth:?}");
         assert_eq!(schemas.value(0).len(), 0, "{depth:?}");
     }
 
-    let empty_schema = || {
-        vec![DbSchema {
-            name: String::new(),
-            tables: Vec::new(),
-        }]
-    };
-    let batch = build(ObjectDepth::Tables, CATALOG, empty_schema()).unwrap();
+    let mut schemas = [DbSchema {
+        name: "",
+        tables: Vec::new(),
+    }];
+    let batch = build(ObjectDepth::Tables, CATALOG, &schemas).unwrap();
     let tables = child_list(schemas_list(&batch), "db_schema_tables");
     assert!(tables.is_valid(0));
     assert_eq!(tables.value(0).len(), 0);
 
-    let mut schemas = empty_schema();
     schemas[0].tables.push(Table {
-        name: "Users".into(),
-        table_type: "BASE TABLE".into(),
+        name: "Users",
+        table_type: "BASE TABLE",
         columns: Vec::new(),
         constraints: Vec::new(),
     });
-    let batch = build(ObjectDepth::All, CATALOG, schemas).unwrap();
+    let batch = build(ObjectDepth::All, CATALOG, &schemas).unwrap();
     let tables = child_list(schemas_list(&batch), "db_schema_tables");
     for name in ["table_columns", "table_constraints"] {
         let list = child_list(&tables, name);
@@ -400,8 +316,9 @@ fn filters_matching_nothing_yield_empty_lists_not_null() {
 
 #[test]
 fn build_reports_column_metadata_and_foreign_key_usages() {
-    let schemas = assemble_objects(&sample_batches(), &no_filters()).unwrap();
-    let batch = build(ObjectDepth::All, CATALOG, schemas).unwrap();
+    let (tables, details) = sample();
+    let schemas = assemble(&tables, Some(&details)).unwrap();
+    let batch = build(ObjectDepth::All, CATALOG, &schemas).unwrap();
     let tables = child_list(schemas_list(&batch), "db_schema_tables");
     let child = |list: &ListArray, name: &str| {
         let first = list.value(0);

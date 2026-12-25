@@ -255,11 +255,12 @@ impl Connection for SpannerConnection {
         if catalog.is_some_and(|c| !like_match(c, self.catalog())) {
             return Ok(Box::new(RecordBatchIterator::new(Vec::new(), out_schema)));
         }
-        let schemas = crate::objects::collect_objects(
+        let batch = crate::objects::get_objects(
             &self.runtime,
             &self.client,
             &self.cancel.current(),
             &self.config,
+            self.catalog(),
             depth,
             &crate::objects::ObjectFilters {
                 db_schema,
@@ -268,7 +269,6 @@ impl Connection for SpannerConnection {
                 column_name,
             },
         )?;
-        let batch = crate::objects::build(depth, self.catalog(), schemas)?;
         Ok(Box::new(RecordBatchIterator::new(
             vec![Ok(batch)],
             out_schema,

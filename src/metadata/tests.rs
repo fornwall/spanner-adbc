@@ -8,8 +8,7 @@ use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema};
 
 use super::{
-    check_lookup_catalog, column, database_catalog, filtered_query, like_match,
-    metadata_sql_builder, str_cols,
+    check_lookup_catalog, column, database_catalog, like_match, metadata_sql_builder, str_cols,
 };
 use crate::options::SharedConfig;
 
@@ -85,29 +84,6 @@ fn column_lookups_reject_a_missing_or_mistyped_column() {
     let error = column::<Int64Array>(&batch, 0).unwrap_err();
     assert_eq!(error.status, Status::Internal);
     assert!(error.message.contains("column 0"), "{}", error.message);
-}
-
-#[test]
-fn filtered_query_binds_each_present_pattern() {
-    let config = SharedConfig::default();
-    let unfiltered = filtered_query(&config, "SELECT A FROM T", None, &[("A", None)], "A");
-    assert_eq!(unfiltered.sql(), "SELECT A FROM T ORDER BY A");
-
-    // Pattern text goes only into the parameters, with `\` escaped for GoogleSQL.
-    let filtered = filtered_query(
-        &config,
-        "SELECT A FROM T",
-        Some("X"),
-        &[("A", None), ("B", Some("Sing%")), ("C", Some(r"evil'\--%"))],
-        "A, B",
-    );
-    assert_eq!(
-        filtered.sql(),
-        "SELECT A FROM T WHERE X AND B LIKE @p0 AND C LIKE @p1 ORDER BY A, B"
-    );
-    let built = format!("{filtered:?}");
-    assert!(built.contains(r#"StringValue("Sing%")"#), "{built}");
-    assert!(built.contains(r#"StringValue("evil'\\\\--%")"#), "{built}");
 }
 
 /// Sets every option `metadata_sql_builder` forwards, plus tags, which it must not forward.

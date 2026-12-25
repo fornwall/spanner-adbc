@@ -15,7 +15,7 @@ use futures_util::stream::{self, StreamExt, TryStreamExt};
 use google_cloud_spanner::client::DatabaseClient;
 
 use crate::error::err;
-use crate::metadata::{filtered_query, like_match, metadata_sql_builder, query_txn, str_cols};
+use crate::metadata::{metadata_sql_builder, pattern_query, query_txn, str_cols};
 use crate::nested::{arrow_err, dense_union, field, shape_err, strings, struct_list};
 use crate::options::SharedConfig;
 use crate::runtime::{CancelSignal, SharedRuntime};
@@ -43,14 +43,17 @@ pub(crate) struct SchemaStatistics {
     pub statistics: Vec<Statistic>,
 }
 
-/// One row per visible column of each base table, in ordinal order, or one row with null columns
-/// for a table without any. Hidden columns, such as implicit `rowid` keys, are omitted as in
+/// One row per visible column of each matching base table, in ordinal order, or one row with null
+/// columns for a table without any. Hidden columns, such as implicit `rowid` keys, are omitted as in
 /// `get_objects`.
 const DISCOVERY_SQL: &str = "SELECT t.TABLE_SCHEMA, t.TABLE_NAME, c.COLUMN_NAME, c.SPANNER_TYPE \
      FROM INFORMATION_SCHEMA.TABLES AS t \
      LEFT JOIN INFORMATION_SCHEMA.COLUMNS AS c \
        ON c.TABLE_SCHEMA = t.TABLE_SCHEMA AND c.TABLE_NAME = t.TABLE_NAME \
-      AND NOT CAST(c.IS_HIDDEN AS BOOL)";
+      AND NOT CAST(c.IS_HIDDEN AS BOOL) \
+     WHERE t.TABLE_TYPE = 'BASE TABLE' \
+       AND t.TABLE_SCHEMA LIKE @schema AND t.TABLE_NAME LIKE @table \
+     ORDER BY t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION";
 
 /// Compute exact statistics for the base tables matching the `LIKE` filters: `ROW_COUNT` per
 /// table, and per column `NULL_COUNT` plus `DISTINCT_COUNT` for groupable types.
@@ -64,25 +67,18 @@ pub(crate) fn collect_statistics(
 ) -> Result<Vec<SchemaStatistics>> {
     let bound = config.read_staleness.multi_use_timestamp_bound();
     let client = client.clone();
-    // As in `get_objects`, the pushed-down filters only cut transferred rows.
-    let discovery = filtered_query(
+    let discovery = pattern_query(
         config,
         DISCOVERY_SQL,
-        Some("t.TABLE_TYPE = 'BASE TABLE'"),
-        &[("t.TABLE_SCHEMA", db_schema), ("t.TABLE_NAME", table_name)],
-        "t.TABLE_SCHEMA, t.TABLE_NAME, c.ORDINAL_POSITION",
+        &[("schema", db_schema), ("table", table_name)],
     );
-    let matches = |schema: &str, table: &str| {
-        db_schema.is_none_or(|p| like_match(p, schema))
-            && table_name.is_none_or(|p| like_match(p, table))
-    };
     // One cancel signal and query deadline cover discovery and every scan, as for `get_objects`.
     let (prepared, batches) = config
         .timeouts
         .block_on_query(runtime, cancel, async move {
             // Discovery and aggregate scans share one snapshot, including for stale reads.
             let txn = crate::staleness::multi_use(&client, bound).await?;
-            let prepared = prepare_tables(&query_txn(&txn, discovery).await?, matches)?;
+            let prepared = prepare_tables(&query_txn(&txn, discovery).await?)?;
             // `buffered` keeps input order.
             let batches: Vec<RecordBatch> = stream::iter(
                 prepared
@@ -110,20 +106,13 @@ pub(crate) fn collect_statistics(
     Ok(schemas)
 }
 
-/// Build the aggregate query of each discovered base table that `matches` its schema and name.
-fn prepare_tables(
-    discovery: &RecordBatch,
-    matches: impl Fn(&str, &str) -> bool,
-) -> Result<Vec<PreparedTable>> {
+/// Build the aggregate query of each discovered base table.
+fn prepare_tables(discovery: &RecordBatch) -> Result<Vec<PreparedTable>> {
     let [schema, table, column, spanner_type] = str_cols(discovery)?;
     let name = |r: usize| (schema.value(r), table.value(r));
     let rows: Vec<usize> = (0..discovery.num_rows()).collect();
     // Each table's rows are adjacent: discovery orders by schema and table.
     rows.chunk_by(|&a, &b| name(a) == name(b))
-        .filter(|rows| {
-            let (schema, table) = name(rows[0]);
-            matches(schema, table)
-        })
         .map(|rows| {
             let (schema, table) = name(rows[0]);
             let columns: Vec<(&str, bool)> = rows

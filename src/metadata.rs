@@ -110,35 +110,19 @@ pub(crate) fn metadata_sql_builder(
     )
 }
 
-/// An `INFORMATION_SCHEMA` query: `select`, filtered by the driver-written `predicate` and by
-/// `column LIKE @pN` for each present pattern, then sorted by `order_by`.
-///
-/// Bind user patterns so filter text cannot change the generated SQL.
-pub(crate) fn filtered_query(
+/// An `INFORMATION_SCHEMA` query with ADBC `LIKE` patterns bound to its parameters. A parameter
+/// without a pattern matches everything.
+pub(crate) fn pattern_query(
     config: &SharedConfig,
-    select: &str,
-    predicate: Option<&str>,
-    filters: &[(&str, Option<&str>)],
-    order_by: &str,
-) -> SpannerSql {
-    let mut predicates: Vec<String> = predicate.map(str::to_string).into_iter().collect();
-    let mut patterns = Vec::new();
-    for (column, pattern) in filters {
-        if let Some(pattern) = pattern {
-            predicates.push(format!("{column} LIKE @p{}", patterns.len()));
-            // ADBC patterns have no escape character, but GoogleSQL treats `\` as one.
-            patterns.push(pattern.replace('\\', "\\\\"));
-        }
+    sql: &str,
+    patterns: &[(&str, Option<&str>)],
+) -> StatementBuilder {
+    let mut query = metadata_sql_builder(config, sql);
+    for &(name, pattern) in patterns {
+        // ADBC patterns have no escape character, but GoogleSQL treats `\` as one.
+        query = query.add_param(name, pattern.unwrap_or("%").replace('\\', "\\\\"));
     }
-    let mut sql = select.to_string();
-    if !predicates.is_empty() {
-        sql = format!("{sql} WHERE {}", predicates.join(" AND "));
-    }
-    let mut builder = metadata_sql_builder(config, format!("{sql} ORDER BY {order_by}"));
-    for (i, pattern) in patterns.into_iter().enumerate() {
-        builder = builder.add_param(format!("p{i}"), pattern);
-    }
-    builder.build()
+    query
 }
 
 /// Run a metadata statement on a shared read-only transaction, so all reads of one `get_objects`

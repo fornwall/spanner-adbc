@@ -1959,11 +1959,8 @@ fn read_staleness_reaches_the_wire_on_single_use_queries() {
     assert_eq!(selectors(&requests).len(), cases.len());
 }
 
-/// Staleness also applies to `execute_schema` (single-use) and to the `get_objects` snapshot,
-/// which begins a read-only transaction inline.
 #[test]
-fn read_staleness_reaches_the_wire_on_metadata_reads() {
-    let expected = WireBound::ExactStaleness(TEN_SECONDS);
+fn read_staleness_reaches_the_wire_on_execute_schema() {
     let (server, requests) = query_server(&["default"]);
     let mut connection = server.connect();
     configure(&mut connection, &[(OPTION_READ_STALENESS, "exact:10s")]);
@@ -1971,18 +1968,10 @@ fn read_staleness_reaches_the_wire_on_metadata_reads() {
     prepare(&mut connection, SELECT).execute_schema().unwrap();
     let probes = selectors(&requests);
     assert_eq!(probes.len(), 1);
-    assert_eq!(single_use_read_only_bound(&probes[0]), expected);
-
-    // At `Schemas` depth, get_objects issues only the SCHEMATA query.
-    let reader = connection
-        .get_objects(ObjectDepth::Schemas, None, None, None, None, None)
-        .unwrap();
-    reader.collect::<Result<Vec<_>, _>>().unwrap();
-    let begin = selectors(&requests).into_iter().find_map(|s| match s {
-        Selector::Begin(options) => Some(options),
-        _ => None,
-    });
-    assert_eq!(read_only_bound(&begin.unwrap()), expected);
+    assert_eq!(
+        single_use_read_only_bound(&probes[0]),
+        WireBound::ExactStaleness(TEN_SECONDS)
+    );
 }
 
 /// Spanner allows bounded staleness only on single-use transactions, so a multi-row bound query
@@ -2541,6 +2530,53 @@ fn get_statistics_shares_one_read_only_transaction() {
     let selectors = selectors(&requests);
     assert!(selectors.len() >= 2, "discovery and an aggregate scan");
     assert_shared_read_only(&selectors, b"stats-ro-txn");
+}
+
+/// `get_objects` sends one query for the schemas and their tables, and one each for columns and
+/// constraints if a table matched. They share a snapshot at the connection's read staleness.
+#[test]
+fn get_objects_sends_only_the_queries_it_needs() {
+    // One response fits every query, which each read their leading columns.
+    let mut fields = vec![("c", v1::TypeCode::String); 8];
+    fields.push(("c", v1::TypeCode::Int64));
+    for (depth, table, expected) in [
+        (ObjectDepth::Schemas, None, 1),
+        (ObjectDepth::Tables, Some("t"), 1),
+        (ObjectDepth::All, None, 1),
+        (ObjectDepth::All, Some("t"), 3),
+    ] {
+        let mut values = vec![string_value("1"); 9];
+        values[1] = table.map_or_default(string_value);
+        let mut result = v1::PartialResultSet {
+            metadata: Some(result_metadata(&fields)),
+            values,
+            last: true,
+            ..Default::default()
+        };
+        set_transaction_id(&mut result, b"objects-txn");
+
+        let requests = Log::default();
+        let log = requests.clone();
+        let mut mock = MockSpanner::new();
+        mock.expect_execute_streaming_sql()
+            .returning(move |request| {
+                log.lock().unwrap().push(request.into_inner());
+                Ok(stream_of(vec![Ok(result.clone())]))
+            });
+        let server = MockServer::serve(mock);
+        let mut connection = server.connect();
+        configure(&mut connection, &[(OPTION_READ_STALENESS, "exact:10s")]);
+        let reader = connection.get_objects(depth, None, None, None, None, None);
+        assert!(reader.is_ok(), "{:?}", reader.err());
+
+        let selectors = selectors(&requests);
+        assert_eq!(selectors.len(), expected, "{depth:?} {table:?}");
+        let options = assert_shared_read_only(&selectors, b"objects-txn");
+        assert_eq!(
+            read_only_bound(options),
+            WireBound::ExactStaleness(TEN_SECONDS)
+        );
+    }
 }
 
 /// The catalog is the database id, and catalog arguments accept it. `get_objects` at `Catalogs`

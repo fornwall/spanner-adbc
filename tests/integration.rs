@@ -1287,25 +1287,27 @@ fn get_objects_depth_and_filter_boundaries() {
     let schema_tables = col::<ListArray>(schemas.column(1));
     assert_eq!(schema_tables.null_count(), schema_tables.len());
 
-    // ADBC says `table_type` filter values come from `get_table_types`.
+    // ADBC says `table_type` filter values come from `get_table_types`. An empty list is no filter.
     let reported_types = strings(&drain(connection.get_table_types().unwrap()), 0);
     assert!(
         reported_types.contains(&"BASE TABLE".to_string()),
         "{reported_types:?}"
     );
-    let filtered = drain(
-        connection
-            .get_objects(
-                ObjectDepth::Tables,
-                None,
-                None,
-                Some("Singers"),
-                Some(reported_types.iter().map(String::as_str).collect()),
-                None,
-            )
-            .unwrap(),
-    );
-    assert_eq!(objects_table_names(&filtered), ["Singers"]);
+    for types in [reported_types.iter().map(String::as_str).collect(), vec![]] {
+        let filtered = drain(
+            connection
+                .get_objects(
+                    ObjectDepth::Tables,
+                    None,
+                    None,
+                    Some("Singers"),
+                    Some(types),
+                    None,
+                )
+                .unwrap(),
+        );
+        assert_eq!(objects_table_names(&filtered), ["Singers"]);
+    }
 
     // A table_type filter matching nothing still returns the catalog and schema rows, with empty
     // (not NULL) table lists.
@@ -1921,6 +1923,7 @@ fn get_objects_filter_pushdown_matches_client_filtering() {
         "%Alpha%",       // substring
         "%ilter_B%",     // substring with `_` wildcard
         "GoFilter_Beta", // `_` wildcard: matches GoFilter_Beta AND GoFilterXBeta
+        r"GoFilter\_%",  // `\` is no escape character: matches nothing
         "GoFilterNone%", // matches nothing
     ];
     for pattern in table_patterns {
