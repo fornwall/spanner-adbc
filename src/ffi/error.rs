@@ -36,6 +36,9 @@ impl Default for AdbcError {
 /// # Safety
 /// `error` must be null or a pointer this driver previously wrote an error into.
 // Guard-exempt: freeing a `CString` and the details box cannot panic.
+// `inline(never)` for the reason given on `release` in `super::stream`: `details` compares the
+// address.
+#[inline(never)]
 unsafe extern "C" fn release_error(error: *mut AdbcError) {
     if error.is_null() {
         return;
@@ -117,15 +120,24 @@ pub(crate) unsafe fn export_error(out: *mut AdbcError, error: Error) {
     }
 }
 
-/// The detail box behind `error`, if it is a 1.1.0 error.
+/// The detail box behind `error`, if this driver wrote it as a 1.1.0 error.
 ///
 /// adbc.h forbids reading `private_data` unless `vendor_code` holds the sentinel, since a 1.0.0
-/// allocation ends before it.
+/// allocation ends before it. With another driver's `release` it holds that driver's data.
 ///
 /// # Safety
 /// `error` must be null or point to at least the 1.0.0 prefix of a valid `AdbcError`.
 unsafe fn details<'a>(error: *const AdbcError) -> Option<&'a ErrorDetails> {
     if error.is_null() || unsafe { (*error).vendor_code } != ADBC_ERROR_VENDOR_CODE_PRIVATE_DATA {
+        return None;
+    }
+    let ours = unsafe { (*error).release }.is_some_and(|callback| {
+        std::ptr::fn_addr_eq(
+            callback,
+            release_error as unsafe extern "C" fn(*mut AdbcError),
+        )
+    });
+    if !ours {
         return None;
     }
     unsafe { (*error).private_data.cast::<ErrorDetails>().as_ref() }

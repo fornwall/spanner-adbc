@@ -159,6 +159,26 @@ fn the_detail_getters_ignore_private_data_on_a_1_0_0_error() {
     unsafe { (out.release.unwrap())(&raw mut out) };
 }
 
+/// A driver manager asks the driver of the latest call, which may have succeeded and left an
+/// earlier error from another driver in place.
+#[test]
+fn the_detail_getters_ignore_an_error_from_another_driver() {
+    unsafe extern "C" fn foreign_release(_: *mut AdbcError) {}
+
+    let mut private_data = [1_usize; 8];
+    let error = AdbcError {
+        release: Some(foreign_release),
+        private_data: private_data.as_mut_ptr().cast(),
+        ..zeroed_error()
+    };
+    assert_eq!(unsafe { error_get_detail_count(&raw const error) }, 0);
+    assert!(
+        unsafe { error_get_detail(&raw const error, 0) }
+            .key
+            .is_null()
+    );
+}
+
 #[test]
 fn null_out_parameters_are_tolerated() {
     unsafe {
