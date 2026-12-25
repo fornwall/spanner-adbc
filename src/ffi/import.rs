@@ -5,11 +5,11 @@ use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 
 use adbc_core::error::Result;
-use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi, from_ffi_and_data_type};
+use arrow_array::ffi::{FFI_ArrowArray, FFI_ArrowSchema, from_ffi_and_data_type};
 use arrow_array::ffi_stream::FFI_ArrowArrayStream;
 use arrow_array::{Array, RecordBatch, RecordBatchOptions, RecordBatchReader, StructArray};
 use arrow_data::ArrayData;
-use arrow_schema::{ArrowError, DataType, Schema, SchemaRef};
+use arrow_schema::{ArrowError, DataType, FieldRef, Fields, Schema, SchemaRef};
 
 use super::guard::{drop_panic_payload, missing_argument, panic_message};
 use crate::error::invalid_argument;
@@ -31,7 +31,7 @@ pub(super) unsafe fn import_batch(
     }
     let values = unsafe { FFI_ArrowArray::from_raw(values) };
     let schema = unsafe { FFI_ArrowSchema::from_raw(schema) };
-    contain_import(|| checked_struct(unsafe { from_ffi(values, &schema) }?))
+    contain_import(|| unsafe { import_struct(values, &DataType::try_from(&schema)?) })
         .map(RecordBatch::from)
         .map_err(|failure| {
             invalid_argument(format!(
@@ -130,7 +130,7 @@ impl Iterator for BoundStreamReader {
         }
         let result = contain_import(|| {
             let fields = self.schema.fields().clone();
-            checked_struct(unsafe { from_ffi_and_data_type(array, DataType::Struct(fields)) }?)
+            unsafe { import_struct(array, &DataType::Struct(fields)) }
         })
         .map_err(|failure| {
             ArrowError::CDataInterface(format!(
@@ -173,19 +173,25 @@ fn contain_import<T>(
     })
 }
 
-/// Validate imported data, naming the offending column. Arrow's C importer uses
+/// Import a struct array and validate it, naming the offending column. Arrow's C importer uses
 /// `ArrayData::new_unchecked`, so offsets, view indices, UTF-8 and null counts must be checked
 /// before safe accessors rely on them.
 ///
+/// # Safety
 /// Buffer bounds cannot be checked: the C interface passes pointers without allocation lengths,
-/// so producers must still uphold `from_ffi`'s safety contract.
-fn checked_struct(data: ArrayData) -> std::result::Result<StructArray, ArrowError> {
-    let DataType::Struct(fields) = data.data_type() else {
+/// so producers must still uphold `from_ffi_and_data_type`'s safety contract.
+unsafe fn import_struct(
+    array: FFI_ArrowArray,
+    data_type: &DataType,
+) -> std::result::Result<StructArray, ArrowError> {
+    let DataType::Struct(fields) = data_type else {
         return Err(ArrowError::CDataInterface(format!(
-            "values must be a struct array, not {}",
-            data.data_type()
+            "values must be a struct array, not {data_type}"
         )));
     };
+    let import_type = import_type(&array, data_type);
+    let data = unsafe { from_ffi_and_data_type(array, import_type) }?;
+    let data = restore_type(data, data_type)?;
     // The struct has no values of its own; `validate_full` checks each column recursively.
     data.validate_data().map_err(|failure| {
         ArrowError::CDataInterface(format!("the top-level struct is invalid: {failure}"))
@@ -203,6 +209,52 @@ fn checked_struct(data: ArrayData) -> std::result::Result<StructArray, ArrowErro
         ));
     }
     Ok(StructArray::from(data))
+}
+
+/// The type to import an array as. A struct without fields stands in for each Null array with a
+/// null validity buffer, until [`restore_type`].
+///
+/// Polars exports Null arrays like that, as old versions of Arrow C++ did. The format gives them no
+/// buffers, and arrow-rs refuses any.
+fn import_type(array: &FFI_ArrowArray, data_type: &DataType) -> DataType {
+    let import = |(index, field): (usize, &FieldRef)| {
+        let data_type = import_type(array.child(index), field.data_type());
+        Arc::new(field.as_ref().clone().with_data_type(data_type))
+    };
+    match data_type {
+        DataType::Null if array.num_buffers() == 1 && array.buffer(0).is_null() => {
+            DataType::Struct(Fields::empty())
+        }
+        DataType::Struct(fields) => {
+            DataType::Struct(fields.iter().enumerate().map(import).collect())
+        }
+        DataType::List(item) => DataType::List(import((0, item))),
+        DataType::LargeList(item) => DataType::LargeList(import((0, item))),
+        DataType::FixedSizeList(item, size) => DataType::FixedSizeList(import((0, item)), *size),
+        other => other.clone(),
+    }
+}
+
+/// Give data that was imported as an [`import_type`] the type that was declared.
+fn restore_type(
+    data: ArrayData,
+    data_type: &DataType,
+) -> std::result::Result<ArrayData, ArrowError> {
+    if data.data_type() == data_type {
+        return Ok(data);
+    }
+    let fields = match data_type {
+        DataType::Struct(fields) => fields.as_ref(),
+        DataType::List(item) | DataType::LargeList(item) | DataType::FixedSizeList(item, _) => {
+            std::slice::from_ref(item)
+        }
+        _ => return Ok(ArrayData::new_null(data_type, data.len())),
+    };
+    let children = std::iter::zip(data.child_data(), fields)
+        .map(|(child, field)| restore_type(child.clone(), field.data_type()))
+        .collect::<std::result::Result<_, _>>()?;
+    let builder = data.into_builder().data_type(data_type.clone());
+    builder.child_data(children).build()
 }
 
 fn stream_error(stream: &mut FFI_ArrowArrayStream, callback: &str, code: c_int) -> String {

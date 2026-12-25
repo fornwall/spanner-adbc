@@ -53,7 +53,7 @@ def test_python_rows_read_back_into_pandas(spanner_database):
 
 
 def test_polars_frame_round_trips(spanner_database):
-    """Ingest and read back each type as a column and as a list, with NULLs."""
+    """Ingest and read back each type as a column and as a list, with NULLs, then only NULLs."""
     types = {
         "INT64": (pl.Int64, [1, -2]),
         "STRING(MAX)": (pl.String, ["Alice", ""]),
@@ -86,4 +86,11 @@ def test_polars_frame_round_trips(spanner_database):
         )
         assert cur.adbc_ingest("AdbcPolars", frame, mode="append") == 3
         out = pl.read_database("SELECT * FROM AdbcPolars ORDER BY Id", connection=conn)
-    assert_frame_equal(out, frame)
+        assert_frame_equal(out, frame)
+
+        # Polars gives these columns the types Null and List(Null).
+        nulls = pl.DataFrame({"Id": [4, 5], "C0": [None, None], "L0": [[], [None]]})
+        assert cur.adbc_ingest("AdbcPolars", nulls, mode="append") == 2
+        cur.executemany("INSERT INTO AdbcPolars (Id, C0, L0) VALUES (@Id + 2, @C0, @L0)", nulls)
+        cur.execute("SELECT C0, L0 FROM AdbcPolars WHERE Id > 3 ORDER BY Id")
+        assert cur.fetchall() == [(None, []), (None, [None])] * 2

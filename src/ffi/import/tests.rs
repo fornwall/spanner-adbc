@@ -287,6 +287,95 @@ fn imported_arrays_are_validated_and_name_the_column_that_fails() {
     assert!(reader.next().is_none());
 }
 
+/// Polars exports Null arrays with one buffer, a null validity bitmap, and other producers export
+/// them with none. A struct without fields has the first layout, so this sends some where the
+/// schema declares Null. One that is declared as a struct stays one.
+#[test]
+fn null_arrays_are_imported_with_and_without_a_validity_buffer() {
+    use arrow_array::{FixedSizeListArray, LargeListArray, ListArray, NullArray, make_array};
+    use arrow_buffer::{NullBuffer, OffsetBuffer};
+    use arrow_schema::Field;
+
+    fn one_buffer(len: usize) -> ArrayData {
+        StructArray::new_empty_fields(len, None).into_data()
+    }
+    fn no_buffers(len: usize) -> ArrayData {
+        NullArray::new(len).into_data()
+    }
+    /// `nulls` as a column, as a slice of a longer one and in each kind of list.
+    fn columns(nulls: fn(usize) -> ArrayData) -> Vec<ArrayData> {
+        let item = Arc::new(Field::new_list_field(nulls(0).data_type().clone(), true));
+        let values = make_array(nulls(3));
+        let list = ListArray::new(
+            item.clone(),
+            OffsetBuffer::from_lengths([0, 1, 2]),
+            values.clone(),
+            None,
+        );
+        let large_list = LargeListArray::new(
+            item.clone(),
+            OffsetBuffer::from_lengths([0, 1, 2]),
+            values.clone(),
+            None,
+        );
+        vec![
+            nulls(3),
+            nulls(3).into_builder().offset(2).build().unwrap(),
+            list.into_data(),
+            large_list.into_data(),
+            FixedSizeListArray::new(item, 1, values, None).into_data(),
+        ]
+    }
+    fn batch(nulls: fn(usize) -> ArrayData) -> ArrayData {
+        let columns = [columns(nulls), columns(no_buffers), vec![one_buffer(3)]].concat();
+        let fields = columns
+            .iter()
+            .map(|column| Field::new("column", column.data_type().clone(), true))
+            .collect();
+        ArrayData::builder(DataType::Struct(fields))
+            .len(3)
+            .child_data(columns)
+            .build()
+            .unwrap()
+    }
+    unsafe extern "C" fn next_batch(
+        _: *mut FFI_ArrowArrayStream,
+        out: *mut FFI_ArrowArray,
+    ) -> c_int {
+        let (array, _) = to_ffi(&batch(one_buffer)).unwrap();
+        unsafe { std::ptr::write(out, array) };
+        0
+    }
+
+    let expected = RecordBatch::from(StructArray::from(batch(no_buffers)));
+    let (mut values, _) = to_ffi(&batch(one_buffer)).unwrap();
+    assert_eq!([0, 5].map(|i| values.child(i).num_buffers()), [1, 0]);
+    assert_eq!([1, 6].map(|i| values.child(i).offset()), [2, 2]);
+    let mut schema = FFI_ArrowSchema::try_from(expected.schema().as_ref()).unwrap();
+    let found = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap();
+    assert_eq!(found, expected);
+
+    let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
+        std::iter::empty(),
+        expected.schema(),
+    )));
+    let mut stream = replace_callbacks(stream, None, Some(next_batch), None);
+    let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
+    assert_eq!(reader.next().unwrap().unwrap(), expected);
+
+    // Any other buffer is still refused, because arrow-rs may read it.
+    let bitmap = StructArray::new_empty_fields(3, Some(NullBuffer::new_null(3)));
+    let sent = StructArray::from(vec![(
+        Arc::new(Field::new("column", bitmap.data_type().clone(), true)),
+        Arc::new(bitmap) as ArrayRef,
+    )]);
+    let declared = DataType::Struct(vec![Field::new("column", DataType::Null, true)].into());
+    let (mut values, _) = to_ffi(&sent.into_data()).unwrap();
+    let mut schema = FFI_ArrowSchema::try_from(&declared).unwrap();
+    let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
+    assert!(failure.message.contains("expect buffer"), "{failure}");
+}
+
 /// Arrow's importer asserts that a struct's children match its fields, at every nesting level.
 /// The top-level count is checked before import, but a nested mismatch reaches the importer.
 #[test]
