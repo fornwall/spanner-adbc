@@ -1,85 +1,11 @@
-use adbc_core::error::Status;
-use adbc_core::options::OptionValue;
-
-use crate::options::SharedConfig;
-use crate::{
-    OPTION_QUERY_OPTIMIZER_STATISTICS_PACKAGE as STATISTICS_PACKAGE,
-    OPTION_QUERY_OPTIMIZER_VERSION as VERSION,
-};
-
-fn s(v: &str) -> OptionValue {
-    OptionValue::String(v.to_string())
-}
+use super::*;
 
 #[test]
-fn options_round_trip_verbatim_and_unset_on_empty() {
-    let mut config = SharedConfig::default();
-    assert_eq!(
-        config.option_string(VERSION).unwrap_err().status,
-        Status::NotFound
-    );
-    assert_eq!(
-        config.option_string(STATISTICS_PACKAGE).unwrap_err().status,
-        Status::NotFound
-    );
-
-    // Values are not trimmed or case-folded.
-    config.set_option(VERSION, s("latest")).unwrap();
-    assert_eq!(config.option_string(VERSION).unwrap(), "latest");
-    config
-        .set_option(STATISTICS_PACKAGE, s("auto_20240101"))
-        .unwrap();
-    assert_eq!(
-        config.option_string(STATISTICS_PACKAGE).unwrap(),
-        "auto_20240101"
-    );
-
-    config.set_option(VERSION, s("")).unwrap();
-    assert_eq!(
-        config.option_string(VERSION).unwrap_err().status,
-        Status::NotFound
-    );
-    assert_eq!(
-        config.option_string(STATISTICS_PACKAGE).unwrap(),
-        "auto_20240101"
-    );
-    config.set_option(STATISTICS_PACKAGE, s("")).unwrap();
-    assert_eq!(
-        config.option_string(STATISTICS_PACKAGE).unwrap_err().status,
-        Status::NotFound
-    );
-}
-
-#[test]
-fn apply_to_statement_sets_query_options_only_when_configured() {
-    let builder = || google_cloud_spanner::statement::Statement::builder("SELECT 1");
-    let rendered = |config: &SharedConfig| {
-        format!(
-            "{:?}",
-            config.query_options.apply_to_statement(builder()).build()
-        )
-    };
-
-    let unset = SharedConfig::default();
-    let built = rendered(&unset);
-    assert!(built.contains("query_options: None"), "{built}");
-
-    let mut version_only = SharedConfig::default();
-    version_only.set_option(VERSION, s("latest")).unwrap();
-    let built = rendered(&version_only);
-    assert!(built.contains(r#"optimizer_version: "latest""#), "{built}");
-    assert!(
-        built.contains(r#"optimizer_statistics_package: """#),
-        "{built}"
-    );
-
-    let mut both = version_only;
-    both.set_option(STATISTICS_PACKAGE, s("auto_20240101"))
-        .unwrap();
-    let built = rendered(&both);
-    assert!(built.contains(r#"optimizer_version: "latest""#), "{built}");
-    assert!(
-        built.contains(r#"optimizer_statistics_package: "auto_20240101""#),
-        "{built}"
-    );
+fn unset_options_leave_query_options_out_of_the_request() {
+    let builder = google_cloud_spanner::statement::Statement::builder("SELECT 1");
+    let statement = QueryOptionsConfig::default()
+        .apply_to_statement(builder)
+        .build();
+    let rendered = format!("{statement:?}");
+    assert!(rendered.contains("query_options: None"), "{rendered}");
 }

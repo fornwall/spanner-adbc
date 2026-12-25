@@ -88,21 +88,86 @@ fn typed_getters_propagate_the_string_lookup_error_unchanged() {
     assert_eq!(error.message, expected);
 }
 
+/// The keys of the `OPTION_*` constants in `lib.rs`.
+fn driver_keys() -> impl Iterator<Item = &'static str> {
+    include_str!("../lib.rs")
+        .split("pub const OPTION_")
+        .skip(1)
+        .map(|rest| {
+            rest.split('"')
+                .nth(1)
+                .expect("an option constant is a string")
+        })
+}
+
+/// Every shared option stores what it accepts, keeps it when a later value is rejected, passes it
+/// on to new statements, and returns to its default on `""`.
+#[test]
+fn shared_options_round_trip_inherit_and_reset() {
+    use crate::*;
+    use std::collections::BTreeSet;
+
+    // Each key with an accepted value and its stored form.
+    let table = [
+        (OPTION_READ_STALENESS, " max:10s ", "max:10s"),
+        (OPTION_REQUEST_PRIORITY, " high ", "high"),
+        (OPTION_REQUEST_TAG, " app=a ", " app=a "),
+        (OPTION_DIRECTED_READ, " include:a ", "include:a"),
+        (OPTION_MAX_COMMIT_DELAY, " 0.1s ", "0.1s"),
+        (OPTION_COMMIT_STATS, "true", "true"),
+        (OPTION_EXCLUDE_TXN_FROM_CHANGE_STREAMS, "true", "true"),
+        (OPTION_QUERY_OPTIMIZER_VERSION, " 6", " 6"),
+        (OPTION_QUERY_OPTIMIZER_STATISTICS_PACKAGE, "p ", "p "),
+        (
+            OPTION_MAX_TIMESTAMP_PRECISION,
+            " microseconds ",
+            "microseconds",
+        ),
+        (OPTION_RPC_TIMEOUT_QUERY, " 2.50 ", "2.5"),
+        (OPTION_RPC_TIMEOUT_UPDATE, "0", "0"),
+        (OPTION_RPC_TIMEOUT_FETCH, "1e3", "1000"),
+        (OPTION_RETRY_MAX_ATTEMPTS, " 4 ", "4"),
+        (OPTION_RETRY_MAX_ELAPSED_SECONDS, "5", "5"),
+        (OPTION_RETRY_BACKOFF_INITIAL_SECONDS, "0.6", "0.6"),
+        (OPTION_RETRY_BACKOFF_MAX_SECONDS, "7", "7"),
+        (OPTION_RETRY_BACKOFF_MULTIPLIER, "1.8", "1.8"),
+    ];
+    let shared = driver_keys().filter(|key| option_level(key) == Some("connection or statement"));
+    assert_eq!(BTreeSet::from(table.map(|(key, ..)| key)), shared.collect());
+
+    let get = |config: &SharedConfig, key| config.option_string(key).map_err(|e| e.status);
+    let default = |key| match key {
+        OPTION_COMMIT_STATS | OPTION_EXCLUDE_TXN_FROM_CHANGE_STREAMS => Ok("false".to_string()),
+        OPTION_MAX_TIMESTAMP_PRECISION => Ok("nanoseconds_error_on_overflow".to_string()),
+        _ => Err(Status::NotFound),
+    };
+    // Checking each default after setting the keys before it shows that no two share state.
+    let mut connection = SharedConfig::default();
+    for (key, value, _) in table {
+        assert_eq!(get(&connection, key), default(key), "{key}");
+        connection.set_option(key, s(value)).unwrap();
+    }
+    let mut statement = connection.inherit();
+    for (key, _, stored) in table {
+        let stored = Ok(stored.to_string());
+        let error = statement
+            .set_option(key, OptionValue::Bytes(vec![1]))
+            .unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments, "{key}");
+        assert!(error.message.contains(key), "{}", error.message);
+        assert_eq!(get(&statement, key), stored, "{key}");
+        statement.set_option(key, s("")).unwrap();
+        assert_eq!(get(&statement, key), default(key), "{key}");
+        assert_eq!(get(&connection, key), stored, "{key}");
+    }
+}
+
 /// Every option key the driver handles must appear in `docs/options.md`.
 #[test]
 fn every_handled_option_key_is_documented() {
     use adbc_core::constants;
 
     let doc = include_str!("../../docs/options.md");
-    // Split so that this needle does not match itself.
-    let driver_keys = include_str!("../lib.rs")
-        .split(concat!("pub const ", "OPTION_"))
-        .skip(1)
-        .map(|rest| {
-            rest.split('"')
-                .nth(1)
-                .expect("an option constant is a string")
-        });
     let standard_keys = [
         constants::ADBC_OPTION_URI,
         constants::ADBC_CONNECTION_OPTION_AUTOCOMMIT,
@@ -118,7 +183,7 @@ fn every_handled_option_key_is_documented() {
         constants::ADBC_INGEST_OPTION_MODE,
     ];
     let mut count = 0;
-    for key in driver_keys.chain(standard_keys) {
+    for key in driver_keys().chain(standard_keys) {
         count += 1;
         // Backticks keep a short key like `uri` from matching inside another word.
         assert!(
