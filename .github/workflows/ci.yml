@@ -4,160 +4,152 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
+# Runs on main never cancel each other, because a release waits for the one on its commit.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
+  # Fail tests that find no backend, instead of skipping them.
+  ADBC_TEST_REQUIRE_TARGET: "1"
 
+# Branch protection requires these jobs by name, so renaming one blocks every pull request.
 jobs:
-  test:
-    name: Rust (${{ matrix.backend }})
+  rust:
+    name: Rust (emulator)
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        backend: [emulator, omni]
-    env:
-      ADBC_TEST_REQUIRE_TARGET: "1"
-
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
+      - uses: ./.github/actions/setup-rust
         with:
-          components: rustfmt, clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check formatting
-        if: matrix.backend == 'emulator'
-        run: cargo fmt --all --check
-
-      - name: Clippy
-        if: matrix.backend == 'emulator'
-        # --workspace checks the fuzz harnesses, which otherwise only build in the nightly fuzz
-        # workflow; --all-features lints the `fuzzing` helper module.
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      - name: Docs (deny warnings / broken links)
-        if: matrix.backend == 'emulator'
+          cache: rust
+      - run: cargo fmt --all --check
+      # --workspace includes the fuzz targets, which otherwise only build at night.
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo doc --no-deps --all-features
         env:
-          RUSTDOCFLAGS: "-D warnings"
-        # --all-features to match how docs.rs builds the docs.
-        run: cargo doc --no-deps --all-features
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo build --no-default-features
+      - run: cargo build
+      - run: cargo test --features fuzzing --lib --test mock_spanner
+      - run: cargo test --features fuzzing --doc
+      - run: scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle
 
-      - name: Build without default features (ffi off)
-        if: matrix.backend == 'emulator'
-        run: cargo build --no-default-features
-
-      - name: Build the shared library (for the FFI smoke test)
-        run: cargo build
-
-      - name: Mock-server fault-injection tests
-        if: matrix.backend == 'emulator'
-        run: cargo test --test mock_spanner
-
-      - name: Unit tests
-        if: matrix.backend == 'emulator'
-        # Include fuzz helper tests and seed-corpus checks without libFuzzer.
-        run: cargo test --lib --features fuzzing
-
-      - name: Doctests
-        if: matrix.backend == 'emulator'
-        # Doctests are excluded from --lib and --all-targets.
-        run: cargo test --doc --all-features
-
-      - name: Integration tests (${{ matrix.backend }})
-        # Register new target-dependent test binaries here.
-        run: scripts/with-${{ matrix.backend }}.sh cargo test --test integration --test ffi_lifecycle
+  rust-omni:
+    name: Rust (omni)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          cache: rust-omni
+      - run: cargo build
+      - run: scripts/with-omni.sh cargo test --test integration --test ffi_lifecycle
 
   python:
-    name: Python package (${{ matrix.backend }}, py${{ matrix.python-version }})
+    name: Python package (${{ matrix.backend }}, py${{ matrix.python }})
     runs-on: ubuntu-latest
-
-    # Cover the minimum supported Python and the latest stable release.
+    # A new Python release may lack wheels for some dependencies, which are then built from source.
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.11", "3.x"]
         backend: [emulator, omni]
-
-    # New Python releases may need native dependency builds before wheels ship.
-    timeout-minutes: 60
-    env:
-      ADBC_TEST_REQUIRE_TARGET: "1"
-
+        # The oldest supported version and the latest.
+        python: ["3.11", "3.x"]
     steps:
       - uses: actions/checkout@v7
-
-      - name: Install Rust toolchain
-        uses: ./.github/actions/setup-rust
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
+      - uses: ./.github/actions/setup-rust
       - uses: actions/setup-python@v7
         with:
-          python-version: ${{ matrix.python-version }}
+          python-version: ${{ matrix.python }}
           check-latest: true
-          cache: pip
-          cache-dependency-path: python/pyproject.toml
-
-      - name: Build the driver shared library
-        run: cargo build
-
-      - name: Install the Python package with the freshly built driver
-        run: |
-          set -euo pipefail
+      - run: cargo build
+      - run: |
           cp target/debug/libspanner_adbc.so python/spanner_adbc/
-          python -m pip install --upgrade pip
-          # Include DataFrame/cookbook dependencies and the official client for differential tests.
-          python -m pip install --upgrade ./python pyarrow pandas polars pytest google-cloud-spanner 'setuptools>=77'
+          pip install ./python pyarrow pandas polars pytest google-cloud-spanner 'setuptools>=77'
+      # One job has the oldest supported driver manager, the others the latest.
+      - if: matrix.backend == 'emulator' && matrix.python == '3.11'
+        run: pip install "$(grep -o 'adbc-driver-manager>=[0-9.]*' python/pyproject.toml | sed 's/>=/==/')"
+      - run: scripts/with-${{ matrix.backend }}.sh python -m pytest python/tests -v
 
-      - name: End-to-end tests
-        run: scripts/with-${{ matrix.backend }}.sh python -m pytest python/tests -v
+  foundry:
+    name: Foundry validation (${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        backend: [emulator, omni]
+    env:
+      # Fail unless exactly the tests listed in foundry-validation/conftest.py skip.
+      FOUNDRY_VALIDATION_CHECK_SKIP_BASELINE: "1"
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+      - uses: actions/setup-python@v7
+        with:
+          python-version: 3.x
+      # Builds while the server is up, because Omni's first schema change has to wait 30 s anyway.
+      - run: scripts/with-${{ matrix.backend }}.sh scripts/run-foundry-validation.sh --durations=20
 
-      - name: End-to-end tests with the minimum adbc-driver-manager
-        if: matrix.python-version == '3.11' && matrix.backend == 'emulator'
-        run: |
-          set -euo pipefail
-          minimum="$(python -c 'import re, tomllib; deps = tomllib.load(open("python/pyproject.toml", "rb"))["project"]["dependencies"]; print(next(m[1] for d in deps if (m := re.fullmatch(r"adbc-driver-manager>=([0-9.]+)", d))))')"
-          python -m pip install "adbc-driver-manager==${minimum}"
-          scripts/with-emulator.sh python -m pytest python/tests -v
+  # The modes are described in adbc-validation/README.md.
+  adbc:
+    name: validation (${{ matrix.mode }}, ${{ matrix.backend }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [plain, asan-ubsan, rust-asan]
+        backend: [emulator, omni]
+        include:
+          - mode: asan-ubsan
+            sanitize: address,undefined
+          - mode: rust-asan
+            sanitize: address
+            rust-sanitize: address
+    env:
+      ADBC_VALIDATION_SANITIZE: ${{ matrix.sanitize }}
+      ADBC_VALIDATION_RUST_SANITIZE: ${{ matrix.rust-sanitize }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: ./.github/actions/setup-rust
+        with:
+          components: ${{ matrix.rust-sanitize && 'rust-src' }}
+          cache: ${{ matrix.rust-sanitize && 'rust-asan' || 'build' }}
+      - run: scripts/with-${{ matrix.backend }}.sh scripts/run-adbc-validation.sh
 
-  # The image includes shellcheck and pyflakes to lint embedded scripts too.
-  actionlint:
+  lint:
     name: actionlint
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      IMAGE: rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 # 1.7.12
     steps:
       - uses: actions/checkout@v7
+      - run: docker run --rm -v "$PWD:/repo" -w /repo "$IMAGE" -color
+      - run: docker run --rm -v "$PWD:/repo" -w /repo --entrypoint shellcheck "$IMAGE" -x -P SCRIPTDIR scripts/*.sh
+      - run: python3 -m unittest discover -s scripts/tests
+      - run: pipx run clang-format==23.1.8 --dry-run --Werror adbc-validation/*.cc
 
-      - name: Lint GitHub Actions workflows
-        run: docker run --rm -v "${PWD}:/repo" --workdir /repo rhysd/actionlint@sha256:b1934ee5f1c509618f2508e6eb47ee0d3520686341fec936f3b79331f9315667 -color # 1.7.12
-
-      - name: Test backend wrappers and setup
-        run: python3 -m unittest discover -s scripts/tests -v
-
-  supply-chain:
+  dependencies:
     name: cargo-deny + machete
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
-
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
-        with:
-          command: check
-
       - uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
-          tool: cargo-machete@0.10.1
-
-      - name: Unused dependencies
-        run: cargo machete
+          tool: cargo-deny@0.22.3, cargo-machete@0.10.1
+      - run: scripts/fetch-google-cloud-rust.sh
+      - run: cargo deny check
+      - run: cargo machete

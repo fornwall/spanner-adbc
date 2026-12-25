@@ -80,7 +80,6 @@ cargo release patch            # dry run
 cargo release patch --execute  # run the checks, bump the versions, commit, tag and push
 ```
 
-The tag starts [libraries.yml](.github/workflows/libraries.yml). Once CI and both validation
-workflows have passed for the tagged commit, it attaches the shared libraries to a GitHub release
-and publishes the wheels to PyPI. PyPI accepts them through trusted publishing from that workflow's
-`pypi` environment.
+The tag starts [libraries.yml](.github/workflows/libraries.yml). Once CI has passed for the tagged
+commit, it attaches the shared libraries to a GitHub release and publishes the wheels to PyPI. PyPI
+accepts them through trusted publishing from that workflow's `pypi` environment.

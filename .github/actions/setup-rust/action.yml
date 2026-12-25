@@ -1,35 +1,35 @@
 name: Setup Rust
-description: >
-  Install the version in rust-toolchain.toml with optional rustup components and targets.
+description: Install the toolchain in rust-toolchain.toml and restore Cargo's cache.
 
 inputs:
   components:
-    description: Comma-separated extra rustup components to install (e.g. "rustfmt, clippy").
-    required: false
+    description: Extra rustup components.
     default: ""
   targets:
-    description: Comma-separated extra rustup target triples to install.
-    required: false
+    description: Extra rustup targets.
     default: ""
+  cache:
+    description: Name of the cache. Jobs that share one have to build the same things.
+    default: build
 
 runs:
   using: composite
   steps:
-    - name: Resolve pinned Rust version
-      id: version
+    - id: toolchain
       shell: bash
-      run: |
-        channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-        if [ -z "$channel" ]; then
-          echo "::error::could not read 'channel' from rust-toolchain.toml" >&2
-          exit 1
-        fi
-        echo "channel=$channel" >> "$GITHUB_OUTPUT"
+      run: sed -n 's/^channel = "\(.*\)"$/channel=\1/p' rust-toolchain.toml >> "$GITHUB_OUTPUT"
 
-    - name: Install Rust toolchain
-      # A SHA-pinned rust-toolchain action requires an explicit toolchain input.
-      uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
+    - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable branch, 2026-12-10
       with:
-        toolchain: ${{ steps.version.outputs.channel }}
+        toolchain: ${{ steps.toolchain.outputs.channel }}
         components: ${{ inputs.components }}
         targets: ${{ inputs.targets }}
+
+    # Pull requests only read main's caches. Their own would push those out of the 10 GB limit.
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      with:
+        shared-key: ${{ inputs.cache }}
+        save-if: ${{ github.ref == 'refs/heads/main' }}
+
+    - shell: bash
+      run: scripts/fetch-google-cloud-rust.sh

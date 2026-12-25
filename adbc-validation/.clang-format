@@ -1,4 +1,4 @@
-# Formatting for the C++ validation harness, enforced by .github/workflows/clang-format.yml.
+# Formatting for the C++ validation harness, enforced by .github/workflows/ci.yml.
 # Applies only to this directory.
 #
 # The first four settings match upstream apache/arrow-adbc's .clang-format, so this harness

@@ -96,11 +96,7 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           targets: ${{ matrix.target }}
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        if: ${{ !matrix.image }}
-        with:
-          key: ${{ matrix.target }}
+          cache: ${{ matrix.target }}
 
       - name: Build the library
         if: ${{ !matrix.image }}
@@ -148,13 +144,13 @@ jobs:
             dist
             wheelhouse
 
-  # Nothing is published before this passes. The release commit's push starts the other workflows.
+  # Nothing is published before this passes.
   gate:
-    name: Check the version and the other workflows
+    name: Check the version and the tests
     needs: build
     if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 60
     permissions:
       contents: read
       actions: read
@@ -168,17 +164,16 @@ jobs:
           grep -Fx "version = \"${GITHUB_REF_NAME#v}\"" Cargo.toml
           grep -Fx "__version__ = \"${GITHUB_REF_NAME#v}\"" python/spanner_adbc/_version.py
 
-      - name: Wait for the other workflows to pass on this commit
+      # The release commit's push to main starts it.
+      - name: Wait for the CI workflow to pass on this commit
         run: |
-          for workflow in ci.yml adbc-validation.yml foundry-validation.yml; do
-            conclusion=
-            while [ -z "$conclusion" ]; do
-              sleep 20
-              conclusion="$(gh run list --workflow "$workflow" --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[].conclusion')" || true
-            done
-            echo "$workflow: $conclusion"
-            [ "$conclusion" = success ]
+          conclusion=
+          while [ -z "$conclusion" ]; do
+            sleep 20
+            conclusion="$(gh run list --workflow ci.yml --commit "$GITHUB_SHA" --limit 1 --json conclusion --jq '.[].conclusion')" || true
           done
+          echo "$conclusion"
+          [ "$conclusion" = success ]
 
   release:
     name: Attach to GitHub Release

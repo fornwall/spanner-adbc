@@ -34,8 +34,6 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
       # Build before starting the disposable emulator and proxy containers.
       - name: Build
         run: cargo test --test resilience --no-run
