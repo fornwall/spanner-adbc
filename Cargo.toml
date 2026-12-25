@@ -147,7 +147,7 @@ strip = false
 debug = true
 
 [dev-dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "macros", "sync", "net", "io-util"] }
 proptest = "1"
 # Independent reference for DATE and TIMESTAMP text, and the clock for token lifetimes.
 chrono = { version = "0.4", default-features = false, features = ["now"] }
@@ -168,4 +168,3 @@ spanner-grpc-mock = { git = "https://github.com/googleapis/google-cloud-rust", r
 # Wire messages and error details for the mock server; match the Google Cloud graph.
 tonic = "0.14"
 tonic-prost = "0.14"
-bytes = "1"
