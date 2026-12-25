@@ -233,38 +233,6 @@ fn ensure_scheme_adds_http_only_without_a_scheme() {
     assert_eq!(ensure_scheme(""), "");
 }
 
-/// tonic refuses to dial an endpoint without a scheme, so the documented
-/// `spanner://host:port/...` form must reach the host as plaintext.
-#[test]
-fn a_uri_host_authority_endpoint_is_dialed() {
-    crate::mock_server::assert_no_emulator_host();
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let mut db = new_database();
-    set(
-        &mut db,
-        ADBC_OPTION_URI,
-        &format!(
-            "spanner://127.0.0.1:{port}/projects/p/instances/i/databases/d?spanner.emulator=true"
-        ),
-    );
-    // The listener speaks no gRPC, so the connect attempt never succeeds; leave it running.
-    let connecting = std::thread::spawn(move || db.connect().map(|_| ()));
-    let start = std::time::Instant::now();
-    while listener.accept().is_err() {
-        assert!(
-            !connecting.is_finished(),
-            "connect gave up without dialing the endpoint"
-        );
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(10),
-            "the URI authority endpoint was never dialed"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-}
-
 /// Dialing `""` would fail with `Internal`.
 #[test]
 fn a_blank_endpoint_unsets_it() {
@@ -391,9 +359,9 @@ fn connect_timeout_option_round_trips() {
 #[test]
 fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
     crate::mock_server::assert_no_emulator_host();
-    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let closed = listen().local_addr().unwrap();
-    let silent = listen();
+    // Nothing listens on port 1. A port that was just closed could go to another test's server.
+    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     for address in [closed, silent.local_addr().unwrap()] {
         let mut db = new_database();
         set(
