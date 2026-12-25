@@ -10,9 +10,10 @@ scripts/fetch-google-cloud-rust.sh
 
 if [[ $target == *-musl ]]; then
   # Rust builds shared libraries for musl only with this flag, and then expects libgcc_s.so.1,
-  # which Alpine doesn't install by default. Link the static unwinder in its place.
+  # which Alpine doesn't install by default. Link the static unwinder in its place, and libgcc for
+  # the atomics it calls on ARM.
   export RUSTFLAGS="-C target-feature=-crt-static"
-  echo 'INPUT(-lgcc_eh)' > /usr/lib/libgcc_s.so
+  echo 'INPUT(-lgcc_eh -lgcc)' > /usr/lib/libgcc_s.so
 fi
 CARGO_BUILD_TARGET="$target" cargo build-library
 
