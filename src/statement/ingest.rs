@@ -251,7 +251,11 @@ impl SpannerStatement {
     fn check_append_target(&self, table: &str, schema: &Schema) -> Result<()> {
         let target = match self.append_target_schema(table, schema) {
             Ok(target) => target,
-            Err(error) => {
+            Err(mut error) => {
+                // The rest quotes the plan's query, which the caller never wrote.
+                if let Some(end) = error.message.find(" [at ") {
+                    error.message.truncate(end);
+                }
                 let error = self.remap_ingest_append_error(table, error);
                 return match error.status {
                     Status::NotFound

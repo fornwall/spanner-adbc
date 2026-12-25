@@ -513,21 +513,35 @@ fn bulk_ingest_append_failures_remap_to_the_adbc_contract() {
 
     recreate_bind_table(connection);
 
+    // Spanner's messages go on to quote the driver's own query, which the errors leave out.
     let cases = [
-        ("AdbcNoSuchIngestTable", "Id", Status::NotFound),
-        ("AdbcBind", "NoSuchColumn", Status::AlreadyExists),
+        (
+            "AdbcNoSuchIngestTable",
+            "Id",
+            Status::NotFound,
+            "bulk ingest append target table \"AdbcNoSuchIngestTable\" not found (Spanner error: \
+             INVALID_ARGUMENT: Table not found: AdbcNoSuchIngestTable)",
+        ),
+        (
+            "AdbcBind",
+            "NoSuchColumn",
+            Status::AlreadyExists,
+            "bulk ingest append into table \"AdbcBind\" failed: the bound data is incompatible \
+             with the existing table's schema (Spanner error: INVALID_ARGUMENT: Name NoSuchColumn \
+             not found inside target)",
+        ),
     ];
-    for (table, column, status) in cases {
+    for (table, column, status, message) in cases {
         let error = ingest(connection, table, "append", int_batch(column, &[1])).unwrap_err();
-        assert_eq!(error.status, status, "{table}: {error}");
+        assert_eq!((error.status, error.message.as_str()), (status, message));
     }
     assert_eq!(count_rows(connection, "AdbcBind"), 2);
 
     // A manual ingest buffers its inserts, so it checks the table before buffering.
     set_autocommit(connection, false);
-    for (table, column, status) in cases {
+    for (table, column, status, message) in cases {
         let error = ingest(connection, table, "append", int_batch(column, &[1])).unwrap_err();
-        assert_eq!(error.status, status, "{table}: {error}");
+        assert_eq!((error.status, error.message.as_str()), (status, message));
     }
     // Column names match case-insensitively.
     let rows = RecordBatch::try_from_iter([
