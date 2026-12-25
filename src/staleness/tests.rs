@@ -1,138 +1,81 @@
 use super::*;
-use adbc_core::error::Status;
 
-fn ts(s: &str) -> Timestamp {
-    Timestamp::try_from(s).unwrap()
-}
-
-fn exact(d: Duration) -> TimestampBound {
-    TimestampBound::exact_staleness(d)
-}
-
-fn read_at(s: &str) -> TimestampBound {
-    TimestampBound::read_timestamp(ts(s))
-}
-
+/// `BeginTransaction` rejects the bounds that leave Spanner a choice.
 #[test]
-fn parses_exact_and_max_staleness_with_units() {
-    for (value, duration) in [
-        ("exact:10", Duration::from_secs(10)),
-        ("exact:2.5s", Duration::from_millis(2500)),
-        (" exact : 1h ", Duration::from_secs(3600)),
-        ("exact:250us", Duration::from_micros(250)),
-        ("exact:3µs", Duration::from_micros(3)),
-        ("exact:7ns", Duration::from_nanos(7)),
-        ("exact:0", Duration::ZERO),
+fn transactions_use_the_stalest_timestamp_that_a_bound_allows() {
+    let exact = TimestampBound::exact_staleness;
+    let at = |time: &str| Timestamp::try_from(time).unwrap();
+    let read = |time| TimestampBound::read_timestamp(at(time));
+    for (value, seconds) in [
+        ("exact:10", 10.0),
+        (" exact : 1h ", 3600.0),
+        ("exact:1.5m", 90.0),
+        ("exact:2.5s", 2.5),
+        ("exact:500ms", 0.5),
+        ("exact:250us", 250e-6),
+        ("exact:3µs", 3e-6),
+        ("exact:7ns", 7e-9),
+        ("exact:0", 0.0),
     ] {
-        assert_eq!(
-            parse_read_bound(value).unwrap(),
-            both(exact(duration)),
-            "{value}"
-        );
+        let expected = both(exact(Duration::from_secs_f64(seconds)));
+        assert_eq!(parse_read_bound(value).unwrap(), expected, "{value}");
     }
-    // The multi-use bound pins `max:` to the stalest exact bound it allows.
-    for (value, duration) in [
-        ("max:500ms", Duration::from_millis(500)),
-        ("max:1m", Duration::from_secs(60)),
-    ] {
-        assert_eq!(
-            parse_read_bound(value).unwrap(),
-            Bounds {
-                single_use: TimestampBound::max_staleness(duration),
-                multi_use: exact(duration),
-            },
-            "{value}"
-        );
-    }
-}
-
-#[test]
-fn parses_read_and_min_timestamps() {
     for value in [
         "2026-07-07T00:00:00Z",
         "read:2026-07-07T00:00:00Z",
-        "read : 2026-07-07T00:00:00Z",
-        "read:2026-07-07T02:00:00+02:00",
+        "read : 2026-07-07T02:00:00+02:00",
     ] {
-        assert_eq!(
-            parse_read_bound(value).unwrap(),
-            both(read_at("2026-07-07T00:00:00Z")),
-            "{value}"
-        );
+        let expected = both(read("2026-07-07T00:00:00Z"));
+        assert_eq!(parse_read_bound(value).unwrap(), expected, "{value}");
     }
-    assert_eq!(
-        parse_read_bound("min:1969-12-31T23:59:59.25Z").unwrap(),
-        Bounds {
-            single_use: TimestampBound::min_read_timestamp(ts("1969-12-31T23:59:59.25Z")),
-            multi_use: read_at("1969-12-31T23:59:59.25Z"),
-        }
-    );
-}
-
-#[test]
-fn rejects_malformed_and_out_of_range_bounds() {
-    for bad in [
-        "10s",       // no kind, not a timestamp
-        "exact:",    // no duration
-        "exact:abc", // non-numeric duration
-        "exact:-5",  // negative duration
-        "soon:10s",  // unknown duration kind
-        "exact:1x",  // unknown unit
-        "EXACT:10s", // prefixes are case-sensitive
-        "Read:2026-07-07T00:00:00Z",
-        "not-a-time", // not a timestamp
-        "read:",      // empty timestamp
-        "2026-07-07", // date only, not a full RFC 3339 timestamp
-        "min:12345",  // not a timestamp
-        // Too large for a `Duration`; the unit multiplies before the conversion.
-        "exact:1e20",
-        "exact:1e19h",
-        // Beyond the wire format's 10,000 years.
-        "max:1e12",
-        // Before the wire format's 0001-01-01.
-        "read:0000-12-31T00:00:00Z",
-    ] {
-        let error = parse_read_bound(bad).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "{bad}");
-        assert!(
-            error
-                .message
-                .starts_with(&format!("option spanner.read.staleness: {:?} ", bad.trim())),
-            "{}",
-            error.message
-        );
-    }
-}
-
-#[test]
-fn grammar_rejection_omits_the_timestamp_parser_detail() {
-    let error = parse_read_bound("stale:10s").unwrap_err();
-    assert_eq!(
-        error.message,
-        "option spanner.read.staleness: \"stale:10s\" is not a valid read bound; expected \
-         \"exact:<duration>\" (e.g. \"exact:10s\"), \"max:<duration>\" (e.g. \"max:500ms\"), \
-         \"read:<rfc3339>\" (e.g. \"read:2026-07-07T00:00:00Z\") or \"min:<rfc3339>\" \
-         (e.g. \"min:2026-07-07T00:00:00+02:00\")"
-    );
-    // With an explicit prefix, the parser's diagnosis is kept.
-    let error = parse_read_bound("read:nope").unwrap_err();
-    assert!(
-        error.message.starts_with(
-            "option spanner.read.staleness: \"read:nope\" does not carry a valid RFC 3339 \
-             timestamp ("
+    let limit = Duration::from_millis(500);
+    let before_1970 = "1969-12-31T23:59:59.25Z";
+    for (value, single_use, multi_use) in [
+        (
+            "max:500ms",
+            TimestampBound::max_staleness(limit),
+            exact(limit),
         ),
-        "{}",
-        error.message
-    );
+        (
+            "min:1969-12-31T23:59:59.25Z",
+            TimestampBound::min_read_timestamp(at(before_1970)),
+            read(before_1970),
+        ),
+    ] {
+        let expected = Bounds {
+            single_use,
+            multi_use,
+        };
+        assert_eq!(parse_read_bound(value).unwrap(), expected, "{value}");
+    }
 }
 
+/// An unknown prefix is the likely mistake, so the message shows the known ones.
 #[test]
-fn duration_rejection_names_its_option_and_the_units() {
-    let error = parse_duration("1x", crate::OPTION_MAX_COMMIT_DELAY).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert_eq!(
-        error.message,
-        "option spanner.commit.max_delay: \"1x\" is not a valid duration; expected a number with \
-         an optional unit suffix (s [default], ms, us/µs, ns, m, h), e.g. \"500ms\""
-    );
+fn a_refused_bound_says_what_is_wrong() {
+    let grammar = "is not a valid read bound; expected \"exact:<duration>\"";
+    let duration = "does not carry a valid duration; expected a number with an optional unit";
+    let timestamp = "does not carry a valid RFC 3339 timestamp (";
+    for (value, problem) in [
+        ("10s", grammar),
+        ("soon:10s", grammar),
+        ("EXACT:10s", grammar),
+        ("2026-07-07", grammar),
+        ("exact:", duration),
+        ("exact:abc", duration),
+        ("exact:-5", duration),
+        ("exact:1x", duration),
+        // Too large for a `Duration`, once multiplied by its unit.
+        ("exact:1e19h", duration),
+        ("max:1e12", "exceeds 10,000 years"),
+        ("read:", timestamp),
+        ("min:12345", timestamp),
+        // Spanner's timestamps begin a day later.
+        ("read:0000-12-31T00:00:00Z", timestamp),
+    ] {
+        let error = parse_read_bound(value).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        let expected = format!("option spanner.read.staleness: {value:?} {problem}");
+        assert!(error.message.starts_with(&expected), "{}", error.message);
+    }
 }

@@ -167,6 +167,3 @@ pub(crate) fn parse_max_commit_delay(value: &str) -> Result<Duration> {
     }
     Ok(duration)
 }
-
-#[cfg(test)]
-mod tests;

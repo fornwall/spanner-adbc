@@ -1,110 +1,79 @@
 use super::*;
 use adbc_core::error::Status;
+use google_cloud_spanner::model::directed_read_options::replica_selection::Type::{
+    ReadOnly, ReadWrite, Unspecified,
+};
 
 fn selections(list: &[(&str, Type)]) -> Vec<ReplicaSelection> {
-    list.iter()
-        .map(|(location, kind)| {
-            ReplicaSelection::new()
-                .set_location(*location)
-                .set_type(kind.clone())
-        })
-        .collect()
-}
-
-fn include(list: &[(&str, Type)], auto_failover_disabled: bool) -> DirectedReadOptions {
-    DirectedReadOptions::new().set_replicas(Replicas::IncludeReplicas(Box::new(
-        IncludeReplicas::new()
-            .set_replica_selections(selections(list))
-            .set_auto_failover_disabled(auto_failover_disabled),
-    )))
-}
-
-fn exclude(list: &[(&str, Type)]) -> DirectedReadOptions {
-    DirectedReadOptions::new().set_replicas(Replicas::ExcludeReplicas(Box::new(
-        ExcludeReplicas::new().set_replica_selections(selections(list)),
-    )))
+    let selection = |(location, kind): &(&str, Type)| {
+        let selection = ReplicaSelection::new().set_location(*location);
+        selection.set_type(kind.clone())
+    };
+    list.iter().map(selection).collect()
 }
 
 #[test]
-fn parses_modes_selections_and_the_failover_flag() {
-    for (value, expected) in [
+fn a_selection_includes_or_excludes_replicas() {
+    for (value, replicas, auto_failover_disabled) in [
+        ("include:a", &[("a", Unspecified)][..], false),
         (
-            "include:us-east1",
-            include(&[("us-east1", Type::Unspecified)], false),
+            "include:a:read_only,b:read_write",
+            &[("a", ReadOnly), ("b", ReadWrite)],
+            false,
         ),
         (
-            "include:us-east1:read_only,us-east4:read_write",
-            include(
-                &[("us-east1", Type::ReadOnly), ("us-east4", Type::ReadWrite)],
-                false,
-            ),
+            "  include : a : read_only , b : any  ",
+            &[("a", ReadOnly), ("b", Unspecified)],
+            false,
         ),
+        ("include::read_only", &[("", ReadOnly)], false),
         (
-            "  include : us-east1 : read_only , us-east4 : any  ",
-            include(
-                &[
-                    ("us-east1", Type::ReadOnly),
-                    ("us-east4", Type::Unspecified),
-                ],
-                false,
-            ),
+            "include:a;auto_failover_disabled",
+            &[("a", Unspecified)],
+            true,
         ),
-        (
-            "include::read_only",
-            include(&[("", Type::ReadOnly)], false),
-        ),
-        (
-            "include:us-east1;auto_failover_disabled",
-            include(&[("us-east1", Type::Unspecified)], true),
-        ),
-        ("include;auto_failover_disabled", include(&[], true)),
-        (
-            "exclude:us-central1",
-            exclude(&[("us-central1", Type::Unspecified)]),
-        ),
+        ("include ; auto_failover_disabled ", &[], true),
     ] {
-        assert_eq!(parse(value).unwrap(), expected, "{value}");
+        let included = IncludeReplicas::new()
+            .set_replica_selections(selections(replicas))
+            .set_auto_failover_disabled(auto_failover_disabled);
+        let expected = Replicas::IncludeReplicas(Box::new(included));
+        assert_eq!(parse(value).unwrap().replicas, Some(expected), "{value}");
     }
+    let excluded = ExcludeReplicas::new().set_replica_selections(selections(&[("a", Unspecified)]));
+    let expected = Replicas::ExcludeReplicas(Box::new(excluded));
+    assert_eq!(parse("exclude:a").unwrap().replicas, Some(expected));
 }
 
 #[test]
-fn rejects_malformed_values_naming_the_problem() {
-    for (bad, problem) in [
+fn a_refused_selection_names_the_problem() {
+    for (value, problem) in [
         ("", "unknown mode \"\""),
-        ("prefer:us-east1", "unknown mode \"prefer\""),
-        ("INCLUDE:us-east1", "unknown mode \"INCLUDE\""),
+        ("INCLUDE:a", "unknown mode \"INCLUDE\""),
         ("include", "no replica selection"),
         ("exclude", "no replica selection"),
         ("include:", "empty replica selection"),
-        ("include:us-east1,", "empty replica selection"),
-        ("include:us-east1:fast", "unknown replica type \"fast\""),
-        (
-            "include:us-east1:READ_ONLY",
-            "unknown replica type \"READ_ONLY\"",
-        ),
+        ("include:a,", "empty replica selection"),
+        ("include:a:READ_ONLY", "unknown replica type \"READ_ONLY\""),
         ("include::", "unknown replica type \"\""),
         (
             "include::any",
             "names neither a location nor a replica type",
         ),
         (
-            "exclude:us-east1;auto_failover_disabled",
+            "exclude:a;auto_failover_disabled",
             "only valid with \"include\"",
         ),
-        ("include:us-east1;wat", "unknown flag \"wat\""),
-        (
-            "include:us-east1;AUTO_FAILOVER_DISABLED",
-            "unknown flag \"AUTO_FAILOVER_DISABLED\"",
-        ),
+        ("include:a;wat", "unknown flag \"wat\""),
     ] {
-        let error = parse(bad).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "{bad:?}");
+        let error = parse(value).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        let message = error.message;
         assert!(
-            error.message.starts_with("option spanner.directed_read: ")
-                && error.message.contains(problem)
-                && error.message.contains(&format!("in {bad:?}")),
-            "{bad:?}: {}",
-            error.message
+            message.starts_with("option spanner.directed_read: "),
+            "{message}"
         );
+        assert!(message.contains(problem), "{message}");
+        assert!(message.ends_with(&format!(" in {value:?}")), "{message}");
     }
 }

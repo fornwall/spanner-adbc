@@ -538,6 +538,9 @@ fn read_options_reach_queries() {
 
     let server = serve(Script::default());
     let mut connection = server.connect();
+    fetch(&mut prepare(&mut connection, SELECT));
+    // Empty options are not the same as none.
+    assert_eq!(server.queries.one().query_options, None);
     configure(
         &mut connection,
         &[

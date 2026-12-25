@@ -92,6 +92,3 @@ pub(crate) async fn with_timeout<T>(
         )),
     }
 }
-
-#[cfg(test)]
-mod tests;

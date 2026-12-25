@@ -1,92 +1,153 @@
 use super::*;
+use crate::*;
 use adbc_core::error::Status;
+use adbc_core::options::OptionValue::{Bytes, Double, Int};
 
 fn s(v: &str) -> OptionValue {
     OptionValue::String(v.to_string())
 }
 
+/// What each option stores for the values it accepts. Refusing one keeps the stored value.
 #[test]
-fn bool_option_accepts_exact_true_false_only() {
-    assert!(bool_option(s("true"), "o").unwrap());
-    assert!(!bool_option(s("false"), "o").unwrap());
-    for (value, shown) in [
-        (s("TRUE"), "\"TRUE\""),
-        (s("1"), "\"1\""),
-        (s(""), "\"\""),
-        (OptionValue::Int(1), "the integer 1"),
-        (OptionValue::Double(0.0), "the double 0"),
-    ] {
-        let error = bool_option(value, "o").unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments);
+fn shared_options_accept_only_values_with_a_meaning() {
+    let positive = || {
+        vec![
+            s("0"),
+            Int(-3),
+            Double(-1.0),
+            s("abc"),
+            s("1s"),
+            s("inf"),
+            Double(f64::NAN),
+        ]
+    };
+    let too_long = || vec![Double(1e20)];
+    let seconds = || vec![(s(" 2.5 "), "2.5"), (Int(30), "30"), (Double(0.05), "0.05")];
+    let durations = [
+        OPTION_RETRY_MAX_ELAPSED_SECONDS,
+        OPTION_RETRY_BACKOFF_INITIAL_SECONDS,
+        OPTION_RETRY_BACKOFF_MAX_SECONDS,
+    ];
+    let mut table = vec![
+        (
+            OPTION_COMMIT_STATS,
+            vec![
+                (s(" "), "false"),
+                (s("false"), "false"),
+                (s("true"), "true"),
+            ],
+            vec![s("TRUE"), s("1"), Int(1), Double(0.0)],
+        ),
+        (
+            OPTION_REQUEST_PRIORITY,
+            vec![
+                (s("low"), "low"),
+                (s("medium"), "medium"),
+                (s("high"), "high"),
+            ],
+            vec![s("urgent"), s("HIGH"), Int(1)],
+        ),
+        (
+            OPTION_MAX_COMMIT_DELAY,
+            vec![(s("0"), "0"), (s("500ms"), "500ms")],
+            vec![s("501ms"), s("0.6s"), s("-1ms"), s("1x")],
+        ),
+        (
+            OPTION_RPC_TIMEOUT_QUERY,
+            vec![(s(" 0 "), "0"), (Int(0), "0"), (Double(1.5), "1.5")],
+            [vec![s("-1"), s("soon"), s("inf"), s("NaN")], too_long()].concat(),
+        ),
+        (
+            OPTION_RETRY_MAX_ATTEMPTS,
+            vec![(s(" 1 "), "1"), (Int(5), "5"), (Double(2.0), "2")],
+            [positive(), vec![Double(2.5), Double(1e300), Int(1 << 32)]].concat(),
+        ),
+        (
+            OPTION_RETRY_BACKOFF_MULTIPLIER,
+            [seconds(), vec![(Double(1e20), "100000000000000000000")]].concat(),
+            positive(),
+        ),
+    ];
+    let retry = |key| (key, seconds(), [positive(), too_long()].concat());
+    table.extend(durations.map(retry));
+    for (key, accepted, refused) in table {
+        let mut config = SharedConfig::default();
+        let mut last = "";
+        for (value, stored) in accepted {
+            config.set_option(key, value).unwrap();
+            assert_eq!(config.option_string(key).unwrap(), stored, "{key}");
+            last = stored;
+        }
+        for value in refused {
+            let error = config.set_option(key, value.clone()).unwrap_err();
+            assert_eq!(error.status, Status::InvalidArguments, "{key} {value:?}");
+            assert_eq!(config.option_string(key).unwrap(), last, "{key} {value:?}");
+        }
+    }
+}
+
+#[test]
+fn a_refusal_names_the_option_and_the_value() {
+    let seconds = |range| move |value| f64_option(value, "o", range).map(drop);
+    type Parse = Box<dyn Fn(OptionValue) -> Result<()>>;
+    let cases: [(Parse, OptionValue, &str); 6] = [
+        (
+            Box::new(|value| bool_option(value, "o").map(drop)),
+            s("1"),
+            "option o expects the string \"true\" or \"false\", got \"1\"",
+        ),
+        (
+            Box::new(|value| string_option(value, "o").map(drop)),
+            Bytes(vec![1]),
+            "option o expects a string, got a bytes value",
+        ),
+        (
+            Box::new(|value| positive_usize(value, "o").map(drop)),
+            Int(0),
+            "option o expects a positive integer, got the integer 0",
+        ),
+        (
+            Box::new(seconds(F64Range::PositiveSeconds)),
+            Double(0.0),
+            "option o expects a finite, strictly positive number of seconds, got the double 0",
+        ),
+        (
+            Box::new(seconds(F64Range::NonNegativeSeconds)),
+            s("soon"),
+            "option o expects a finite, non-negative number of seconds, got \"soon\"",
+        ),
+        (
+            Box::new(seconds(F64Range::PositiveFactor)),
+            s("x"),
+            "option o expects a finite, strictly positive number, got \"x\"",
+        ),
+    ];
+    for (parse, value, message) in cases {
+        let error = parse(value).unwrap_err();
         assert_eq!(
-            error.message,
-            format!("option o expects the string \"true\" or \"false\", got {shown}")
+            (error.status, &*error.message),
+            (Status::InvalidArguments, message)
         );
     }
-    assert!(!bool_option_unsettable(s(" "), "o").unwrap());
+    assert_eq!(positive_usize(Int(5), "o").unwrap(), 5);
 }
 
-#[test]
-fn numeric_parsers_name_the_option_and_echo_the_value() {
-    let error = f64_option(s("soon"), "o", F64Range::NonNegativeSeconds).unwrap_err();
-    assert_eq!(
-        error.message,
-        "option o expects a finite, non-negative number of seconds, got \"soon\""
-    );
-    for bad in [s("-1"), s("inf"), s("NaN"), OptionValue::Double(1e20)] {
-        assert!(f64_option(bad, "o", F64Range::NonNegativeSeconds).is_err());
-    }
-    // Only the seconds ranges must fit in a `Duration`.
-    assert_eq!(
-        f64_option(OptionValue::Double(1e20), "o", F64Range::PositiveFactor).unwrap(),
-        Some(1e20)
-    );
-    assert_eq!(
-        f64_option(s(" 0 "), "o", F64Range::NonNegativeSeconds).unwrap(),
-        Some(0.0)
-    );
-    assert!(f64_option(s("0"), "o", F64Range::PositiveSeconds).is_err());
-    assert_eq!(
-        f64_option(s(""), "o", F64Range::PositiveSeconds).unwrap(),
-        None
-    );
-
-    assert_eq!(positive_usize(OptionValue::Int(5), "o").unwrap(), 5);
-    let error = positive_usize(OptionValue::Int(0), "o").unwrap_err();
-    assert_eq!(
-        error.message,
-        "option o expects a positive integer, got the integer 0"
-    );
-}
-
+/// `NotFound` would mean that the option is unset.
 #[test]
 fn typed_getters_parse_the_stored_string() {
     assert_eq!(
         parse_stored::<i64>(Ok("-5".into()), "o", "an integer").unwrap(),
         -5
     );
-    assert_eq!(
-        parse_stored::<f64>(Ok("1.5".into()), "o", "a number").unwrap(),
-        1.5
-    );
-    // NotFound would mean the option is unset.
     let error = parse_stored::<i64>(Ok("1.5".into()), "o", "an integer").unwrap_err();
     assert_eq!(error.status, Status::InvalidArguments);
     assert_eq!(error.message, "option o value \"1.5\" is not an integer");
-    let error = parse_stored::<f64>(Ok("true".into()), "o", "a number").unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-}
-
-#[test]
-fn typed_getters_propagate_the_string_lookup_error_unchanged() {
-    let unset = || crate::error::option_not_set("o");
-    let expected = unset().message;
-    let error = parse_stored::<i64>(Err(unset()), "o", "an integer").unwrap_err();
-    assert_eq!(error.status, Status::NotFound);
-    assert_eq!(error.message, expected);
-    let error = parse_stored::<f64>(Err(unset()), "o", "a number").unwrap_err();
-    assert_eq!(error.status, Status::NotFound);
-    assert_eq!(error.message, expected);
+    let unset = crate::error::option_not_set("o");
+    let error = parse_stored::<f64>(Err(unset.clone()), "o", "a number").unwrap_err();
+    assert_eq!(
+        (error.status, error.message),
+        (Status::NotFound, unset.message)
+    );
 }
 
 /// The keys of the `OPTION_*` constants in `lib.rs`.
@@ -105,7 +166,6 @@ fn driver_keys() -> impl Iterator<Item = &'static str> {
 /// on to new statements, and returns to its default on `""`.
 #[test]
 fn shared_options_round_trip_inherit_and_reset() {
-    use crate::*;
     use std::collections::BTreeSet;
 
     // Each key with an accepted value and its stored form.

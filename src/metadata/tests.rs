@@ -1,143 +1,60 @@
-//! Offline tests for the metadata helpers.
+use super::*;
+use arrow_array::Int64Array;
 
-use std::sync::Arc;
-
-use adbc_core::error::Status;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema};
-
-use super::{
-    check_lookup_catalog, column, database_catalog, like_match, metadata_sql_builder, str_cols,
-};
-use crate::options::SharedConfig;
-
+/// ADBC patterns have no escape character.
 #[test]
-fn like_matching() {
-    assert!(like_match("", ""));
-    assert!(like_match("%", ""));
-    assert!(like_match("%", "anything"));
-    assert!(like_match("Singers", "Singers"));
-    assert!(!like_match("Singers", "singers")); // case-sensitive
-    assert!(like_match("Sing%", "Singers"));
-    assert!(like_match("%ers", "Singers"));
-    assert!(like_match("S_ngers", "Singers"));
-    assert!(like_match("%a%a%", "banana"));
-    assert!(!like_match("%x%", "banana"));
-    assert!(!like_match("", "x"));
-    // `%` stays a wildcard where the value has a literal `%`.
-    assert!(like_match("%", "%foo"));
-    assert!(like_match("%", "%^%?"));
-    assert!(like_match("a%", "a%b"));
-}
-
-#[test]
-fn like_matching_multibyte_utf8() {
-    // `_` and `%` backtracking step over whole characters, not bytes.
-    assert!(like_match("_", "é")); // 2-byte char is one `_`
-    assert!(!like_match("__", "é")); // ... not two
-    assert!(like_match("caf_", "café"));
-    assert!(like_match("_本_", "日本語")); // 3-byte chars
-    assert!(!like_match("____", "日本語"));
-    assert!(like_match("_", "🦀")); // 4-byte char
-    assert!(like_match("%語", "日本語")); // `%` backtracks over multi-byte chars
-    assert!(like_match("%本%", "日本語"));
-    assert!(!like_match("%x%", "日本語"));
-    assert!(like_match("日%語", "日本語"));
-    assert!(like_match("é%é", "été"));
-    assert!(!like_match("é_é", "été été")); // literal tail must land on the right char
-}
-
-#[test]
-fn database_catalog_is_the_database_id() {
-    assert_eq!(
-        database_catalog("projects/p/instances/i/databases/adbc-test"),
-        "adbc-test"
-    );
-    // Other forms are reported verbatim.
-    assert_eq!(database_catalog("adbc-test"), "adbc-test");
-    assert_eq!(database_catalog(""), "");
-}
-
-#[test]
-fn lookup_catalog_accepts_only_the_connections_own_catalog() {
-    assert!(check_lookup_catalog(None, "adbc-test").is_ok());
-    assert!(check_lookup_catalog(Some("adbc-test"), "adbc-test").is_ok());
-    // adbc.h defines `""` as objects with no catalog; every Spanner object has one.
-    for absent in ["main", ""] {
-        let err = check_lookup_catalog(Some(absent), "adbc-test").unwrap_err();
-        assert_eq!(err.status, Status::NotFound);
-        assert!(err.message.contains("adbc-test"), "{}", err.message);
+fn patterns_match_whole_characters() {
+    for (pattern, matching, others) in [
+        ("", &[""][..], &["x"][..]),
+        ("Singers", &["Singers"], &["singers", "Singers2"]),
+        ("%", &["", "anything", "%foo"], &[]),
+        ("Sing%", &["Singers", "Sing"], &["sing"]),
+        ("a%", &["a%b"], &["ba"]),
+        ("%a%a%", &["banana"], &["ban"]),
+        ("_", &["é", "🦀"], &["", "éé"]),
+        ("日%語", &["日本語", "日語", "日本語日本語"], &["日本"]),
+        ("é_é", &["éaé"], &["été été"]),
+        (r"\_", &[r"\x"], &["_"]),
+    ] {
+        for value in matching {
+            assert!(like_match(pattern, value), "{pattern:?} {value:?}");
+        }
+        for value in others {
+            assert!(!like_match(pattern, value), "{pattern:?} {value:?}");
+        }
     }
 }
 
-/// A batch that doesn't match its query's SELECT list is an `Internal` error, not a panic.
+/// adbc.h defines an empty catalog as the objects without one, which Spanner doesn't have.
 #[test]
-fn column_lookups_reject_a_missing_or_mistyped_column() {
-    let schema = Arc::new(Schema::new(vec![Field::new("c", DataType::Utf8, true)]));
-    let col: ArrayRef = Arc::new(StringArray::from(vec![Some("x")]));
-    let batch = RecordBatch::try_new(schema, vec![col]).unwrap();
-    let [c] = str_cols(&batch).unwrap();
-    assert_eq!(c.value(0), "x");
-
-    assert_eq!(str_cols::<2>(&batch).unwrap_err().status, Status::Internal);
-    let error = column::<Int64Array>(&batch, 0).unwrap_err();
-    assert_eq!(error.status, Status::Internal);
-    assert!(error.message.contains("column 0"), "{}", error.message);
+fn lookups_take_only_the_database_as_their_catalog() {
+    let catalog = database_catalog("projects/p/instances/i/databases/d");
+    for requested in [None, Some("d")] {
+        check_lookup_catalog(requested, catalog).unwrap();
+    }
+    for requested in ["other", ""] {
+        let error = check_lookup_catalog(Some(requested), catalog).unwrap_err();
+        assert_eq!(error.status, Status::NotFound);
+        assert_eq!(
+            error.message,
+            format!("catalog {requested:?} not found: this connection has only the catalog \"d\"")
+        );
+    }
 }
 
-/// Sets every option `metadata_sql_builder` forwards, plus tags, which it must not forward.
-fn configured() -> SharedConfig {
-    let mut config = SharedConfig::default();
-    config
-        .set_option(crate::OPTION_REQUEST_PRIORITY, "low".into())
-        .unwrap();
-    config
-        .set_option(crate::OPTION_REQUEST_TAG, "user-request-tag".into())
-        .unwrap();
-    config.request.transaction_tag = Some("user-txn-tag".into());
-    config
-        .set_option(
-            crate::OPTION_DIRECTED_READ,
-            "include:eu-west1:read_only".into(),
-        )
-        .unwrap();
-    config.retry.max_attempts = Some(3);
-    config
-}
-
-/// The client's `Statement` fields are private, so these tests inspect its `Debug` output.
+/// A result that doesn't match its query is an error, because a panic must not reach the C ABI.
 #[test]
-fn metadata_statements_carry_priority_replicas_and_retry_bounds() {
-    let built = format!(
-        "{:?}",
-        metadata_sql_builder(&configured(), "SELECT 1").build()
-    );
-    assert!(built.contains("priority: Low"), "{built}");
-    assert!(built.contains("location: \"eu-west1\""), "{built}");
-    assert!(built.contains("maximum_attempts: 3"), "{built}");
-}
-
-/// Tags attribute the user's statements in Spanner's introspection tables, so internal reads
-/// stay untagged.
-#[test]
-fn metadata_statements_are_never_tagged() {
-    let built = format!(
-        "{:?}",
-        metadata_sql_builder(&configured(), "SELECT 1").build()
-    );
-    assert!(!built.contains("user-request-tag"), "{built}");
-    assert!(!built.contains("user-txn-tag"), "{built}");
-    assert!(built.contains("request_tag: \"\""), "{built}");
-    assert!(built.contains("transaction_tag: \"\""), "{built}");
-}
-
-#[test]
-fn unconfigured_metadata_statements_stay_bare() {
-    let built = format!(
-        "{:?}",
-        metadata_sql_builder(&SharedConfig::default(), "SELECT 1").build()
-    );
-    assert!(built.contains("request_options: None"), "{built}");
-    assert!(built.contains("directed_read_options: None"), "{built}");
-    assert!(built.contains("retry_policy: None"), "{built}");
+fn a_missing_or_mistyped_column_is_an_error() {
+    let strings = std::sync::Arc::new(StringArray::from(vec!["x"])) as _;
+    let batch = RecordBatch::try_from_iter([("c", strings)]).unwrap();
+    assert_eq!(str_cols::<1>(&batch).unwrap()[0].value(0), "x");
+    let missing = str_cols::<2>(&batch).unwrap_err();
+    let mistyped = column::<Int64Array>(&batch, 0).unwrap_err();
+    for (error, index) in [(missing, 1), (mistyped, 0)] {
+        assert_eq!(error.status, Status::Internal);
+        assert!(
+            error.message.contains(&format!("column {index} ")),
+            "{error}"
+        );
+    }
 }

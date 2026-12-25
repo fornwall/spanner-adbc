@@ -30,6 +30,3 @@ impl QueryOptionsConfig {
         builder.set_query_options(options)
     }
 }
-
-#[cfg(test)]
-mod tests;
