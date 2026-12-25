@@ -47,7 +47,7 @@ const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// driver for the lifetime of the application.
 #[derive(Debug)]
 pub struct SpannerDriver {
-    runtime: SharedRuntime,
+    pub(crate) runtime: SharedRuntime,
 }
 
 impl SpannerDriver {
@@ -58,8 +58,8 @@ impl SpannerDriver {
         })
     }
 
-    /// The runtime for a new database. A forked child, such as a Python multiprocessing worker,
-    /// gets a new one, since the parent's runtime threads do not exist there.
+    /// The runtime for a new database. A forked child gets a new one, since the parent's runtime
+    /// threads do not exist there.
     fn database_runtime(&mut self) -> Result<SharedRuntime> {
         if self.runtime.forked() {
             self.runtime = new_runtime()?;
@@ -72,7 +72,7 @@ impl Default for SpannerDriver {
     /// Create a driver with a fresh runtime.
     ///
     /// Panics if the Tokio runtime cannot be created. Prefer [`SpannerDriver::try_new`] to
-    /// handle initialization errors; the C ABI uses that fallible constructor too.
+    /// handle initialization errors.
     fn default() -> Self {
         Self::try_new().expect("failed to initialize the Spanner ADBC driver Tokio runtime")
     }

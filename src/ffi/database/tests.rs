@@ -1,4 +1,6 @@
 use std::ffi::CString;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use super::*;
@@ -291,6 +293,54 @@ fn connections_waiting_for_a_failed_connect_fail_with_it() {
     connect();
     assert!(start.elapsed() >= timeout, "a later call must try again");
     assert_eq!(release(&mut database), ADBC_STATUS_OK);
+}
+
+#[test]
+fn a_panic_while_creating_a_database_does_not_stop_later_ones() {
+    let panicked = std::panic::catch_unwind(|| {
+        let _driver = shared_driver().unwrap();
+        panic!("while creating a database");
+    });
+    assert!(panicked.is_err());
+    assert_eq!(release(&mut initialized()), ADBC_STATUS_OK);
+}
+
+/// docs/adbc.md tells callers to create a new database in a forked child. That hung if another
+/// thread of the parent was creating one at the fork.
+#[cfg(unix)]
+#[test]
+fn a_forked_child_creates_databases_on_one_new_runtime() {
+    let done = AtomicBool::new(false);
+    let failure = std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    release(&mut initialized());
+                }
+            });
+        }
+        let inherited = shared_driver().unwrap().runtime;
+        let failure = (0..10)
+            .map(|_| unsafe {
+                let child = libc::fork();
+                if child == 0 {
+                    // Ends a child that hangs.
+                    libc::alarm(60);
+                    let created = release(&mut initialized()) == ADBC_STATUS_OK;
+                    let [first, second] = [(); 2].map(|()| shared_driver().unwrap().runtime);
+                    let shared = Arc::ptr_eq(&first, &second);
+                    let new = !Arc::ptr_eq(&first, &inherited);
+                    libc::_exit(if created && shared && new { 0 } else { 1 });
+                }
+                let mut status = -1;
+                libc::waitpid(child, &raw mut status, 0);
+                status
+            })
+            .find(|status| *status != 0);
+        done.store(true, Ordering::Relaxed);
+        failure
+    });
+    assert_eq!(failure, None);
 }
 
 #[test]

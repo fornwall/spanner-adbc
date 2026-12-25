@@ -1,16 +1,16 @@
 //! `AdbcDatabase*` entry points.
 
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicPtr, Ordering};
 
 use adbc_core::Driver;
-use adbc_core::error::{Result, Status};
+use adbc_core::error::Result;
 use adbc_core::options::OptionDatabase;
 
 use super::abi::{AdbcDatabase, AdbcError, AdbcStatusCode};
 use super::handle::{FfiHandle, Staged, with_state};
 use crate::driver::{SpannerDatabase, SpannerDriver};
-use crate::error::err;
+use crate::runtime::{SharedRuntime, new_runtime};
 
 pub(super) const KIND: &str = "database";
 
@@ -25,18 +25,33 @@ impl FfiHandle for AdbcDatabase {
     }
 }
 
-/// One driver, and so one Tokio runtime, shared by every database in the process. A failure to
-/// create it leaves the cell empty, so a later `Init` can retry.
-fn shared_driver() -> Result<&'static Mutex<SpannerDriver>> {
-    static DRIVER: OnceLock<Mutex<SpannerDriver>> = OnceLock::new();
+/// A driver on the one Tokio runtime that every database in the process shares.
+///
+/// A lock around the runtime could be held by another thread at a fork, and then the child could
+/// never create a database. It replaces the runtime it inherits, whose threads only exist in the
+/// parent.
+fn shared_driver() -> Result<SpannerDriver> {
+    static RUNTIME: AtomicPtr<SharedRuntime> = AtomicPtr::new(std::ptr::null_mut());
 
-    if let Some(driver) = DRIVER.get() {
-        return Ok(driver);
+    loop {
+        let current = RUNTIME.load(Ordering::Acquire);
+        // A runtime is never freed once it is in the static.
+        if let Some(runtime) = unsafe { current.as_ref() }
+            && !runtime.forked()
+        {
+            return Ok(SpannerDriver {
+                runtime: runtime.clone(),
+            });
+        }
+        let new = Box::into_raw(Box::new(new_runtime()?));
+        if RUNTIME
+            .compare_exchange(current, new, Ordering::Release, Ordering::Relaxed)
+            .is_err()
+        {
+            // Another thread was first.
+            drop(unsafe { Box::from_raw(new) });
+        }
     }
-    // Built outside `get_or_init` so errors can be returned. Racing first callers may build extra
-    // runtimes, which are dropped.
-    let driver = SpannerDriver::try_new()?;
-    Ok(DRIVER.get_or_init(|| Mutex::new(driver)))
 }
 
 /// # Safety
@@ -48,14 +63,7 @@ pub(super) unsafe extern "C" fn database_init(
     unsafe {
         with_state(database, error, |state| {
             let options = state.pending(KIND)?;
-            let driver = shared_driver()?;
-            let mut driver = driver.lock().map_err(|_| {
-                err(
-                    "the shared Spanner driver is unusable after an earlier panic",
-                    Status::Internal,
-                )
-            })?;
-            let database = driver.new_database_with_opts(options.to_vec())?;
+            let database = shared_driver()?.new_database_with_opts(options.to_vec())?;
             *state = State::Ready(database);
             Ok(())
         })
