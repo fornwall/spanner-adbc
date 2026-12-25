@@ -1,4 +1,4 @@
-# Keep aligned with rust-version in Cargo.toml. Fuzzing uses nightly.
+# Keep aligned with rust-version in Cargo.toml.
 [toolchain]
 channel = "1.101.0"
 components = ["rustfmt", "clippy"]

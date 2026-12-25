@@ -1,4 +1,4 @@
-# Fuzz targets share the root lockfile; default builds exclude the nightly-only harness.
+# Fuzz targets share the root lockfile; default builds exclude them.
 [workspace]
 members = ["fuzz"]
 default-members = ["."]

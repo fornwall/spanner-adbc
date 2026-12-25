@@ -13,7 +13,7 @@ without one. Set `ADBC_TEST_REQUIRE_TARGET=1`, as CI does, to make them fail ins
 | Scripts, workflows and pins | `python3 -m unittest discover -s scripts/tests` |
 | [ADBC C++ conformance](../adbc-validation/README.md) | `scripts/run-adbc-validation.sh` |
 | [Foundry types and features](../foundry-validation/README.md) | `scripts/run-foundry-validation.sh` |
-| [Fuzzing](#fuzzing) | `CARGO_PROFILE_RELEASE_LTO=false cargo +nightly fuzz run <target>` |
+| [Fuzzing](#fuzzing) | `RUSTC_BOOTSTRAP=1 CARGO_PROFILE_RELEASE_LTO=false cargo fuzz run <target>` |
 | Value conversion benchmark | `cargo bench --bench conversion` |
 
 Unit and mock server tests fail while `SPANNER_EMULATOR_HOST` is set, because the client then sends
@@ -93,8 +93,9 @@ IPs, as Linux can. It only covers TCP faults: gRPC errors, retry limits and time
 
 ## Fuzzing
 
-Fuzzing needs cargo-fuzz and a nightly toolchain. Turn LTO off as in the command above, or the
-release profile strips the coverage counters from the driver and the fuzzer runs blind.
+Fuzzing needs cargo-fuzz. In the command above, the first variable lets the pinned compiler accept
+the unstable flags cargo-fuzz passes. The second turns LTO off, which would strip the coverage
+counters from the driver and leave the fuzzer blind.
 
 A target is a harness in `fuzz/fuzz_targets/` with a `[[bin]]` entry in `fuzz/Cargo.toml`, which is
 where CI finds the targets to run. Its seeds are in `fuzz/seeds/`. The `fuzz` crate is part of the

@@ -1,46 +1,15 @@
-/// Keep fuzz harnesses, manifest entries and CI discovery in sync.
+/// cargo-fuzz only knows the targets in the manifest, so CI would never run a harness without one.
 #[test]
-fn every_fuzz_target_is_wired() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-
-    // Each `[[bin]]` is immediately followed by `name = "..."`, the shape that
-    // fuzz.yml's `discover` job parses.
-    let manifest = std::fs::read_to_string(root.join("fuzz/Cargo.toml")).unwrap();
-    let mut lines = manifest.lines();
-    let mut declared = std::collections::BTreeSet::new();
-    while let Some(line) = lines.next() {
-        if line.trim() != "[[bin]]" {
-            continue;
-        }
-        let name = lines
-            .next()
-            .expect("a [[bin]] section is followed by its name")
-            .trim()
-            .strip_prefix("name = \"")
-            .and_then(|rest| rest.strip_suffix('"'))
-            .expect("a [[bin]] section starts with `name = \"...\"`");
-        declared.insert(name.to_string());
+fn every_fuzz_harness_is_declared() {
+    let fuzz = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fuzz");
+    let manifest = std::fs::read_to_string(fuzz.join("Cargo.toml")).unwrap();
+    for entry in std::fs::read_dir(fuzz.join("fuzz_targets")).unwrap() {
+        let file = entry.unwrap().file_name().into_string().unwrap();
+        assert!(
+            manifest.contains(&format!("path = \"fuzz_targets/{file}\"")),
+            "fuzz/Cargo.toml needs a [[bin]] for {file}"
+        );
     }
-
-    let harnesses: std::collections::BTreeSet<String> =
-        std::fs::read_dir(root.join("fuzz/fuzz_targets"))
-            .expect("fuzz_targets directory exists")
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|ext| ext == "rs"))
-            .map(|path| path.file_stem().unwrap().to_str().unwrap().to_string())
-            .collect();
-    assert_eq!(
-        declared, harnesses,
-        "every fuzz_targets/<name>.rs needs a [[bin]] in fuzz/Cargo.toml and vice versa \
-         (cargo-fuzz only runs declared targets, and fuzz.yml's matrix derives from them)"
-    );
-
-    let workflow = std::fs::read_to_string(root.join(".github/workflows/fuzz.yml")).unwrap();
-    assert!(
-        workflow.contains("fromJson(needs.discover.outputs.targets)"),
-        "fuzz.yml must derive its matrix from fuzz/Cargo.toml via the `discover` job; a \
-         hardcoded target list silently skips new targets"
-    );
 }
 
 /// Run the partition oracle over the checked-in seed corpus, so a corpus/oracle mismatch
