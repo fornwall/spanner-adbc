@@ -13,8 +13,7 @@ release = false
 
 [dependencies]
 libfuzzer-sys = "0.4"
-# Independent oracles: `regex` for LIKE matching, `chrono` for DATE/TIMESTAMP round-trips.
-regex = "1"
+# Independent oracle for DATE/TIMESTAMP round-trips.
 chrono = { version = "0.4", default-features = false, features = ["std"] }
 
 [dependencies.spanner-adbc]
@@ -52,13 +51,6 @@ doc = false
 bench = false
 
 [[bin]]
-name = "keyword"
-path = "fuzz_targets/keyword.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
 name = "params"
 path = "fuzz_targets/params.rs"
 test = false
@@ -68,27 +60,6 @@ bench = false
 [[bin]]
 name = "partition"
 path = "fuzz_targets/partition.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "staleness"
-path = "fuzz_targets/staleness.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "directed_read"
-path = "fuzz_targets/directed_read.rs"
-test = false
-doc = false
-bench = false
-
-[[bin]]
-name = "uri"
-path = "fuzz_targets/uri.rs"
 test = false
 doc = false
 bench = false

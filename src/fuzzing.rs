@@ -1,9 +1,6 @@
 /// Split a `;`-separated SQL batch into statements, honoring quotes and comments.
-pub fn split_statements(sql: &str) -> Vec<String> {
+pub fn split_statements(sql: &str) -> Vec<&str> {
     crate::sql::split_statements(sql)
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
 }
 /// Whether the SQL begins with a DDL statement.
 pub fn is_ddl(sql: &str) -> bool {
@@ -29,17 +26,9 @@ pub fn parse_numeric_i128(s: &str) -> Option<i128> {
 pub fn like_match(pattern: &str, value: &str) -> bool {
     crate::metadata::like_match(pattern, value)
 }
-/// The first SQL keyword, uppercased, after whitespace, comments and `@{...}` statement hints.
-pub fn first_keyword(sql: &str) -> Option<String> {
-    crate::sql::first_keyword(sql).map(str::to_ascii_uppercase)
-}
 /// Whether the SQL begins with a DML statement (`INSERT`/`UPDATE`/`DELETE`).
 pub fn is_dml(sql: &str) -> bool {
     crate::sql::is_dml(sql)
-}
-/// Strip trailing top-level `;` terminators from a single-statement query.
-pub fn strip_trailing_terminators(sql: &str) -> String {
-    crate::sql::strip_trailing_terminators(sql).to_owned()
 }
 /// The distinct `@name` bind parameters of a query, in first-appearance order.
 pub fn named_parameters(sql: &str) -> Vec<String> {
@@ -115,91 +104,46 @@ pub fn decode_partition(descriptor: &[u8]) -> bool {
         }
     }
 }
-/// Normalize an emulator endpoint by adding an `http://` scheme when absent.
-pub fn ensure_scheme(host: &str) -> String {
-    crate::driver::ensure_scheme(host)
-}
+/// Set the option `key` of a database, connection or statement to `value`, without network I/O.
+///
+/// What a setter accepts, the getter must return in a form that sets the same value again. A
+/// rejected value must change nothing.
+pub fn exercise_option(key: &str, value: &str) {
+    use crate::options::SharedConfig;
+    use adbc_core::options::OptionDatabase;
+    use adbc_core::{Driver, Optionable};
+    use std::sync::{LazyLock, Mutex};
 
-/// Parse a `spanner.read.staleness` value into client `TimestampBound`s.
-pub fn parse_read_staleness(value: &str) {
-    use crate::staleness::{ReadStaleness, parse_read_bound};
-    let mut staleness = ReadStaleness::default();
-    if staleness
-        .set(value.into(), crate::OPTION_READ_STALENESS, parse_read_bound)
-        .is_ok()
-    {
-        assert_eq!(
-            staleness.timestamp_bound().is_some(),
-            staleness.multi_use_timestamp_bound().is_some()
+    // Built once per process, so that runtime construction does not dominate fuzzing throughput.
+    static DRIVER: LazyLock<Mutex<crate::SpannerDriver>> =
+        LazyLock::new(|| Mutex::new(crate::SpannerDriver::try_new().unwrap()));
+    type Targets = (SharedConfig, crate::SpannerDatabase);
+    let mut targets: Targets = (
+        SharedConfig::default(),
+        DRIVER.lock().unwrap().new_database().unwrap(),
+    );
+
+    let option = || OptionDatabase::Other(key.to_string());
+    let set = |(shared, database): &mut Targets, value: &str| {
+        matches!(shared.set_option(key, value.into()), Ok(true))
+            || database.set_option(option(), value.into()).is_ok()
+    };
+    let get = |(shared, database): &Targets| match shared.option_string(key) {
+        Ok(value) => Some(value),
+        Err(_) => database.get_option_string(option()).ok(),
+    };
+
+    let before = get(&targets);
+    if !set(&mut targets, value) {
+        assert_eq!(get(&targets), before, "changed by the rejected {value:?}");
+    } else if let Some(stored) = get(&targets) {
+        // An option that the value unset has no stored form.
+        assert!(
+            set(&mut targets, &stored),
+            "{value:?} is stored as {stored:?}"
         );
+        assert_eq!(get(&targets), Some(stored), "stored from {value:?}");
     }
-}
-
-/// Parse a duration in the grammar shared by `spanner.read.staleness` and
-/// `spanner.commit.max_delay`.
-pub fn parse_duration(value: &str) {
-    let _ = crate::staleness::parse_duration(value, crate::OPTION_READ_STALENESS);
-}
-
-/// Parse a `spanner.directed_read` value.
-pub fn parse_directed_read(value: &str) {
-    let _ = crate::directed_read::parse(value);
-}
-
-/// An arbitrary [`OptionValue`](adbc_core::options::OptionValue).
-#[derive(arbitrary::Arbitrary, Debug)]
-pub enum OptValue {
-    Str(String),
-    Int(i64),
-    Double(f64),
-    Bytes(Vec<u8>),
-}
-
-/// A new database from a driver built once per process, so that runtime construction does
-/// not dominate fuzzing throughput.
-fn new_database() -> Option<crate::SpannerDatabase> {
-    use adbc_core::Driver;
-    use std::sync::{Mutex, OnceLock};
-
-    static DRIVER: OnceLock<Mutex<crate::SpannerDriver>> = OnceLock::new();
-    let driver = DRIVER.get_or_init(|| {
-        Mutex::new(crate::SpannerDriver::try_new().expect("driver construction is infallible"))
-    });
-    driver.lock().unwrap().new_database().ok()
-}
-
-/// Set and read back arbitrary database options, as a driver manager forwarding untrusted
-/// strings would. Stops before `connect()`, so there is no network I/O.
-pub fn exercise_database_options(ops: Vec<(String, OptValue)>) {
-    use adbc_core::Optionable;
-    use adbc_core::options::{OptionDatabase, OptionValue};
-
-    let Some(mut database) = new_database() else {
-        return;
-    };
-    for (key, value) in ops {
-        let value = match value {
-            OptValue::Str(s) => OptionValue::String(s),
-            OptValue::Int(i) => OptionValue::Int(i),
-            OptValue::Double(d) => OptionValue::Double(d),
-            OptValue::Bytes(b) => OptionValue::Bytes(b),
-        };
-        let _ = database.set_option(OptionDatabase::Other(key.clone()), value);
-        let _ = database.get_option_string(OptionDatabase::Other(key));
-    }
-}
-
-/// Set an arbitrary `uri` option, which the random keys of [`exercise_database_options`] rarely
-/// name. No network I/O.
-pub fn expand_connection_uri(uri: &str) {
-    use adbc_core::Optionable;
-    use adbc_core::options::{OptionDatabase, OptionValue};
-
-    let Some(mut database) = new_database() else {
-        return;
-    };
-    let _ = database.set_option(OptionDatabase::Uri, OptionValue::String(uri.to_string()));
-    let _ = database.get_option_string(OptionDatabase::Uri);
 }
 
 #[cfg(test)]

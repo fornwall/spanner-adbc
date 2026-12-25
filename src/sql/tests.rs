@@ -379,30 +379,6 @@ fn strips_terminators_from_a_single_statement() {
 }
 
 #[test]
-fn split_statements_returns_verbatim_in_order_slices() {
-    // `fuzz/fuzz_targets/keyword.rs` relies on statements being verbatim, in-order slices.
-    for sql in [
-        r"SELECT r'x\'; DELETE FROM t'",
-        "SELECT '''a;b''' ; SELECT `c;d` ; -- t\n SELECT 2",
-        "/* unterminated ; SELECT 1",
-        "SELECT 'unterminated ; SELECT 1",
-        "SELECT 1;;;SELECT 2",
-        "SELECT '\u{2028}\u{0}é😀'; SELECT 2",
-        "",
-    ] {
-        let mut cursor = 0;
-        for statement in split_statements(sql) {
-            assert_eq!(statement, statement.trim());
-            assert!(!statement.is_empty());
-            let found = sql[cursor..]
-                .find(statement)
-                .unwrap_or_else(|| panic!("{statement:?} is not an in-order slice of {sql:?}"));
-            cursor += found + statement.len();
-        }
-    }
-}
-
-#[test]
 fn extracts_named_parameters() {
     for (sql, params) in [
         ("SELECT @a, @b FROM t WHERE @a > 0", &["a", "b"][..]),

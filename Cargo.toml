@@ -51,8 +51,8 @@ crate-type = ["cdylib", "rlib"]
 default = ["ffi"]
 # Disable for a pure-Rust library without unsafe code (enforced in src/lib.rs).
 ffi = []
-# Unstable parsing helpers and Arbitrary inputs for fuzz/.
-fuzzing = ["dep:arbitrary"]
+# Unstable parsing helpers for fuzz/.
+fuzzing = []
 # Compile out the dependencies' tracing and log events, which nothing can observe in a loaded
 # library. The release workflow enables it; in a Rust application it would silence every crate.
 strip-logging = ["dep:tracing", "dep:log", "tracing/max_level_off", "log/max_level_off"]
@@ -93,7 +93,6 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 base64 = "0.23"
 # Static bearer-token headers; must match google-cloud-auth's http major version.
 http = "1"
-arbitrary = { version = "1", features = ["derive"], optional = true }
 # Forward structured gRPC status details into ADBC errors.
 google-cloud-gax = { git = "https://github.com/googleapis/google-cloud-rust", rev = "1b8920d5a65557416e80ffb7778dfa94185c6857" }
 # Use gRPC for DDL on every backend; Omni does not expose the SDK admin client's REST API.

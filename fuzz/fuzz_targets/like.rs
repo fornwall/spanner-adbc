@@ -1,32 +1,34 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use regex::Regex;
 
-// The get_objects LIKE matcher must finish quickly on `%`-heavy patterns and agree with a regex
-// translation. ADBC LIKE has no escape character: only `%` and `_` are special.
-fuzz_target!(|input: (String, String)| {
-    let (pattern, value) = input;
-    let got = spanner_adbc::fuzzing::like_match(&pattern, &value);
-
-    // `(?s)` lets `.` match newlines; LIKE matches the whole value.
-    let mut re = String::from(r"(?s)\A");
-    for ch in pattern.chars() {
-        match ch {
-            '%' => re.push_str(".*"),
-            '_' => re.push('.'),
-            other => re.push_str(&regex::escape(&other.to_string())),
+/// LIKE by definition, as a table: whether the pattern so far matches the first `i` characters of
+/// `value`. ADBC LIKE has no escape character: only `%` and `_` are special.
+fn matches(pattern: &str, value: &str) -> bool {
+    let value: Vec<char> = value.chars().collect();
+    let mut prefix = vec![false; value.len() + 1];
+    prefix[0] = true;
+    for c in pattern.chars() {
+        if c == '%' {
+            for i in 0..value.len() {
+                prefix[i + 1] |= prefix[i];
+            }
+        } else {
+            for i in (0..value.len()).rev() {
+                prefix[i + 1] = prefix[i] && (c == '_' || c == value[i]);
+            }
+            prefix[0] = false;
         }
     }
-    re.push_str(r"\z");
+    prefix[value.len()]
+}
 
-    // A large pattern can exceed the regex size limit; skip the comparison then.
-    let expected = match Regex::new(&re) {
-        Ok(regex) => regex.is_match(&value),
-        Err(_) => return,
-    };
+// The get_objects LIKE matcher must finish quickly on `%`-heavy patterns and agree with the table.
+fuzz_target!(|input: (&str, &str)| {
+    let (pattern, value) = input;
     assert_eq!(
-        got, expected,
-        "like_match disagreed with regex oracle for pattern {pattern:?} value {value:?}"
+        spanner_adbc::fuzzing::like_match(pattern, value),
+        matches(pattern, value),
+        "pattern {pattern:?} value {value:?}"
     );
 });
