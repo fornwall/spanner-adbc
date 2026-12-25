@@ -23,6 +23,8 @@ jobs:
       RUSTC_BOOTSTRAP: "1"
       # The release profile's LTO strips the coverage counters, which leaves the fuzzer blind.
       CARGO_PROFILE_RELEASE_LTO: "false"
+      # At the release profile's level "s", a target can run at less than half the speed.
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: "3"
       CARGO_PROFILE_RELEASE_STRIP: "false"
       # cargo-fuzz otherwise builds for its own target, musl, which sanitizers don't support.
       TARGET: x86_64-unknown-linux-gnu

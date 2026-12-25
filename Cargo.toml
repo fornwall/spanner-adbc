@@ -123,24 +123,23 @@ broken_intra_doc_links = "deny"
 private_intra_doc_links = "warn"
 
 [profile.release]
-# Thin LTO and one codegen unit reduce library size; default optimization favors throughput.
-# Keep unwinding: FFI guards catch panics instead of terminating the host process.
-strip = true
-lto = "thin"
+# `cargo build-library` (.cargo/config.toml) builds the library as released. It runs
+# `cargo rustc --release --lib --crate-type cdylib`, because Cargo silently skips LTO when it also
+# builds the rlib: plain `cargo build --release` gives a library that is 5% larger and runs 14-22%
+# more instructions.
+lto = "fat"
 codegen-units = 1
-
-# At opt-level "s", aws-lc builds with OPENSSL_SMALL, dropping AVX-512 AES-GCM and the P-256
-# assembly. Bulk AES-GCM stays above 3 GB/s per core; only TLS handshakes pay for slower P-256.
-[profile.release.package.aws-lc-sys]
+# At "s" crates share generic code that each compiles again at level 3. But LLVM then inlines too
+# little of the code that decodes and encodes rows, so the alias raises its limit to level 2's.
+# `cargo bench` can't do that, and runs up to 4% more instructions than the released code.
+#
+# aws-lc drops AVX-512 AES-GCM and the P-256 assembly at "s". Bulk AES-GCM stays above 3 GB/s per
+# core; only TLS handshakes pay for slower P-256.
 opt-level = "s"
+strip = true
+# Keep unwinding: FFI guards catch panics instead of terminating the host process.
 
-# Credentials and token fetches, reqwest's only use, stay off the per-row path.
-[profile.release.package.google-cloud-auth]
-opt-level = "s"
-[profile.release.package.reqwest]
-opt-level = "s"
-
-# Release performance with symbols for perf and flamegraphs.
+# The released code with symbols for perf and flamegraphs, built with `cargo profile-library`.
 [profile.profiling]
 inherits = "release"
 strip = false

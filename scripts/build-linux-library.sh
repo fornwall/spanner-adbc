@@ -14,7 +14,7 @@ if [[ $target == *-musl ]]; then
   export RUSTFLAGS="-C target-feature=-crt-static"
   echo 'INPUT(-lgcc_eh)' > /usr/lib/libgcc_s.so
 fi
-cargo build --release --features strip-logging --target "$target"
+CARGO_BUILD_TARGET="$target" cargo build-library
 
 # The image has the oldest libc that the wheel tag allows, so a library that needs more fails here.
 [[ $target != *-musl ]] || rm /usr/lib/libgcc_s.so.1

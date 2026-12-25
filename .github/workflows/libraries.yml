@@ -101,8 +101,9 @@ jobs:
       - name: Build the library
         if: ${{ !matrix.image }}
         env:
+          CARGO_BUILD_TARGET: ${{ matrix.target }}
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos }}
-        run: cargo build --release --features strip-logging --target ${{ matrix.target }}
+        run: cargo build-library
 
       - name: Check the minimum macOS version and the entry points
         if: matrix.macos

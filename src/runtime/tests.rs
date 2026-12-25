@@ -60,7 +60,7 @@ fn a_current_thread_runtimes_blocking_threads_can_connect() {
     assert_eq!(connected.unwrap(), "d");
 }
 
-/// Threads have 128 KiB of stack by default with musl, where the released library needs 98 KiB.
+/// Threads have 128 KiB of stack by default with musl, where the released library needs 103 KiB.
 /// Debug builds, as here, need about 450, and 900 if the calls build their futures on the stack.
 #[test]
 fn the_deepest_calls_fit_on_a_small_stack() {

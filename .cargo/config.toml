@@ -1,0 +1,6 @@
+[alias]
+# The shared library as released; [profile.release] in Cargo.toml explains the flags. Arguments that
+# are added go to rustc, so set CARGO_BUILD_TARGET instead of passing --target.
+build-library = "rustc --release --lib --crate-type cdylib --features strip-logging -- -C llvm-args=-inline-threshold=225"
+# The same code with symbols, for perf.
+profile-library = "rustc --profile profiling --lib --crate-type cdylib --features strip-logging -- -C llvm-args=-inline-threshold=225"

@@ -46,10 +46,11 @@ Other ADBC clients load the driver as a shared library: `libspanner_adbc.so` on 
 `AdbcSpannerInit`.
 
 Download it from a [release](https://github.com/fornwall/spanner-adbc/releases), or build it into
-`target/release/` with `cargo build --release --features strip-logging`. The feature leaves out
-dependency logging, which a loaded library has no way to show. To load the driver by name
-(`driver="spanner"`), set the library paths in [spanner.toml](spanner.toml) and install the file as
-a [driver manifest](https://arrow.apache.org/adbc/current/format/driver_manifests.html).
+`target/release/` with `cargo build-library`. Plain `cargo build --release` gives a larger and
+slower library, without link-time optimization and with dependency logging that a loaded library
+can't show. To load the driver by name (`driver="spanner"`), set the library paths in
+[spanner.toml](spanner.toml) and install the file as a
+[driver manifest](https://arrow.apache.org/adbc/current/format/driver_manifests.html).
 
 ## Connecting
 

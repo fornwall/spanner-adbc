@@ -271,7 +271,7 @@ On other systems, build the library, copy it into the package and install that. 
 `libspanner_adbc.so` on Linux:
 
 ```sh
-cargo build --release --features strip-logging
+cargo build-library
 cp target/release/libspanner_adbc.so python/spanner_adbc/
 pip install './python[dbapi]'
 ```

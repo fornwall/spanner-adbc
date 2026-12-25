@@ -98,7 +98,9 @@ MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --lib -- \
 
 Fuzzing needs cargo-fuzz. In the command above, the first variable lets the pinned compiler accept
 the unstable flags cargo-fuzz passes. The second turns LTO off, which would strip the coverage
-counters from the driver and leave the fuzzer blind.
+counters from the driver and leave the fuzzer blind. For long runs, also set
+`CARGO_PROFILE_RELEASE_OPT_LEVEL=3`, as CI does: the release profile optimizes for size, which can
+more than halve a target's speed.
 
 A target is a harness in `fuzz/fuzz_targets/` with a `[[bin]]` entry in `fuzz/Cargo.toml`, which is
 where CI finds the targets to run. Its seeds are in `fuzz/seeds/`. The `fuzz` crate is part of the
