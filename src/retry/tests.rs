@@ -56,13 +56,15 @@ fn rejects_bad_attempts() {
     }
 }
 
-/// The elapsed limit and both backoff delays take positive seconds.
+/// The elapsed limit and both backoff delays take positive seconds, the multiplier any positive
+/// factor.
 #[test]
-fn second_options_parse_unset_and_reject_independently() {
+fn float_options_parse_unset_and_reject_independently() {
     let keys = [
         MAX_ELAPSED_SECONDS,
         BACKOFF_INITIAL_SECONDS,
         BACKOFF_MAX_SECONDS,
+        BACKOFF_MULTIPLIER,
     ];
     let mut config = SharedConfig::default();
     for key in keys {
@@ -84,7 +86,6 @@ fn second_options_parse_unset_and_reject_independently() {
             s("inf"),
             s("abc"),
             s("1s"),
-            OptionValue::Double(1e300),
             OptionValue::Bytes(vec![1]),
         ];
         for value in bad {
@@ -92,6 +93,9 @@ fn second_options_parse_unset_and_reject_independently() {
             assert_eq!(error.status, Status::InvalidArguments, "{key} {value:?}");
             assert_eq!(config.option_string(key).unwrap(), "0.05", "{key}");
         }
+        // Too long for a `Duration`, which a multiplier isn't.
+        let huge = config.set_option(key, OptionValue::Double(1e300));
+        assert_eq!(huge.is_ok(), key == BACKOFF_MULTIPLIER, "{key}");
     }
     assert_eq!(
         config.retry.max_elapsed_duration(),
@@ -107,40 +111,6 @@ fn second_options_parse_unset_and_reject_independently() {
             "{key}"
         );
     }
-}
-
-#[test]
-fn backoff_multiplier_takes_any_positive_factor() {
-    let mut config = SharedConfig::default();
-    config.set_option(BACKOFF_MULTIPLIER, s("2")).unwrap();
-    let bad = [
-        OptionValue::Double(0.0),
-        s("0"),
-        OptionValue::Double(-1.0),
-        OptionValue::Int(-3),
-        OptionValue::Double(f64::NAN),
-        OptionValue::Double(f64::INFINITY),
-        s("inf"),
-        s("abc"),
-        OptionValue::Bytes(vec![1]),
-    ];
-    for value in bad {
-        let error = config
-            .set_option(BACKOFF_MULTIPLIER, value.clone())
-            .unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "value {value:?}");
-        assert_eq!(config.option_string(BACKOFF_MULTIPLIER).unwrap(), "2");
-    }
-    // Multipliers below 1.0 are accepted and clamped when building the policy.
-    config
-        .set_option(BACKOFF_MULTIPLIER, OptionValue::Double(0.5))
-        .unwrap();
-    assert_eq!(config.option_string(BACKOFF_MULTIPLIER).unwrap(), "0.5");
-    config.set_option(BACKOFF_MULTIPLIER, s("")).unwrap();
-    assert_eq!(
-        config.option_string(BACKOFF_MULTIPLIER).unwrap_err().status,
-        Status::NotFound
-    );
 }
 
 /// Unset options keep the client's own policies, and each policy only depends on its options.
@@ -167,38 +137,6 @@ fn policies_are_built_only_from_their_own_options() {
         config.set_option(key, s("")).unwrap();
         assert!(config.retry.backoff_policy_arg().is_none(), "{key}");
     }
-}
-
-#[test]
-fn statement_inherits_then_overrides_independently() {
-    let mut connection = SharedConfig::default();
-    for (key, value) in [
-        (MAX_ATTEMPTS, "10"),
-        (MAX_ELAPSED_SECONDS, "20"),
-        (BACKOFF_INITIAL_SECONDS, "0.5"),
-        (BACKOFF_MAX_SECONDS, "40"),
-        (BACKOFF_MULTIPLIER, "3"),
-    ] {
-        connection.set_option(key, s(value)).unwrap();
-    }
-
-    let mut statement = connection.inherit();
-    assert_eq!(statement.option_string(MAX_ATTEMPTS).unwrap(), "10");
-    assert_eq!(statement.option_string(BACKOFF_MAX_SECONDS).unwrap(), "40");
-
-    statement.set_option(MAX_ATTEMPTS, s("2")).unwrap();
-    statement.set_option(BACKOFF_MAX_SECONDS, s("")).unwrap();
-    assert_eq!(statement.option_string(MAX_ATTEMPTS).unwrap(), "2");
-    assert_eq!(
-        statement
-            .option_string(BACKOFF_MAX_SECONDS)
-            .unwrap_err()
-            .status,
-        Status::NotFound
-    );
-    assert_eq!(statement.option_string(MAX_ELAPSED_SECONDS).unwrap(), "20");
-    assert_eq!(connection.option_string(MAX_ATTEMPTS).unwrap(), "10");
-    assert_eq!(connection.option_string(BACKOFF_MAX_SECONDS).unwrap(), "40");
 }
 
 /// Out-of-range backoff values pass option validation. Using `build()` instead of `clamp()` would

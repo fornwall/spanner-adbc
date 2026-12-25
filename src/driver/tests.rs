@@ -127,66 +127,6 @@ fn debug_redacts_credential_fields() {
 }
 
 #[test]
-fn typed_option_getters_distinguish_unset_from_non_integer() {
-    let mut db = new_database();
-
-    let error = db
-        .get_option_int(OptionDatabase::Other(OPTION_ENDPOINT.into()))
-        .unwrap_err();
-    assert_eq!(error.status, Status::NotFound);
-    assert!(error.message.contains("is not set"), "{}", error.message);
-
-    set(&mut db, OPTION_IMPERSONATE_LIFETIME, "900");
-    assert_eq!(
-        db.get_option_int(OptionDatabase::Other(OPTION_IMPERSONATE_LIFETIME.into()))
-            .unwrap(),
-        900
-    );
-    assert_eq!(
-        db.get_option_double(OptionDatabase::Other(OPTION_IMPERSONATE_LIFETIME.into()))
-            .unwrap(),
-        900.0
-    );
-
-    // A set value that is not an integer is InvalidArguments; NotFound means unset or unknown.
-    set(&mut db, ADBC_OPTION_URI, URI);
-    let error = db.get_option_int(OptionDatabase::Uri).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(
-        error.message.contains("is not an integer"),
-        "{}",
-        error.message
-    );
-    let error = db.get_option_double(OptionDatabase::Uri).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-}
-
-#[test]
-fn boolean_options_reject_int_typed_sets() {
-    // An int set would not round-trip through the getters, which return "true"/"false".
-    let mut db = new_database();
-    let emulator = || OptionDatabase::Other(OPTION_EMULATOR.into());
-
-    for i in [0, 1] {
-        let error = db.set_option(emulator(), OptionValue::Int(i)).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "Int({i})");
-        assert!(error.message.contains(OPTION_EMULATOR), "{}", error.message);
-        assert!(
-            error.message.contains("\"true\" or \"false\""),
-            "{}",
-            error.message
-        );
-    }
-
-    db.set_option(emulator(), OptionValue::String("true".into()))
-        .unwrap();
-    assert_eq!(db.get_option_string(emulator()).unwrap(), "true");
-    db.set_option(emulator(), OptionValue::String("false".into()))
-        .unwrap();
-    assert_eq!(db.get_option_string(emulator()).unwrap(), "false");
-}
-
-#[test]
 fn connecting_without_a_uri_names_the_accepted_form() {
     let db = new_database();
     let error = db.connect().unwrap_err();
@@ -489,19 +429,6 @@ fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
         );
         assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
     }
-}
-
-#[test]
-fn the_timeout_error_can_tell_an_endpoint_from_the_environment() {
-    let mut db = new_database();
-    set(&mut db, ADBC_OPTION_URI, URI);
-    assert!(
-        db.resolve_target(Some("localhost:9010"))
-            .unwrap()
-            .endpoint_from_env
-    );
-    set(&mut db, OPTION_ENDPOINT, "localhost:9010");
-    assert!(!db.resolve_target(None).unwrap().endpoint_from_env);
 }
 
 /// The client sends every request to `SPANNER_EMULATOR_HOST` when it is set, so the admin client

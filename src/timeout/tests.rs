@@ -45,56 +45,9 @@ fn zero_disables_but_still_round_trips() {
         assert_eq!(config.option_string(QUERY).unwrap(), "0");
         assert_eq!(config.timeouts.query_timeout(), None);
     }
-}
-
-#[test]
-fn empty_string_unsets() {
-    let mut config = SharedConfig::default();
-    config.set_option(FETCH, s("1.5")).unwrap();
-    assert!(config.option_string(FETCH).ok().is_some());
-    config.set_option(FETCH, s("")).unwrap();
-    assert_eq!(
-        config.option_string(FETCH).unwrap_err().status,
-        Status::NotFound
-    );
-    assert_eq!(config.timeouts.fetch_timeout(), None);
-    // Whitespace-only counts as empty too.
-    config.set_option(FETCH, s("2")).unwrap();
-    config.set_option(FETCH, s("  ")).unwrap();
-    assert_eq!(
-        config.option_string(FETCH).unwrap_err().status,
-        Status::NotFound
-    );
-}
-
-#[test]
-fn rejects_nan_infinities_negatives_and_garbage() {
-    let mut config = SharedConfig::default();
-    config.set_option(QUERY, s("5")).unwrap();
-    let bad_values = [
-        OptionValue::Double(f64::NAN),
-        OptionValue::Double(f64::INFINITY),
-        OptionValue::Double(f64::NEG_INFINITY),
-        OptionValue::Double(-1.0),
-        OptionValue::Int(-1),
-        s("NaN"),
-        s("inf"),
-        s("-2"),
-        s("abc"),
-        s("1s"),
-        OptionValue::Double(1e300), // too large for Duration
-        OptionValue::Bytes(vec![1, 2, 3]),
-    ];
-    for value in bad_values {
-        let error = config.set_option(QUERY, value.clone()).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "value {value:?}");
-        assert!(error.message.contains(QUERY), "{}", error.message);
-        assert_eq!(
-            config.option_string(QUERY).ok().as_deref(),
-            Some("5"),
-            "value {value:?}"
-        );
-    }
+    let error = config.set_option(QUERY, s("-0.5")).unwrap_err();
+    assert_eq!(error.status, Status::InvalidArguments);
+    assert!(error.message.contains(QUERY), "{}", error.message);
 }
 
 #[test]

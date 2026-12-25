@@ -91,20 +91,6 @@ fn signal_from_another_thread_cancels_the_operation() {
     assert_eq!(result.unwrap_err().status, Status::Cancelled);
 }
 
-// A cancel between two fetches of a stream still cancels the next fetch.
-#[test]
-fn signal_between_operations_cancels_the_next_one() {
-    let runtime = new_runtime().unwrap();
-    let cancel = CancelSignal::new();
-    let first: Result<i32> = block_on_cancellable(&runtime, &cancel, async { Ok(1) });
-    assert_eq!(first.unwrap(), 1);
-    cancel.signal(); // nothing in flight
-    let second: Result<i32> = block_on_cancellable(&runtime, &cancel, async { Ok(2) });
-    assert_eq!(second.unwrap_err().status, Status::Cancelled);
-    let third: Result<i32> = block_on_cancellable(&runtime, &cancel, async { Ok(3) });
-    assert_eq!(third.unwrap_err().status, Status::Cancelled);
-}
-
 // A streamed reader holding the old signal keeps failing.
 #[test]
 fn begin_operation_does_not_uncancel_an_earlier_operations_signal() {

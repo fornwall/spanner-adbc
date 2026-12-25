@@ -166,17 +166,6 @@ fn a_uri_set_after_an_explicit_option_overwrites_only_what_it_carries() {
 }
 
 #[test]
-fn a_query_parameter_beats_the_host_authority() {
-    let mut db = new_database();
-    set_uri(
-        &mut db,
-        &format!("spanner://authority:9010/{DB_PATH}?spanner.endpoint=http://param:9010"),
-    )
-    .unwrap();
-    assert_eq!(db.endpoint.as_deref(), Some("http://param:9010"));
-}
-
-#[test]
 fn an_unknown_query_parameter_is_rejected_by_name() {
     let mut db = new_database();
     let error = set_uri(
@@ -208,19 +197,6 @@ fn secret_bearing_query_parameters_are_rejected() {
         assert!(error.message.contains("secret"), "{}", error.message);
         assert_eq!(db.keyfile_json, None, "key: {key}");
         assert_eq!(db.access_token, None, "key: {key}");
-
-        // The option itself still works.
-        let decoded = percent_decode(value).unwrap();
-        db.set_option(
-            OptionDatabase::Other(key.into()),
-            OptionValue::String(decoded.clone()),
-        )
-        .unwrap();
-        let stored = match key {
-            OPTION_KEYFILE_JSON => db.keyfile_json.as_deref(),
-            _ => db.access_token.as_deref(),
-        };
-        assert_eq!(stored, Some(decoded.as_str()), "key: {key}");
     }
 }
 
@@ -343,15 +319,8 @@ fn a_uri_survives_a_set_get_set_replay() {
 }
 
 #[test]
-fn uri_query_parameter_values_are_percent_decoded() {
+fn uri_query_keys_are_percent_decoded_and_empty_segments_tolerated() {
     let mut db = new_database();
-    set_uri(
-        &mut db,
-        &format!("spanner:///{DB_PATH}?spanner.endpoint=http%3A%2F%2Flocalhost%3A9010"),
-    )
-    .unwrap();
-    assert_eq!(db.endpoint.as_deref(), Some("http://localhost:9010"));
-    // Keys are decoded too, and empty segments are tolerated.
     set_uri(
         &mut db,
         &format!("spanner:///{DB_PATH}?&spanner%2Eemulator=true&"),

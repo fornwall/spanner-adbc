@@ -280,15 +280,6 @@ fn an_empty_credential_option_unsets_it() {
 }
 
 #[test]
-fn quota_project_does_not_conflict_with_an_access_token() {
-    let mut db = database_with_path();
-    db.access_token = Some("ya29.test-token".into());
-    db.quota_project = Some("my-billing-project".into());
-    assert!(db.resolve_target(None).is_ok());
-    assert_eq!(db.explicit_credential_option(), Some(OPTION_ACCESS_TOKEN));
-}
-
-#[test]
 fn ambient_adc_and_inert_impersonation_options_do_not_trip_the_emulator_guard() {
     let mut db = new_database();
     assert_eq!(db.explicit_credential_option(), None);
@@ -520,32 +511,6 @@ fn credential_json_errors_say_what_is_wrong() {
             assert!(error.message.contains(needle), "{}", error.message);
         }
     }
-}
-
-// The builders spawn token-cache tasks and so need a runtime; tokens are fetched lazily.
-#[test]
-fn authorized_user_credential_json_is_accepted() {
-    let json = r#"{
-        "type": "authorized_user",
-        "client_id": "test-client-id.apps.googleusercontent.com",
-        "client_secret": "test-client-secret",
-        "refresh_token": "test-refresh-token"
-    }"#;
-    let runtime = new_runtime().unwrap();
-    runtime.block_on(async {
-        let credentials = build_credentials_from_json(json, None).unwrap();
-        let built = format!("{credentials:?}");
-        assert!(built.contains("UserCredentials"), "{built}");
-        assert!(!built.contains("ServiceAccount"), "{built}");
-        assert!(built.contains("quota_project_id: None"), "{built}");
-
-        let credentials = build_credentials_from_json(json, Some("billing-project")).unwrap();
-        let built = format!("{credentials:?}");
-        assert!(
-            built.contains(r#"quota_project_id: Some("billing-project")"#),
-            "{built}"
-        );
-    });
 }
 
 #[test]

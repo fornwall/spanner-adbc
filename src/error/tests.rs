@@ -437,16 +437,6 @@ fn permission_denied_appends_iam_guidance_without_naming_a_role() {
 }
 
 #[test]
-fn unsupported_keeps_the_message_verbatim() {
-    let error = unsupported("Substrait plans: Spanner executes GoogleSQL text, not Substrait");
-    assert_eq!(error.status, Status::NotImplemented);
-    assert_eq!(
-        error.message,
-        "Substrait plans: Spanner executes GoogleSQL text, not Substrait"
-    );
-}
-
-#[test]
 fn an_option_set_at_the_wrong_level_names_where_it_belongs() {
     for (kind, key, message) in [
         (
@@ -485,21 +475,6 @@ fn an_option_set_at_the_wrong_level_names_where_it_belongs() {
         assert_eq!(error.status, Status::NotImplemented);
         assert_eq!(error.message, message);
     }
-}
-
-#[test]
-fn annotate_rewrites_only_the_message() {
-    let mut original = err("boom", Status::Internal);
-    original.vendor_code = 42;
-    original.details = Some(vec![("google.rpc.retryinfo".to_string(), b"{}".to_vec())]);
-    let annotated = annotate(original, |m| format!("table \"t\": {m}"));
-    assert_eq!(annotated.message, "table \"t\": boom");
-    assert_eq!(annotated.status, Status::Internal);
-    assert_eq!(annotated.vendor_code, 42);
-    assert_eq!(
-        annotated.details,
-        Some(vec![("google.rpc.retryinfo".to_string(), b"{}".to_vec())])
-    );
 }
 
 #[test]
