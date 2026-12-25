@@ -94,12 +94,8 @@ run_rust_asan_canary() {
   local out rc=0
   out="$("$bin" "$lib" 2>&1)" || rc=$?
 
-  if [ "$rc" -ne 0 ] \
-      && printf '%s' "$out" | grep -q 'AddressSanitizer' \
-      && printf '%s' "$out" | grep -q 'heap-buffer-overflow'; then
+  if [ "$rc" -ne 0 ] && [[ $out == *AddressSanitizer:\ heap-buffer-overflow* ]]; then
     echo ">> ASan canary OK: instrumented cdylib reported heap-buffer-overflow (exit $rc)"
-    printf '%s\n' "$out" | grep -E 'heap-buffer-overflow|spanner_adbc_asan_canary' | head -n 4 \
-      | sed 's/^/     /'
     return 0
   fi
 
