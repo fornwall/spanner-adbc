@@ -12,6 +12,7 @@ without one. Set `ADBC_TEST_REQUIRE_TARGET=1`, as CI does, to make them fail ins
 | Scripts, workflows and pins | `python3 -m unittest discover -s scripts/tests` |
 | [ADBC C++ conformance](../adbc-validation/README.md) | `scripts/run-adbc-validation.sh` |
 | [Foundry types and features](../foundry-validation/README.md) | `scripts/run-foundry-validation.sh` |
+| [Miri](#miri), for the C ABI | See below |
 | [Fuzzing](#fuzzing) | `RUSTC_BOOTSTRAP=1 CARGO_PROFILE_RELEASE_LTO=false cargo fuzz run <target>` |
 | Value conversion benchmark | `cargo bench --bench conversion` |
 
@@ -82,6 +83,16 @@ scripts/with-emulator.sh python -m pytest python/tests -v
 The library is `libspanner_adbc.dylib` on macOS and `spanner_adbc.dll` on Windows. Repeat the first
 three steps after changing the driver. The suite also runs the Python README's examples. It works
 with the emulator and Omni, not Cloud Spanner.
+
+## Miri
+
+[Miri](https://github.com/rust-lang/miri) finds undefined behavior in the C ABI code that the other
+suites don't. CI doesn't run it. It needs a nightly toolchain with the `miri` component:
+
+```sh
+MIRIFLAGS=-Zmiri-disable-isolation cargo +nightly miri test --lib -- \
+  ffi::handle ffi::error ffi::guard ffi::stream ffi::connection ffi::import --skip forked_child
+```
 
 ## Fuzzing
 

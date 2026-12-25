@@ -18,7 +18,8 @@ The driver implements ADBC 1.1.0 and accepts 1.0.0 callers. These parts are not 
 
 A process that loads the shared library runs one driver and keeps the library loaded until it
 exits. After a `fork()`, databases, connections and statements from the parent fail with
-`InvalidState` in the child; create a new database there.
+`InvalidState` in the child; create a new database there. Don't fork while another thread connects or
+runs its first statement, because the child can then hang, even in `exit()`.
 
 ## Execution
 

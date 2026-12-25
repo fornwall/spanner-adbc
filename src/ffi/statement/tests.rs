@@ -484,6 +484,43 @@ fn execute_query_reports_the_dml_row_count_with_or_without_a_stream() {
     }
 }
 
+/// The server holds its answers back, so only a cancel can end the calls.
+#[test]
+fn cancel_ends_the_waiting_call_of_a_statement_and_of_a_connection() {
+    use crate::ffi::connection::connection_get_table_schema;
+
+    let (arrived, held) = std::sync::mpsc::channel();
+    let mut mock = MockStatement::start_with(|mock| {
+        mock.expect_execute_streaming_sql().returning(move |_| {
+            let (answer, response) = tokio::sync::mpsc::channel(1);
+            arrived.send(answer).unwrap();
+            Ok(tonic::Response::new(response))
+        });
+    });
+    let (statement, connection) = (&raw mut mock.statement, &raw mut mock.connection);
+    let (query, table) = (key("SELECT 1"), key("t"));
+    let set = unsafe { statement_set_sql_query(statement, query.as_ptr(), null()) };
+    assert_eq!(set, ADBC_STATUS_OK);
+
+    let addresses = (statement as usize, connection as usize);
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            let _query = held.recv().unwrap();
+            unsafe { cancel(addresses.0 as *mut AdbcStatement, null()) };
+            let _lookup = held.recv().unwrap();
+            unsafe { cancel(addresses.1 as *mut AdbcConnection, null()) };
+        });
+        let execute = unsafe { statement_execute_query(statement, null(), null(), null()) };
+        assert_eq!(execute, AdbcStatusCode::from(Status::Cancelled));
+        let mut schema = FFI_ArrowSchema::empty();
+        let (table, schema) = (table.as_ptr(), &raw mut schema);
+        let lookup = unsafe {
+            connection_get_table_schema(connection, null(), null(), table, schema, null())
+        };
+        assert_eq!(lookup, AdbcStatusCode::from(Status::Cancelled));
+    });
+}
+
 /// `AdbcStatementNew` into a live statement must refuse rather than leak or replace it, and a
 /// connection's metadata entry points export their streams.
 #[test]

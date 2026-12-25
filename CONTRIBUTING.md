@@ -33,7 +33,7 @@ Some changes need more:
   narrate code, restate names or option keys, use em-dashes or bold, or mention review tickets and
   removed code.
 - Keep SQL lexing, splitting, quoting and parameter extraction in `src/sql.rs`.
-- Reuse the driver's Tokio runtime. The C ABI shares one process-wide driver through
+- Reuse the driver's Tokio runtime. The C ABI shares one process-wide runtime through
   `shared_driver()` in `src/ffi/database.rs`. Don't create a runtime per call or handle.
 - Keep `unsafe` code in `src/ffi/`. The build without default features must have none.
 - Define option keys as `pub const OPTION_*` in `src/lib.rs` and use the constants instead of

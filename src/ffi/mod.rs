@@ -140,6 +140,8 @@ unsafe extern "C" fn release_driver(
 /// `driver` must point to an `AdbcDriver` allocation of at least the size implied by `version`.
 // Guard-exempt, as are the two exported wrappers: builds and copies a table of function pointers.
 unsafe fn init(version: c_int, driver: *mut c_void, error: *mut AdbcError) -> AdbcStatusCode {
+    // First, because an error's release function is in the library too.
+    pin_library();
     if driver.is_null() {
         return unsafe { finish(Err(guard::missing_argument("driver")), error) };
     }
@@ -156,7 +158,6 @@ unsafe fn init(version: c_int, driver: *mut c_void, error: *mut AdbcError) -> Ad
             return unsafe { finish(Err(failure), error) };
         }
     };
-    pin_library();
     let table = vtable();
     unsafe {
         std::ptr::copy_nonoverlapping((&raw const table).cast::<u8>(), driver.cast::<u8>(), size);

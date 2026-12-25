@@ -67,7 +67,8 @@ with `gcloud auth login` doesn't create them.
 
 - `keyfile` and `keyfile_json` accept `service_account`, `authorized_user`,
   `impersonated_service_account` and `external_account` (workload or workforce identity federation)
-  JSON. Executable credential sources need `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`.
+  JSON. Executable credential sources need `GOOGLE_EXTERNAL_ACCOUNT_ALLOW_EXECUTABLES=1`. They start
+  with `SIGPIPE` blocked, so writing to a closed pipe returns an error instead of ending the program.
 - To impersonate a service account, the source identity needs
   `roles/iam.serviceAccountTokenCreator` on the target. With delegates, it needs that role on the
   first delegate, each delegate on the next, and the last on the target.

@@ -437,10 +437,8 @@ fn ffi_double_release_and_error_struct_reuse() {
 #[cfg(all(target_os = "linux", feature = "ffi"))]
 #[test]
 fn driver_init_keeps_the_library_loaded_after_dlclose() {
-    use std::os::raw::c_void;
-
-    use adbc_core::constants::{ADBC_STATUS_OK, ADBC_VERSION_1_1_0};
-    use adbc_ffi::{FFI_AdbcDriver, FFI_AdbcDriverInitFunc, FFI_AdbcError};
+    use adbc_core::constants::{ADBC_STATUS_INVALID_ARGUMENT, ADBC_VERSION_1_1_0};
+    use adbc_ffi::{FFI_AdbcDriverInitFunc, FFI_AdbcError};
 
     const TEST: &str = "driver_init_keeps_the_library_loaded_after_dlclose";
     let Some(cdylib) = cdylib_path() else {
@@ -471,18 +469,10 @@ fn driver_init_keeps_the_library_loaded_after_dlclose() {
     let library = unsafe { libloading::Library::new(&cdylib) }.expect("load cdylib");
     let init: libloading::Symbol<FFI_AdbcDriverInitFunc> =
         unsafe { library.get(b"AdbcDriverInit") }.expect("resolve AdbcDriverInit");
-    let mut driver = FFI_AdbcDriver::default();
+    // Even a refused call leaves an error that is released through the library.
     let mut error = FFI_AdbcError::default();
-    let status = unsafe {
-        init(
-            ADBC_VERSION_1_1_0,
-            (&raw mut driver).cast::<c_void>(),
-            &mut error,
-        )
-    };
-    assert_eq!(status, ADBC_STATUS_OK);
-    // Releases the driver through the library, so it must go first.
-    drop(driver);
+    let status = unsafe { init(ADBC_VERSION_1_1_0, std::ptr::null_mut(), &mut error) };
+    assert_eq!(status, ADBC_STATUS_INVALID_ARGUMENT);
     drop(library);
     assert!(mapped(), "dlclose unloaded the library");
 }
