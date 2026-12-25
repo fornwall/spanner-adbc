@@ -1,6 +1,6 @@
 //! `AdbcDatabase*` entry points.
 
-use std::ffi::c_void;
+use std::mem::offset_of;
 use std::sync::atomic::{AtomicPtr, Ordering};
 
 use adbc_core::Driver;
@@ -19,10 +19,7 @@ pub(super) type State = Staged<OptionDatabase, SpannerDatabase>;
 impl FfiHandle for AdbcDatabase {
     type State = State;
     const KIND: &'static str = KIND;
-
-    fn private_data(handle: *mut Self) -> *mut *mut c_void {
-        unsafe { &raw mut (*handle).private_data }
-    }
+    const PRIVATE_DATA: usize = offset_of!(Self, private_data);
 }
 
 /// A driver on the one Tokio runtime that every database in the process shares.

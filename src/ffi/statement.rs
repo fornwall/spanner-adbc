@@ -4,6 +4,7 @@
 //! connection, and options apply directly instead of through a [`super::handle::Staged`] buffer.
 
 use std::ffi::{c_char, c_void};
+use std::mem::offset_of;
 
 use adbc_core::error::Result;
 use adbc_core::options::{OptionStatement, OptionValue};
@@ -25,10 +26,7 @@ pub(super) type State = SpannerStatement;
 impl FfiHandle for AdbcStatement {
     type State = State;
     const KIND: &'static str = KIND;
-
-    fn private_data(handle: *mut Self) -> *mut *mut c_void {
-        unsafe { &raw mut (*handle).private_data }
-    }
+    const PRIVATE_DATA: usize = offset_of!(Self, private_data);
 }
 
 impl super::options::OptionTarget for SpannerStatement {

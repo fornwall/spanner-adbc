@@ -5,7 +5,6 @@
 //! the state mutex, and a panic poisons every state the panicking call locked. [`cancel`] avoids
 //! that lock so it can interrupt a blocked call.
 
-use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
@@ -25,8 +24,8 @@ pub(super) trait FfiHandle {
     type State: Send;
     /// The object's name in diagnostics: "database", "connection" or "statement".
     const KIND: &'static str;
-    /// The `private_data` field, as a raw place because calls on a handle can overlap.
-    fn private_data(handle: *mut Self) -> *mut *mut c_void;
+    /// The offset of the `private_data` field.
+    const PRIVATE_DATA: usize;
 }
 
 /// A database or connection before or after `Init`. ADBC splits construction across
@@ -126,7 +125,7 @@ impl<H: FfiHandle> Slot<'_, H> {
         if handle.is_null() {
             return None;
         }
-        let field = unsafe { AtomicPtr::from_ptr(H::private_data(handle).cast()) };
+        let field = unsafe { AtomicPtr::from_ptr(handle.byte_add(H::PRIVATE_DATA).cast()) };
         let pid = std::process::id();
         // Odd, unlike any object's address, and different in a forked child, which must not wait for
         // a thread of its parent.

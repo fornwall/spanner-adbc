@@ -1,7 +1,8 @@
 //! `AdbcConnection*` entry points.
 
 use std::collections::HashSet;
-use std::ffi::{c_char, c_int, c_void};
+use std::ffi::{c_char, c_int};
+use std::mem::offset_of;
 use std::time::Instant;
 
 use adbc_core::Connection;
@@ -27,10 +28,7 @@ pub(super) type State = Staged<OptionConnection, SpannerConnection>;
 impl FfiHandle for AdbcConnection {
     type State = State;
     const KIND: &'static str = KIND;
-
-    fn private_data(handle: *mut Self) -> *mut *mut c_void {
-        unsafe { &raw mut (*handle).private_data }
-    }
+    const PRIVATE_DATA: usize = offset_of!(Self, private_data);
 }
 
 /// # Safety

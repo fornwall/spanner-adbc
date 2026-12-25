@@ -1,3 +1,5 @@
+use std::ffi::c_void;
+use std::mem::offset_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::channel;
@@ -14,10 +16,7 @@ struct Counter {
 impl FfiHandle for Counter {
     type State = u32;
     const KIND: &'static str = "statement";
-
-    fn private_data(handle: *mut Self) -> *mut *mut c_void {
-        unsafe { &raw mut (*handle).private_data }
-    }
+    const PRIVATE_DATA: usize = offset_of!(Self, private_data);
 }
 
 impl Counter {
@@ -151,7 +150,7 @@ fn a_panicking_call_also_poisons_borrowed_handles() {
         assert_eq!(status, AdbcStatusCode::from(Status::Internal), "{kind}");
         assert!(!called, "must not reuse the poisoned {kind}");
         assert_eq!(unsafe { release_handle(handle, null()) }, ADBC_STATUS_OK);
-        assert!(unsafe { *Counter::private_data(handle) }.is_null());
+        assert!(unsafe { (*handle).private_data }.is_null());
     }
 }
 
@@ -372,17 +371,18 @@ fn a_forked_child_ignores_what_the_parents_threads_hold() {
             }
         }
     }
-    struct Handle(*mut c_void);
+    struct Handle {
+        private_data: *mut c_void,
+    }
     impl FfiHandle for Handle {
         type State = State;
         const KIND: &'static str = "database";
-
-        fn private_data(handle: *mut Self) -> *mut *mut c_void {
-            unsafe { &raw mut (*handle).0 }
-        }
+        const PRIVATE_DATA: usize = offset_of!(Self, private_data);
     }
 
-    let mut handle = Handle(null());
+    let mut handle = Handle {
+        private_data: null(),
+    };
     let exported = Exported::new(State(std::process::id()));
     unsafe { populate(&raw mut handle, exported) }.unwrap();
     let object = unsafe { object(&raw mut handle) }.unwrap();
