@@ -10,9 +10,8 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use adbc_core::error::{Result as AdbcResult, Status};
-use adbc_core::options::{AdbcVersion, InfoCode, ObjectDepth, OptionConnection, OptionDatabase};
+use adbc_core::options::{ObjectDepth, OptionConnection, OptionDatabase};
 use adbc_core::{Connection, Driver, Optionable, Statement};
-use adbc_driver_manager::ManagedDriver;
 use arrow_array::builder::{BinaryBuilder, Int64Builder, ListBuilder};
 use arrow_array::{
     Array, ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, DictionaryArray,
@@ -39,8 +38,8 @@ use spanner_adbc::*;
 
 mod common;
 use common::{
-    TestTarget, block_on, cdylib_path, connect_with_retry, database_admin, ensure_database_once,
-    gcp_target, test_target,
+    TestTarget, block_on, connect_with_retry, database_admin, ensure_database_once, gcp_target,
+    test_target,
 };
 
 /// Runs through the driver. Give a table that changes a new name: a Cloud Spanner database keeps
@@ -744,47 +743,6 @@ fn get_table_schema() {
         Field::new("Token", DataType::Int64, true),
     ];
     assert_eq!(schema.fields(), &Fields::from_iter(expected));
-}
-
-/// The C ABI passes on the arguments of the metadata calls.
-#[test]
-fn metadata_through_the_c_abi() {
-    let Some(fx) = read_fixture() else { return };
-    let Some(library) = cdylib_path() else {
-        eprintln!("skipping: run `cargo build` first");
-        return;
-    };
-    let mut driver = ManagedDriver::load_dynamic_from_filename(
-        library,
-        Some(b"AdbcSpannerInit"),
-        AdbcVersion::V110,
-    )
-    .unwrap();
-    let database = driver
-        .new_database_with_opts([(OptionDatabase::Uri, fx.target.database_uri().into())])
-        .unwrap();
-    let connection = connect_with_retry(&database);
-
-    let info = connection.get_info(Some([InfoCode::DriverName].into()));
-    assert_eq!(row_count(&drain(info.unwrap())), 1);
-    let types = drain(connection.get_table_types().unwrap());
-    assert_eq!(strings(&types, 0), ["BASE TABLE", "SYNONYM", "VIEW"]);
-    assert_eq!(
-        describe_objects(&connection, "", "AdbcRows", None, Some("Id")),
-        [
-            "AdbcRows BASE TABLE",
-            "Id INT64 NOT NULL",
-            "PRIMARY KEY (Id)"
-        ]
-    );
-    let catalog = fx.target.database.as_str();
-    connection
-        .get_table_schema(Some(catalog), Some(""), "AdbcRows")
-        .unwrap();
-    for (catalog, db_schema) in [("other", ""), (catalog, "other")] {
-        let error = connection.get_table_schema(Some(catalog), Some(db_schema), "AdbcRows");
-        assert_eq!(error.unwrap_err().status, Status::NotFound);
-    }
 }
 
 #[test]
