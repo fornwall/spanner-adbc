@@ -9,7 +9,6 @@ without one. Set `ADBC_TEST_REQUIRE_TARGET=1`, as CI does, to make them fail ins
 | [Integration](#backends), emulator | `scripts/with-emulator.sh cargo test --test integration --test ffi_lifecycle` |
 | [Integration](#backends), Omni | `scripts/with-omni.sh cargo test --test integration --test ffi_lifecycle` |
 | [Python package](#python-package) | `scripts/with-emulator.sh python -m pytest python/tests` |
-| [Transport faults](#transport-faults) | `scripts/with-toxiproxy.sh cargo test --test resilience` |
 | Scripts, workflows and pins | `python3 -m unittest discover -s scripts/tests` |
 | [ADBC C++ conformance](../adbc-validation/README.md) | `scripts/run-adbc-validation.sh` |
 | [Foundry types and features](../foundry-validation/README.md) | `scripts/run-foundry-validation.sh` |
@@ -83,13 +82,6 @@ scripts/with-emulator.sh python -m pytest python/tests -v
 The library is `libspanner_adbc.dylib` on macOS and `spanner_adbc.dll` on Windows. Repeat the first
 three steps after changing the driver. The suite also runs the Python README's examples. It works
 with the emulator and Omni, not Cloud Spanner.
-
-## Transport faults
-
-[`tests/resilience.rs`](../tests/resilience.rs) breaks connections to an emulator with
-[Toxiproxy](https://github.com/Shopify/toxiproxy). It needs a host that can reach Docker container
-IPs, as Linux can. It only covers TCP faults: gRPC errors, retry limits and timeouts are tested in
-[`tests/mock_spanner.rs`](../tests/mock_spanner.rs).
 
 ## Fuzzing
 

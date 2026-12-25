@@ -22,7 +22,6 @@ case "$arguments" in
     [ "$name" != "$TAKEN" ] || exit 1
     echo "own-$name" ;;
   "start own-$UNSTARTABLE") exit 1 ;;
-  "inspect "*) echo 172.17.0.2 ;;
   "start "* | "exec "* | "rm "*) ;;
   *) exit 99 ;;
 esac
@@ -37,11 +36,8 @@ esac
 '''
 
 WRAPPERS = {
-    "with-emulator.sh": ({"SPANNER_EMULATOR_HOST": "localhost:9010"}, ["own-emulator"]),
-    "with-omni.sh": ({"SPANNER_OMNI_ENDPOINT": "http://localhost:15000"}, ["own-omni"]),
-    "with-toxiproxy.sh": (
-        {"SPANNER_EMULATOR_HOST": "127.0.0.1:8666"}, ["own-emulator", "own-toxiproxy"],
-    ),
+    "with-emulator.sh": ({"SPANNER_EMULATOR_HOST": "localhost:9010"}, "own-emulator"),
+    "with-omni.sh": ({"SPANNER_OMNI_ENDPOINT": "http://localhost:15000"}, "own-omni"),
 }
 
 
@@ -61,7 +57,6 @@ class Backends(unittest.TestCase):
             "CURL": "0",
             "SPANNER_EMULATOR_CONTAINER": "emulator",
             "SPANNER_OMNI_CONTAINER": "omni",
-            "TOXIPROXY_CONTAINER": "toxiproxy",
         }
 
     def fake(self, name, script):
@@ -85,19 +80,18 @@ class Backends(unittest.TestCase):
             "SPANNER_OMNI_ENDPOINT": "http://other:15000",
             "SPANNER_GCP_DATABASE": "other.instance.database",
         }
-        for wrapper, (backend, containers) in WRAPPERS.items():
+        for wrapper, (backend, container) in WRAPPERS.items():
             with self.subTest(wrapper):
                 result = self.run_script(wrapper, "sh", "-c", "env; exit 23", **others)
                 self.assertEqual(result.returncode, 23, result.stderr)
                 variables = dict(line.split("=", 1) for line in result.stdout.splitlines())
                 self.assertEqual({k: v for k, v in variables.items() if k in others}, backend)
-                self.assertEqual(self.removed(), containers)
+                self.assertEqual(self.removed(), [container])
 
     def test_only_containers_that_a_wrapper_created_are_removed(self):
         for wrapper, failure, removed in (
             ("with-emulator.sh", {"TAKEN": "emulator"}, []),
             ("with-omni.sh", {"TAKEN": "omni"}, []),
-            ("with-toxiproxy.sh", {"TAKEN": "toxiproxy"}, ["own-emulator"]),
             ("with-emulator.sh", {"UNSTARTABLE": "emulator"}, ["own-emulator"]),
         ):
             with self.subTest(wrapper, **failure):

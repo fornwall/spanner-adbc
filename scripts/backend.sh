@@ -1,9 +1,6 @@
 #!/usr/bin/env bash
 # Sourced by the scripts that need a Spanner backend.
 
-EMULATOR_IMAGE=gcr.io/cloud-spanner-emulator/emulator
-containers=()
-
 # Start a container that is removed on exit, and set $container to its ID.
 # Usage: start_container <docker create arguments>
 start_container() {
@@ -14,8 +11,7 @@ start_container() {
   # Creating fails if the name is taken, so only containers of our own are ever removed. That
   # includes one that can't start because its port is in use.
   container="$(docker --host "$host" --config /nonexistent create "$@")"
-  containers+=("$container")
-  trap 'docker rm -fv "${containers[@]}" >/dev/null || true' EXIT
+  trap 'docker rm -fv "$container" >/dev/null || true' EXIT
   docker start "$container" >/dev/null
 }
 
@@ -40,7 +36,7 @@ request() {
 start_emulator() {
   # The tests' admin client expects REST on 9020 when gRPC is on 9010.
   start_container --pull always --name "${SPANNER_EMULATOR_CONTAINER:-spanner-adbc-emulator}" \
-    -p 127.0.0.1:9010:9010 -p 127.0.0.1:9020:9020 "$EMULATOR_IMAGE"
+    -p 127.0.0.1:9010:9010 -p 127.0.0.1:9020:9020 gcr.io/cloud-spanner-emulator/emulator
   wait_for request http://localhost:9020/v1/projects/emulator/instanceConfigs
   unset SPANNER_OMNI_ENDPOINT SPANNER_GCP_DATABASE
   export SPANNER_EMULATOR_HOST=localhost:9010
