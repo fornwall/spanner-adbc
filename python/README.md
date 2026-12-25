@@ -146,8 +146,8 @@ the ADBC status for each Spanner error code, and `exc.details` has the numeric c
 ## DataFrames
 
 `fetch_arrow_table()` and `fetch_df()` load the whole result into memory. `fetch_record_batch()`
-returns a reader that streams it while the cursor is open. With Polars 2.0, `fetch_polars()` returns
-a struct `Series`, so use `pl.from_arrow(cur.fetch_arrow_table())` or `pl.read_database()` instead.
+returns a reader that streams it while the cursor is open. `fetch_polars()` needs
+`adbc-driver-manager` 1.13; older versions return a struct `Series` instead of a `DataFrame`.
 
 pandas and Polars accept the connection directly:
 
