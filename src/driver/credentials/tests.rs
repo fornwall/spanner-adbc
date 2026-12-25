@@ -77,7 +77,6 @@ fn emulator_mode_refuses_every_credential_option_and_a_quota_project() {
 fn a_token_that_never_arrives_is_unauthenticated() {
     let mut db = database_with_path();
     db.endpoint = Some("https://127.0.0.1:1".into());
-    db.connect_timeout_secs = Some(0.5);
     db.keyfile_json = Some(
         serde_json::json!({
             "type": "authorized_user",
@@ -88,10 +87,19 @@ fn a_token_that_never_arrives_is_unauthenticated() {
         })
         .to_string(),
     );
-    let error = db.connect_with(None).unwrap_err();
+    // The deadline must leave time for one refused fetch, however slow the machine is.
+    let mut seconds = 0.125;
+    let error = loop {
+        db.connect_timeout_secs = Some(seconds);
+        let error = db.connect_with(None).unwrap_err();
+        if error.status != Status::Timeout || seconds > 30.0 {
+            break error;
+        }
+        seconds *= 2.0;
+    };
     assert_eq!(error.status, Status::Unauthenticated, "{}", error.message);
     for needle in [
-        "timed out after 0.5s",
+        &format!("timed out after {seconds}s"),
         "the configured credentials supplied no access token",
         "refused",
     ] {
