@@ -294,25 +294,21 @@ impl Connection for SpannerConnection {
         let bound = self.config.read_staleness.timestamp_bound();
         // The query's result metadata has the types, at the precision the connection's queries
         // stream, and INFORMATION_SCHEMA the NOT NULL columns. Both read at the same bound.
-        let (selected, columns) =
-            self.config
-                .timeouts
-                .block_on_query(&self.runtime, &self.cancel.current(), async {
-                    Ok(futures_util::join!(
-                        query_single_use(
-                            &self.client,
-                            bound.clone(),
-                            select,
-                            self.config.timestamp_precision
-                        ),
-                        query_single_use(
-                            &self.client,
-                            bound,
-                            lookup,
-                            TimestampPrecision::default()
-                        ),
-                    ))
-                })?;
+        let (selected, columns) = self.config.timeouts.block_on_query(
+            &self.runtime,
+            &self.cancel.current(),
+            async || {
+                Ok(futures_util::join!(
+                    query_single_use(
+                        &self.client,
+                        bound.clone(),
+                        select,
+                        self.config.timestamp_precision
+                    ),
+                    query_single_use(&self.client, bound, lookup, TimestampPrecision::default()),
+                ))
+            },
+        )?;
         match selected {
             Ok(batch) => with_declared_nullability(batch.schema_ref(), &columns?),
             // A missing table is INVALID_ARGUMENT ("Table not found") from the query analyzer, but
@@ -442,7 +438,7 @@ impl Connection for SpannerConnection {
         let reader = self.config.timeouts.block_on_query(
             &self.runtime,
             &self.cancel.current(),
-            async move {
+            async move || {
                 let result_set = partition.execute(&client).await.map_err(from_spanner)?;
                 stream_query(
                     runtime,

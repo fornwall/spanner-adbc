@@ -71,7 +71,7 @@ impl SpannerStatement {
         }
         // The update timeout covers the whole transaction.
         let outcome = self
-            .block_on_update(async {
+            .block_on_update(async || {
                 runner
                     .build()
                     .run(async |transaction: ReadWriteTransaction| {
@@ -164,7 +164,7 @@ impl SpannerStatement {
                 self.config.request.exclude_txn_from_change_streams,
             )
             .build();
-        self.block_on_update(async {
+        self.block_on_update(async || {
             transaction
                 .execute_update(statement)
                 .await

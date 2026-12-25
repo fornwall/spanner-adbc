@@ -112,18 +112,18 @@ impl SpannerStatement {
         }
     }
 
-    /// Run `future` within the query timeout, cancellable through this statement.
-    fn block_on_query<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+    /// Run `operation` within the query timeout, cancellable through this statement.
+    fn block_on_query<T>(&self, operation: impl AsyncFnOnce() -> Result<T>) -> Result<T> {
         self.config
             .timeouts
-            .block_on_query(&self.runtime, &self.cancel.current(), future)
+            .block_on_query(&self.runtime, &self.cancel.current(), operation)
     }
 
-    /// Run `future` within the update timeout, cancellable through this statement.
-    fn block_on_update<T>(&self, future: impl Future<Output = Result<T>>) -> Result<T> {
+    /// Run `operation` within the update timeout, cancellable through this statement.
+    fn block_on_update<T>(&self, operation: impl AsyncFnOnce() -> Result<T>) -> Result<T> {
         self.config
             .timeouts
-            .block_on_update(&self.runtime, &self.cancel.current(), future)
+            .block_on_update(&self.runtime, &self.cancel.current(), operation)
     }
 
     /// The connection's database id: the only catalog, as `get_objects` reports it.
@@ -163,7 +163,7 @@ impl SpannerStatement {
         let read_bound = self.config.read_staleness.timestamp_bound();
         let precision = self.config.timestamp_precision;
         let statement = self.build_query_statement(sql, true)?;
-        let probe = query_single_use(&self.client, read_bound, statement, precision);
+        let probe = || query_single_use(&self.client, read_bound, statement, precision);
         Ok(self.block_on_query(probe)?.schema())
     }
 
@@ -178,15 +178,17 @@ impl SpannerStatement {
         )?;
         // In autocommit mode the query has a snapshot of its own.
         let read_timestamp = lock_txn(&self.txn).read_timestamp()?.unwrap_or_default();
-        let reader = self.block_on_query(stream_bound_query(
-            self.runtime.clone(),
-            self.cancel.current(),
-            self.snapshot(read_timestamp),
-            statements,
-            self.rows_per_batch,
-            self.config.timestamp_precision,
-            self.config.timeouts.fetch_timeout(),
-        ))?;
+        let reader = self.block_on_query(|| {
+            stream_bound_query(
+                self.runtime.clone(),
+                self.cancel.current(),
+                self.snapshot(read_timestamp),
+                statements,
+                self.rows_per_batch,
+                self.config.timestamp_precision,
+                self.config.timeouts.fetch_timeout(),
+            )
+        })?;
         Ok(Box::new(reader))
     }
 
@@ -207,7 +209,7 @@ impl SpannerStatement {
         let read_timestamp = lock_txn(&self.txn).read_timestamp()?;
         // `stream_query` pulls the first batch, within the query timeout; a background task pulls
         // the rest, each within the fetch timeout.
-        let reader = self.block_on_query(async {
+        let reader = self.block_on_query(async || {
             let result_set = match read_timestamp {
                 Some(read_timestamp) => {
                     self.snapshot(read_timestamp)
@@ -257,7 +259,7 @@ impl SpannerStatement {
                 "cannot execute DDL: the connection is read-only",
             ));
         }
-        self.block_on_update(self.admin.update_ddl(&self.database, statements))
+        self.block_on_update(|| self.admin.update_ddl(&self.database, statements))
     }
 
     fn sql(&self) -> Result<&str> {
@@ -360,7 +362,7 @@ impl SpannerStatement {
         // Baked into the batch transaction, so every partition reads at this bound.
         let bound = self.config.read_staleness.multi_use_timestamp_bound();
 
-        let (schema, partitions) = self.block_on_query(async {
+        let (schema, partitions) = self.block_on_query(async || {
             let plan_rs = crate::staleness::single_use(&self.client, bound.clone())
                 .execute_query(plan_stmt)
                 .await
@@ -440,7 +442,7 @@ impl SpannerStatement {
             .build();
         // Plan against the schema version the query will read, as `plan_query_schema` does.
         let read_bound = self.config.read_staleness.timestamp_bound();
-        self.block_on_query(async {
+        self.block_on_query(async || {
             let result_set = crate::staleness::single_use(&self.client, read_bound)
                 .execute_query(plan_statement)
                 .await
@@ -467,7 +469,7 @@ impl SpannerStatement {
             self.config.retry,
         )
         .build();
-        self.block_on_query(async {
+        self.block_on_query(async || {
             let outcome = runner
                 .run(async |transaction: ReadWriteTransaction| {
                     let result_set = transaction.execute_query(plan_stmt.clone()).await?;

@@ -170,7 +170,7 @@ pub(crate) fn get_objects(
     let constraints = pattern_query(config, CONSTRAINTS_SQL, &[schema, table]);
 
     let bound = config.read_staleness.multi_use_timestamp_bound();
-    let (tables, details) = config.timeouts.block_on_query(runtime, cancel, async {
+    let (tables, details) = config.timeouts.block_on_query(runtime, cancel, async || {
         // The queries share one snapshot.
         let txn = crate::staleness::multi_use(client, bound).await?;
         let tables = query_txn(&txn, tables).await?;

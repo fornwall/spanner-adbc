@@ -25,7 +25,7 @@ use crate::options::{
     F64Range, bool_option, f64_option, impl_typed_option_getters, non_empty_string_option, shown,
     string_option,
 };
-use crate::runtime::{SharedRuntime, block_on, new_runtime};
+use crate::runtime::{SharedRuntime, block_on, boxed, new_runtime};
 use crate::timeout::with_timeout;
 use crate::{
     OPTION_ACCESS_TOKEN, OPTION_EMULATOR, OPTION_ENDPOINT, OPTION_IMPERSONATE_DELEGATES,
@@ -234,7 +234,7 @@ impl SpannerDatabase {
 
         let mut token_failure = None;
         let token_failure_slot = &mut token_failure;
-        let build = async move {
+        let build = boxed(async move || {
             // One credential, and so one token cache, for every channel and the admin client.
             let credentials = self.build_credentials(choice, credentials_json)?;
             first_token(&credentials, token_failure_slot).await?;
@@ -255,7 +255,7 @@ impl SpannerDatabase {
                 database,
                 admin: Arc::new(admin::DatabaseAdmin::new(endpoint, credentials)),
             })
-        };
+        });
         // The client retries session creation without limit while the endpoint is unreachable,
         // so only this deadline ends such a connect. Expiry drops, and so cancels, the build.
         let Some(limit) = self.connect_timeout() else {
@@ -466,8 +466,8 @@ impl SpannerDatabase {
             .connect_timeout()
             .map_or(CHECK_TIMEOUT, |limit| CHECK_TIMEOUT.min(limit / 2));
         let query = "SELECT 1".into();
-        let check = query_single_use(&connected.client, None, query, Default::default());
-        let check = with_timeout(Some(limit), OPTION_RPC_TIMEOUT_CONNECT, check);
+        let check = || query_single_use(&connected.client, None, query, Default::default());
+        let check = with_timeout(Some(limit), OPTION_RPC_TIMEOUT_CONNECT, boxed(check));
         match block_on(&self.runtime, check) {
             Ok(_) => true,
             // An account that may only write. New clients would be refused as well.

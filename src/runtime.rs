@@ -139,6 +139,16 @@ fn cancelled_err() -> Error {
     )
 }
 
+/// Build the future of `operation` on the heap. The client's futures take tens of kilobytes, and a
+/// host's thread may have only 128 KiB of stack, the default with musl. Inlining this would keep
+/// the frame that builds the future on the stack while it runs.
+#[inline(never)]
+pub(crate) fn boxed<'a, T>(
+    operation: impl AsyncFnOnce() -> T + 'a,
+) -> Pin<Box<dyn Future<Output = T> + 'a>> {
+    Box::pin(operation())
+}
+
 /// Run `future` on the shared runtime, giving latched cancellation priority over completion.
 pub(crate) fn block_on_cancellable<T>(
     runtime: &DriverRuntime,
@@ -146,9 +156,6 @@ pub(crate) fn block_on_cancellable<T>(
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
     let mut result = None;
-    // Client/retry/conversion futures can exceed a host thread's 2 MiB stack in debug builds.
-    // Boxing keeps the synchronous bridge's frame small.
-    let future = Box::pin(future);
     let operation = Box::pin(async { result = Some(future.await) });
     run_unless_cancelled(runtime, cancel, operation)?;
     result.unwrap_or_else(|| Err(cancelled_err()))

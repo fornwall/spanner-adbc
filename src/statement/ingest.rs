@@ -52,7 +52,8 @@ impl SpannerStatement {
         let (db_schema, name) = self.ingest_target(table);
         let lookup = table_columns_query(&self.config, db_schema, name);
         let precision = TimestampPrecision::default();
-        let found = self.block_on_query(query_single_use(&self.client, None, lookup, precision))?;
+        let found =
+            self.block_on_query(|| query_single_use(&self.client, None, lookup, precision))?;
         Ok(found.num_rows() > 0)
     }
 
@@ -306,7 +307,7 @@ impl SpannerStatement {
         let precision = TimestampPrecision::default();
         // Bounded as a write, so that the update timeout covers a whole append.
         let planned =
-            self.block_on_update(query_single_use(&self.client, None, plan, precision))?;
+            self.block_on_update(|| query_single_use(&self.client, None, plan, precision))?;
         Ok(planned.schema())
     }
 
@@ -367,7 +368,7 @@ impl SpannerStatement {
             )
             .build();
         let mut applied = 0_i64;
-        self.block_on_update(async {
+        self.block_on_update(async || {
             let mut stream = transaction
                 .execute_streaming(groups)
                 .await

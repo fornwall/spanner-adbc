@@ -112,7 +112,7 @@ pub(crate) fn run_batch_txn(
         config.retry,
     )
     .build();
-    let transaction = async {
+    let transaction = async || {
         let outcome = runner
             .run(async |transaction: ReadWriteTransaction| {
                 transaction.buffer(mutations.iter().cloned())?;
@@ -160,7 +160,7 @@ pub(crate) fn write_mutations_txn(
                 .apply_to_write_only(client.write_only_transaction()),
         )
         .build();
-    let commit = async {
+    let commit = async || {
         let response = transaction.write(mutations).await.map_err(from_spanner)?;
         // Present only when `spanner.commit_stats` is enabled.
         config

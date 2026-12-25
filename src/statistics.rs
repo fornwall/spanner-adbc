@@ -74,7 +74,7 @@ pub(crate) fn collect_statistics(
     // One cancel signal and query deadline cover discovery and every scan, as for `get_objects`.
     let (prepared, batches) = config
         .timeouts
-        .block_on_query(runtime, cancel, async move {
+        .block_on_query(runtime, cancel, async move || {
             // Discovery and aggregate scans share one snapshot, including for stale reads.
             let txn = crate::staleness::multi_use(client, bound).await?;
             let prepared = prepare_tables(&query_txn(&txn, discovery).await?)?;

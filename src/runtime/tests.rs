@@ -1,4 +1,7 @@
 use super::*;
+use adbc_core::options::{ObjectDepth, OptionStatement, OptionValue};
+use adbc_core::{Connection, Optionable, Statement};
+use arrow_array::{ArrayRef, Int64Array, RecordBatch};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -55,6 +58,38 @@ fn a_current_thread_runtimes_blocking_threads_can_connect() {
         catalog
     }));
     assert_eq!(connected.unwrap(), "d");
+}
+
+/// Threads have 128 KiB of stack by default with musl, where the released library needs 98 KiB.
+/// Debug builds, as here, need about 450, and 900 if the calls build their futures on the stack.
+#[test]
+fn the_deepest_calls_fit_on_a_small_stack() {
+    let server = crate::mock_server::MockServer::serve(spanner_grpc_mock::MockSpanner::new());
+    let calls = || {
+        // The server refuses all but the connection. Sending a request is the deepest part.
+        let mut connection = server.connect();
+        let objects = connection.get_objects(ObjectDepth::All, None, None, None, None, None);
+        assert!(objects.is_err());
+        let mut statement = connection.new_statement().unwrap();
+        statement.set_sql_query("SELECT 1").unwrap();
+        assert!(statement.execute().is_err());
+        let table = OptionValue::from("t");
+        statement
+            .set_option(OptionStatement::TargetTable, table)
+            .unwrap();
+        let ids: ArrayRef = Arc::new(Int64Array::from(vec![1]));
+        statement
+            .bind(RecordBatch::try_from_iter([("id", ids)]).unwrap())
+            .unwrap();
+        assert!(statement.execute_update().is_err());
+    };
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .name("a small stack".into())
+            .stack_size(640 << 10)
+            .spawn_scoped(scope, calls)
+            .unwrap();
+    });
 }
 
 /// Blocking the thread that drives a current-thread runtime would stall its tasks, so Tokio
