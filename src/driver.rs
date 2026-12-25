@@ -9,7 +9,7 @@ use uri::{URI_FORM, is_plaintext_endpoint};
 pub(crate) use uri::{URI_QUERY_OPTIONS, URI_SECRET_OPTIONS, ensure_scheme};
 
 use adbc_core::constants::{ADBC_OPTION_PASSWORD, ADBC_OPTION_URI, ADBC_OPTION_USERNAME};
-use adbc_core::error::{Error, Result, Status};
+use adbc_core::error::{Result, Status};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Driver, Optionable};
 use google_cloud_spanner::client::{DatabaseClient, Spanner, SpannerBuilderExt};
@@ -20,11 +20,13 @@ use crate::error::{
     err, from_builder, from_spanner, invalid_argument, invalid_state, not_found, option_not_set,
     unknown_option, unsupported,
 };
+use crate::metadata::query_single_use;
 use crate::options::{
     F64Range, bool_option, f64_option, impl_typed_option_getters, non_empty_string_option, shown,
     string_option,
 };
 use crate::runtime::{SharedRuntime, block_on, new_runtime};
+use crate::timeout::with_timeout;
 use crate::{
     OPTION_ACCESS_TOKEN, OPTION_EMULATOR, OPTION_ENDPOINT, OPTION_IMPERSONATE_DELEGATES,
     OPTION_IMPERSONATE_LIFETIME, OPTION_IMPERSONATE_SCOPES, OPTION_IMPERSONATE_TARGET_PRINCIPAL,
@@ -37,6 +39,12 @@ use std::time::{Duration, Instant};
 /// The [`OPTION_RPC_TIMEOUT_CONNECT`] default. A healthy connect takes well under a second; this
 /// leaves room for a slow first token fetch and several retries of a transient failure.
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long new connections reuse the shared client stack without checking it.
+const CHECK_INTERVAL: Duration = Duration::from_secs(30);
+
+/// The most a check may take, so that dead sockets delay a new connection by seconds.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The Spanner ADBC driver, which creates [`SpannerDatabase`]s.
 ///
@@ -99,7 +107,8 @@ impl Driver for SpannerDriver {
 /// The client stack (gRPC channels, credentials and the [`DatabaseClient`] with its multiplexed
 /// session) is built lazily on the first connection and shared by every later one. Setting any
 /// database option discards it, so the next connection rebuilds it; `SPANNER_EMULATOR_HOST` is
-/// therefore read when the stack is built, not per connection.
+/// therefore read when the stack is built, not per connection. A new connection also replaces a
+/// stack that has stopped working, which connections that are already open keep using.
 ///
 /// [`Debug`] shows only whether each credential field is set.
 pub struct SpannerDatabase {
@@ -123,9 +132,9 @@ pub struct SpannerDatabase {
     quota_project: Option<String>,
     /// [`OPTION_RPC_TIMEOUT_CONNECT`] as set; `None` means the default and `0` no deadline.
     connect_timeout_secs: Option<f64>,
-    /// The shared client stack, or when building it last failed and why. Built by the first
-    /// connection and cleared by `set_option`.
-    connected: Mutex<Option<std::result::Result<Connected, (Instant, Error)>>>,
+    /// The shared client stack and when it was last built or checked, or why building it failed
+    /// and when. Built by the first connection and cleared by `set_option`.
+    connected: Mutex<Option<(Instant, Result<Connected>)>>,
 }
 
 impl std::fmt::Debug for SpannerDatabase {
@@ -155,7 +164,7 @@ impl std::fmt::Debug for SpannerDatabase {
                 "connected",
                 // `connect_shared` holds the lock while connecting; don't wait for it.
                 &match self.connected.try_lock() {
-                    Ok(cached) => matches!(*cached, Some(Ok(_))).then_some("<client stack>"),
+                    Ok(cached) => matches!(*cached, Some((_, Ok(_)))).then_some("<client stack>"),
                     Err(TryLockError::WouldBlock) => Some("<connecting>"),
                     Err(TryLockError::Poisoned(_)) => Some("<poisoned>"),
                 },
@@ -186,15 +195,17 @@ impl SpannerDatabase {
         }
     }
 
-    /// Build the client stack from the current options, within [`OPTION_RPC_TIMEOUT_CONNECT`].
+    /// Build the client stack from the current options, within [`OPTION_RPC_TIMEOUT_CONNECT`] of
+    /// `started`.
     ///
     /// `SPANNER_EMULATOR_HOST` enables emulator mode and replaces any configured endpoint.
-    pub(crate) fn connect(&self) -> Result<Connected> {
-        self.connect_with(std::env::var("SPANNER_EMULATOR_HOST").ok().as_deref())
+    pub(crate) fn connect(&self, started: Instant) -> Result<Connected> {
+        let emulator_host = std::env::var("SPANNER_EMULATOR_HOST").ok();
+        self.connect_with(emulator_host.as_deref(), started)
     }
 
     /// [`Self::connect`] with `emulator_host` as the value of `SPANNER_EMULATOR_HOST`.
-    fn connect_with(&self, emulator_host: Option<&str>) -> Result<Connected> {
+    fn connect_with(&self, emulator_host: Option<&str>, started: Instant) -> Result<Connected> {
         let Target {
             database,
             endpoint,
@@ -250,9 +261,10 @@ impl SpannerDatabase {
         let Some(limit) = self.connect_timeout() else {
             return block_on(&self.runtime, build);
         };
+        let left = limit.saturating_sub(started.elapsed());
         // The timer must be created inside the runtime.
         let Ok(connected) = block_on(&self.runtime, async {
-            Ok(tokio::time::timeout(limit, build).await)
+            Ok(tokio::time::timeout(left, build).await)
         })?
         else {
             let expired = format!(
@@ -414,8 +426,9 @@ impl SpannerDatabase {
         })
     }
 
-    /// Return the shared client stack, building it on first use. Calls made before a failed build
-    /// ended share its failure; the next call builds again.
+    /// Return the shared client stack, building it on first use and again if a check finds that it
+    /// stopped working. Calls made before a failed build ended share its failure; the next call
+    /// builds again.
     fn connect_shared(&self, called: Instant) -> Result<Connected> {
         // Holding the lock through the build avoids duplicate client stacks. Only caller threads
         // take it, so the build cannot deadlock with tasks on the driver's runtime. A build that
@@ -424,15 +437,42 @@ impl SpannerDatabase {
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        match &*cached {
-            Some(Ok(connected)) => return Ok(connected.clone()),
+        let started = Instant::now();
+        match &mut *cached {
+            Some((checked, Ok(connected))) => {
+                // In a forked child, the connection reports the fork when it is used.
+                if started - *checked < CHECK_INTERVAL || self.runtime.forked() {
+                    return Ok(connected.clone());
+                }
+                if self.still_works(connected) {
+                    *checked = Instant::now();
+                    return Ok(connected.clone());
+                }
+            }
             // Building again for each waiting call would add a whole connect timeout every time.
-            Some(Err((failed, error))) if *failed > called => return Err(error.clone()),
+            Some((failed, Err(error))) if *failed > called => return Err(error.clone()),
             _ => {}
         }
-        let connected = self.connect();
-        *cached = Some(connected.clone().map_err(|error| (Instant::now(), error)));
+        let connected = self.connect(started);
+        *cached = Some((Instant::now(), connected.clone()));
         connected
+    }
+
+    /// Whether the client stack still answers a query. It doesn't recover from sockets that died
+    /// unnoticed, a session lost with a recreated database or a refused token refresh.
+    fn still_works(&self, connected: &Connected) -> bool {
+        // Half of a short connect timeout leaves the other half for a rebuild.
+        let limit = self
+            .connect_timeout()
+            .map_or(CHECK_TIMEOUT, |limit| CHECK_TIMEOUT.min(limit / 2));
+        let query = "SELECT 1".into();
+        let check = query_single_use(&connected.client, None, query, Default::default());
+        let check = with_timeout(Some(limit), OPTION_RPC_TIMEOUT_CONNECT, check);
+        match block_on(&self.runtime, check) {
+            Ok(_) => true,
+            // An account that may only write. New clients would be refused as well.
+            Err(error) => error.status == Status::Unauthorized,
+        }
     }
 
     /// Create a connection for a call made at `called`, which the C ABI takes before waiting for

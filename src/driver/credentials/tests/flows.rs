@@ -360,9 +360,26 @@ fn permanent_token_failure_is_unauthenticated_without_response_secrets() {
     let mut db = database_with_path();
     db.endpoint = Some("https://127.0.0.1:1".into());
     db.keyfile_json = Some(user_json(&url).to_string());
-    let error = db.connect_with(None).unwrap_err();
+    let error = db.connect_with(None, Instant::now()).unwrap_err();
     assert_eq!(error.status, Status::Unauthenticated, "{}", error.message);
     assert!(!error.message.contains("SECRET"), "{}", error.message);
     assert!(!error.message.contains("timed out"), "{}", error.message);
     assert_eq!(server.join().unwrap().len(), 1);
+}
+
+/// The auth library stops refreshing a token after a permanent error, so only new credentials help.
+#[test]
+fn a_new_connection_replaces_a_refused_token() {
+    let (url, tokens) = token_server(vec![
+        ("/token", 200, access_token_response("first")),
+        ("/token", 200, access_token_response("second")),
+    ]);
+    let server = BreakableServer::start();
+    let mut db = database_with_path();
+    db.endpoint = Some(server.endpoint().into());
+    db.keyfile_json = Some(user_json(&url).to_string());
+    db.new_connection().unwrap();
+    server.break_clients(&db, Breakage::TokenRefused);
+    query(&mut db.new_connection().unwrap()).unwrap();
+    assert_eq!(tokens.join().unwrap().len(), 2);
 }

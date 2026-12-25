@@ -29,6 +29,10 @@ Rules for values:
 The first connection builds the client that later connections share. Changing a database option
 only affects connections created after that.
 
+Open connections can keep failing or hanging after the network silently drops them, the database is
+recreated or a token refresh is refused. Replace them: at most 30 seconds later, new connections
+work again.
+
 | Option | Values | Default | Effect |
 | --- | --- | --- | --- |
 | `uri` | `spanner://` URI | required | Database path, optionally with an endpoint and options; see [connection URIs](#connection-uris). |

@@ -1,13 +1,16 @@
 use super::*;
-use crate::driver::tests::{database_with_path, get, new_database, set};
+use crate::driver::tests::{
+    BreakableServer, Breakage, database_with_path, get, new_database, query, set,
+};
 use crate::runtime::new_runtime;
 use crate::{OPTION_IMPERSONATE_DELEGATES, OPTION_IMPERSONATE_LIFETIME, OPTION_IMPERSONATE_SCOPES};
-use adbc_core::Optionable;
 use adbc_core::error::Status;
 use adbc_core::options::{OptionDatabase, OptionValue};
+use adbc_core::{Database, Optionable};
 use google_cloud_gax::error::CredentialsError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
 
 mod flows;
 
@@ -62,7 +65,7 @@ fn emulator_mode_refuses_every_credential_option_and_a_quota_project() {
             let mut db = database_with_path();
             db.emulator = from_option;
             set(&mut db, option, value);
-            let error = db.connect_with(emulator_host).unwrap_err();
+            let error = db.connect_with(emulator_host, Instant::now()).unwrap_err();
             assert_eq!(error.status, Status::InvalidState, "{option}");
             for needle in ["emulator mode", cause, option] {
                 assert!(error.message.contains(needle), "{}", error.message);
@@ -91,7 +94,7 @@ fn a_token_that_never_arrives_is_unauthenticated() {
     let mut seconds = 0.125;
     let error = loop {
         db.connect_timeout_secs = Some(seconds);
-        let error = db.connect_with(None).unwrap_err();
+        let error = db.connect_with(None, Instant::now()).unwrap_err();
         if error.status != Status::Timeout || seconds > 30.0 {
             break error;
         }
@@ -382,7 +385,7 @@ fn anonymous_omni_refuses_a_quota_project() {
         db.quota_project = Some("my-billing-project".into());
         for error in [
             db.resolve_target(None).unwrap_err(),
-            db.connect_with(None).unwrap_err(),
+            db.connect_with(None, Instant::now()).unwrap_err(),
         ] {
             assert_eq!(error.status, Status::InvalidState, "{endpoint}");
             assert!(error.message.contains("Spanner Omni"), "{}", error.message);

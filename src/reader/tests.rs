@@ -125,7 +125,12 @@ fn pulling_a_batch_yields_between_rows_that_are_ready() {
     let (server, stream) = serve_rows(vec!["x".repeat(YIELD_BYTES / 2); 3]);
     drop(stream);
     let database = crate::mock_server::emulator_database(&server.endpoint);
-    let transaction = database.connect().unwrap().client.single_use().build();
+    let transaction = database
+        .connect(std::time::Instant::now())
+        .unwrap()
+        .client
+        .single_use()
+        .build();
     crate::runtime::new_runtime().unwrap().block_on(async {
         let mut rs = transaction.execute_query("SELECT c FROM T").await.unwrap();
         let schema = build_schema(rs.metadata(), TimestampPrecision::default()).unwrap();

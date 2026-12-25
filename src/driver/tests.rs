@@ -1,5 +1,10 @@
 use super::*;
+use crate::mock_server::{MockServer, emulator_database};
 use adbc_core::error::Status;
+use adbc_core::{Connection, Statement};
+use spanner_grpc_mock::MockSpanner;
+use spanner_grpc_mock::google::spanner::v1;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const URI: &str = "spanner:///projects/p/instances/i/databases/d";
 
@@ -25,8 +30,8 @@ pub(super) fn get(db: &SpannerDatabase, key: &str) -> Result<String> {
 /// the application can go on to connect correctly.
 #[test]
 fn a_panic_while_connecting_leaves_the_database_usable() {
-    let server = crate::mock_server::MockServer::serve(spanner_grpc_mock::MockSpanner::new());
-    let mut database = crate::mock_server::emulator_database(&server.endpoint);
+    let server = MockServer::serve(MockSpanner::new());
+    let mut database = emulator_database(&server.endpoint);
     let outer = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
@@ -51,7 +56,7 @@ fn omni_options_validate_before_connecting() {
         "spanner:///projects/default/instances/default/databases/test?spanner.instance_type=omni",
     );
     assert_eq!(db.get_option_string(key()).unwrap(), "omni");
-    let error = db.connect().unwrap_err();
+    let error = db.connect(Instant::now()).unwrap_err();
     assert_eq!(error.status, Status::InvalidState);
     assert!(
         error
@@ -68,7 +73,7 @@ fn omni_options_validate_before_connecting() {
     set(&mut db, OPTION_ENDPOINT, "http://localhost:15000");
     set(&mut db, OPTION_EMULATOR, "true");
     assert!(
-        db.connect()
+        db.connect(Instant::now())
             .unwrap_err()
             .message
             .contains("cannot be combined")
@@ -129,7 +134,7 @@ fn debug_redacts_credential_fields() {
 #[test]
 fn connecting_without_a_uri_names_the_accepted_form() {
     let db = new_database();
-    let error = db.connect().unwrap_err();
+    let error = db.connect(Instant::now()).unwrap_err();
     assert_eq!(error.status, Status::InvalidState);
     assert!(error.message.contains(URI_FORM), "{}", error.message);
 }
@@ -299,7 +304,7 @@ fn a_disabled_connect_timeout_still_reports_credential_errors() {
     let mut db = database_with_path();
     db.connect_timeout_secs = Some(0.0);
     db.keyfile_json = Some("not json".into());
-    let error = db.connect_with(None).unwrap_err();
+    let error = db.connect_with(None, Instant::now()).unwrap_err();
     assert_eq!(error.status, Status::InvalidArguments, "{}", error.message);
     assert!(
         error.message.contains("invalid credential JSON"),
@@ -420,4 +425,182 @@ fn the_emulator_host_replaces_a_configured_endpoint() {
     let target = db.resolve_target(Some("emulator:9010")).unwrap();
     assert_eq!(target.endpoint.as_deref(), Some("http://emulator:9010"));
     assert!(target.emulator);
+}
+
+/// How the first client stack a [`BreakableServer`] saw stops working. Later stacks work unless a
+/// variant says otherwise.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Breakage {
+    SessionLost,
+    TokenRefused,
+    /// Queries are accepted but never answered, as when the network drops a connection silently.
+    Silent,
+    /// The session is lost, and no new one is granted.
+    AccessRevoked,
+    /// The account may not run queries, whichever stack sends them.
+    QueriesDenied,
+}
+
+/// Answers every query with a row until it breaks. Each client stack creates one session.
+pub(super) struct BreakableServer {
+    server: MockServer,
+    breakage: Arc<Mutex<Option<Breakage>>>,
+    sessions: Arc<AtomicUsize>,
+    queries: Arc<AtomicUsize>,
+}
+
+impl BreakableServer {
+    pub(super) fn start() -> Self {
+        let breakage = Arc::new(Mutex::new(None));
+        let sessions = Arc::new(AtomicUsize::new(0));
+        let queries = Arc::new(AtomicUsize::new(0));
+        let mut mock = MockSpanner::new();
+        let (broken, created) = (breakage.clone(), sessions.clone());
+        mock.expect_create_session().returning(move |request| {
+            if let Some(Breakage::AccessRevoked) = *broken.lock().unwrap() {
+                return Err(tonic::Status::permission_denied("access was revoked"));
+            }
+            let number = created.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(tonic::Response::new(v1::Session {
+                name: format!("{}/sessions/{number}", request.into_inner().database),
+                multiplexed: true,
+                ..Default::default()
+            }))
+        });
+        let (broken, asked) = (breakage.clone(), queries.clone());
+        let unanswered = Mutex::new(Vec::new());
+        mock.expect_execute_streaming_sql()
+            .returning(move |request| {
+                asked.fetch_add(1, Ordering::SeqCst);
+                let (answer, response) = tokio::sync::mpsc::channel(1);
+                let on_first_stack = request.get_ref().session.ends_with("/sessions/1");
+                match *broken.lock().unwrap() {
+                    Some(Breakage::SessionLost | Breakage::AccessRevoked) if on_first_stack => {
+                        return Err(tonic::Status::not_found("Session not found"));
+                    }
+                    Some(Breakage::TokenRefused) if on_first_stack => {
+                        return Err(tonic::Status::unauthenticated("the token was revoked"));
+                    }
+                    Some(Breakage::Silent) if on_first_stack => {
+                        unanswered.lock().unwrap().push(answer);
+                    }
+                    Some(Breakage::QueriesDenied) => {
+                        return Err(tonic::Status::permission_denied("queries are not allowed"));
+                    }
+                    _ => answer.try_send(Ok(one_row())).unwrap(),
+                }
+                Ok(tonic::Response::new(response))
+            });
+        Self {
+            server: MockServer::serve(mock),
+            breakage,
+            sessions,
+            queries,
+        }
+    }
+
+    pub(super) fn endpoint(&self) -> &str {
+        &self.server.endpoint
+    }
+
+    /// Break the first client stack, and backdate its last check so that the next connection
+    /// makes another.
+    pub(super) fn break_clients(&self, database: &SpannerDatabase, breakage: Breakage) {
+        *self.breakage.lock().unwrap() = Some(breakage);
+        backdate_check(database);
+    }
+}
+
+fn backdate_check(database: &SpannerDatabase) {
+    database.connected.lock().unwrap().as_mut().unwrap().0 -= CHECK_INTERVAL;
+}
+
+fn one_row() -> v1::PartialResultSet {
+    let column = v1::struct_type::Field {
+        r#type: Some(v1::Type {
+            code: v1::TypeCode::Int64 as i32,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    v1::PartialResultSet {
+        metadata: Some(v1::ResultSetMetadata {
+            row_type: Some(v1::StructType {
+                fields: vec![column],
+            }),
+            ..Default::default()
+        }),
+        values: vec![prost_types::Value {
+            kind: Some(prost_types::value::Kind::StringValue("1".into())),
+        }],
+        last: true,
+        ..Default::default()
+    }
+}
+
+pub(super) fn query(connection: &mut SpannerConnection) -> Result<()> {
+    let mut statement = connection.new_statement()?;
+    // Ends a query that is never answered.
+    statement.set_option(crate::OPTION_RPC_TIMEOUT_QUERY.into(), "10".into())?;
+    statement.set_sql_query("SELECT 1")?;
+    let rows: usize = statement.execute()?.map(|b| b.unwrap().num_rows()).sum();
+    assert_eq!(rows, 1);
+    Ok(())
+}
+
+/// A client stack that stopped working stays broken, so a new connection must not reuse it.
+#[test]
+fn a_new_connection_replaces_clients_that_stopped_working() {
+    for breakage in [Breakage::SessionLost, Breakage::Silent] {
+        let server = BreakableServer::start();
+        let mut database = emulator_database(server.endpoint());
+        let mut open = database.new_connection().unwrap();
+        query(&mut open).unwrap();
+        // The check may take half of this, and never finishes on a silent server.
+        database.connect_timeout_secs = Some(4.0);
+        server.break_clients(&database, breakage);
+        let mut fresh = database.new_connection().unwrap();
+        query(&mut fresh).unwrap_or_else(|e| panic!("{breakage:?}: {e}"));
+        assert_eq!(server.sessions.load(Ordering::SeqCst), 2, "{breakage:?}");
+        if let Breakage::SessionLost = breakage {
+            assert_eq!(query(&mut open).unwrap_err().status, Status::NotFound);
+        }
+    }
+}
+
+/// Clients that can't be replaced fail the connection with the reason, and the next one tries
+/// again.
+#[test]
+fn a_failed_replacement_reports_its_own_error() {
+    let server = BreakableServer::start();
+    let database = emulator_database(server.endpoint());
+    database.new_connection().unwrap();
+    server.break_clients(&database, Breakage::AccessRevoked);
+    for _ in 0..2 {
+        let error = database.new_connection().unwrap_err();
+        assert_eq!(error.status, Status::Unauthorized, "{}", error.message);
+    }
+    *server.breakage.lock().unwrap() = None;
+    query(&mut database.new_connection().unwrap()).unwrap();
+}
+
+/// Only an idle client stack is checked, and connections opened together share that check.
+#[test]
+fn working_clients_are_kept_after_one_check() {
+    let server = BreakableServer::start();
+    let database = emulator_database(server.endpoint());
+    let open_together = || {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| database.new_connection().unwrap());
+            }
+        });
+        let count = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
+        (count(&server.sessions), count(&server.queries))
+    };
+    assert_eq!(open_together(), (1, 0));
+    backdate_check(&database);
+    assert_eq!(open_together(), (1, 1));
+    server.break_clients(&database, Breakage::QueriesDenied);
+    assert_eq!(open_together(), (1, 2));
 }
