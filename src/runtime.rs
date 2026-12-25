@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::ops::Deref;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -144,16 +145,29 @@ pub(crate) fn block_on_cancellable<T>(
     cancel: &CancelSignal,
     future: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    let mut result = None;
     // Client/retry/conversion futures can exceed a host thread's 2 MiB stack in debug builds.
     // Boxing keeps the synchronous bridge's frame small.
     let future = Box::pin(future);
+    let operation = Box::pin(async { result = Some(future.await) });
+    run_unless_cancelled(runtime, cancel, operation)?;
+    result.unwrap_or_else(|| Err(cancelled_err()))
+}
+
+/// Not generic, so that the library has one copy of this instead of one per operation.
+fn run_unless_cancelled(
+    runtime: &DriverRuntime,
+    cancel: &CancelSignal,
+    operation: Pin<Box<dyn Future<Output = ()> + '_>>,
+) -> Result<()> {
     block_on(runtime, async move {
         tokio::select! {
             // Check/register the cancellation waiter before polling the operation.
             biased;
-            _ = cancel.cancelled() => Err(cancelled_err()),
-            result = future => result,
+            _ = cancel.cancelled() => {}
+            () = operation => {}
         }
+        Ok(())
     })
 }
 
