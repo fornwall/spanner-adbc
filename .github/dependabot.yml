@@ -7,11 +7,18 @@ updates:
       - "/"
       - "/.github/actions/setup-rust"
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    groups:
+      actions:
+        patterns: ["*"]
 
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
-    open-pull-requests-limit: 5
+      interval: monthly
+    groups:
+      # These only build together.
+      arrow:
+        patterns: ["arrow-*", "adbc_*"]
+      others:
+        patterns: ["*"]
