@@ -39,7 +39,6 @@ mod test_support;
 mod tests;
 
 use std::ffi::{c_int, c_void};
-use std::sync::Once;
 
 use abi::{
     ADBC_DRIVER_1_0_0_SIZE, ADBC_STATUS_OK, ADBC_VERSION_1_0_0, ADBC_VERSION_1_1_0, AdbcConnection,
@@ -168,15 +167,12 @@ unsafe fn init(version: c_int, driver: *mut c_void, error: *mut AdbcError) -> Ad
 /// Keep this library loaded until the process exits. The shared runtime's worker threads, and
 /// streams or errors that outlive the driver, still run its code after a driver manager would
 /// unload it. On failure the library stays unloadable, as without the pin.
-fn pin_library() {
-    static PINNED: Once = Once::new();
-    PINNED.call_once(|| unsafe { pin_module_containing((&raw const PINNED).cast()) });
-}
-
-/// # Safety
-/// `address` must lie inside this library.
+///
+/// Every call repeats this. If another thread held a `Once` at a fork, the child could never load
+/// the driver.
 #[cfg(unix)]
-unsafe fn pin_module_containing(address: *const c_void) {
+fn pin_library() {
+    let address = pin_library as fn() as *const c_void;
     let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
     if unsafe { libc::dladdr(address, &raw mut info) } != 0 && !info.dli_fname.is_null() {
         // The handle is deliberately never closed.
@@ -185,19 +181,18 @@ unsafe fn pin_module_containing(address: *const c_void) {
     }
 }
 
-/// # Safety
-/// `address` must lie inside this library.
 #[cfg(windows)]
-unsafe fn pin_module_containing(address: *const c_void) {
+fn pin_library() {
     const GET_MODULE_HANDLE_EX_FLAG_PIN: u32 = 0x1;
     const GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS: u32 = 0x4;
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetModuleHandleExW(flags: u32, name: *const u16, module: *mut *mut c_void) -> i32;
     }
+    let address = pin_library as fn() as *const u16;
     let mut module = std::ptr::null_mut();
     let flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN;
-    unsafe { GetModuleHandleExW(flags, address.cast(), &raw mut module) };
+    unsafe { GetModuleHandleExW(flags, address, &raw mut module) };
 }
 
 /// Block `SIGPIPE` on the calling thread, which must be one of the driver's own.
