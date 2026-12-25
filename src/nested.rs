@@ -138,4 +138,4 @@ pub(crate) fn dense_union(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

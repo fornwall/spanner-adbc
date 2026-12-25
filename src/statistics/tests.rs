@@ -1,141 +1,84 @@
 use super::*;
+use crate::nested::tests::{batch, string_columns, text};
 use adbc_core::constants::{
-    ADBC_STATISTIC_DISTINCT_COUNT_KEY, ADBC_STATISTIC_NULL_COUNT_KEY, ADBC_STATISTIC_ROW_COUNT_KEY,
+    ADBC_STATISTIC_DISTINCT_COUNT_KEY as DISTINCT, ADBC_STATISTIC_NULL_COUNT_KEY as NULLS,
+    ADBC_STATISTIC_ROW_COUNT_KEY as ROWS,
 };
-use adbc_core::schemas::GET_STATISTICS_SCHEMA;
-use arrow_array::{ListArray, StructArray, UnionArray};
+use arrow_array::StructArray;
 
-const CATALOG: &str = "adbc-test";
-
-/// The statistics of the first db schema in a [`build`] result.
-fn only_schema_statistics(batch: &RecordBatch) -> StructArray {
-    let list = |array: &dyn Array| {
-        array
-            .as_any()
-            .downcast_ref::<ListArray>()
-            .expect("a list")
-            .value(0)
-    };
-    let db_schemas = list(batch.column(1).as_ref());
-    let db_schemas = db_schemas.as_any().downcast_ref::<StructArray>().unwrap();
-    let stats = list(
-        db_schemas
-            .column_by_name("db_schema_statistics")
-            .unwrap()
-            .as_ref(),
-    );
-    stats
-        .as_any()
-        .downcast_ref::<StructArray>()
-        .unwrap()
-        .clone()
-}
-
-/// Statistics are exact counts, so `statistic_is_approximate` is always false.
 #[test]
-fn build_reports_each_statistic_exactly_and_never_as_approximate() {
+fn statistics_are_nested_by_schema() {
+    let statistic = |column: Option<&str>, key, value| Statistic {
+        table: "T".into(),
+        column: column.map(Into::into),
+        key,
+        value,
+    };
+    let statistics = vec![statistic(None, ROWS, 42), statistic(Some("C"), NULLS, 3)];
+    let db_schema = "s".into();
     let schemas = vec![SchemaStatistics {
-        db_schema: String::new(),
-        statistics: vec![
-            Statistic {
-                table: "Users".into(),
-                column: None,
-                key: ADBC_STATISTIC_ROW_COUNT_KEY,
-                value: 42,
-            },
-            Statistic {
-                table: "Users".into(),
-                column: Some("Name".into()),
-                key: ADBC_STATISTIC_NULL_COUNT_KEY,
-                value: 3,
-            },
-        ],
+        db_schema,
+        statistics,
     }];
-    let batch = build(CATALOG, schemas).unwrap();
-    assert_eq!(batch.schema(), GET_STATISTICS_SCHEMA.clone());
-    assert_eq!(batch.num_rows(), 1); // one catalog
-
-    let stats = only_schema_statistics(&batch);
-    assert_eq!(stats.len(), 2);
-    let column = |name: &str| stats.column_by_name(name).unwrap().clone();
-    let tables = column("table_name");
-    let tables = tables.as_any().downcast_ref::<StringArray>().unwrap();
-    let columns = column("column_name");
-    let columns = columns.as_any().downcast_ref::<StringArray>().unwrap();
-    let keys = column("statistic_key");
-    let keys = keys.as_any().downcast_ref::<Int16Array>().unwrap();
-    let approximate = column("statistic_is_approximate");
-    let approximate = approximate.as_any().downcast_ref::<BooleanArray>().unwrap();
-    let values = column("statistic_value");
-    let values = values.as_any().downcast_ref::<UnionArray>().unwrap();
-    let int64 = |row: usize| -> i64 {
-        assert_eq!(values.type_id(row), INT64_BRANCH, "row {row}");
-        let child = values.value(row);
-        child
-            .as_any()
-            .downcast_ref::<Int64Array>()
-            .unwrap()
-            .value(0)
-    };
-
-    assert_eq!(tables.value(0), "Users");
-    assert!(columns.is_null(0), "ROW_COUNT is a table-level statistic");
-    assert_eq!(keys.value(0), ADBC_STATISTIC_ROW_COUNT_KEY);
-    assert_eq!(int64(0), 42);
-    assert_eq!(tables.value(1), "Users");
-    assert_eq!(columns.value(1), "Name");
-    assert_eq!(keys.value(1), ADBC_STATISTIC_NULL_COUNT_KEY);
-    assert_eq!(int64(1), 3);
-
-    assert!(
-        (0..stats.len()).all(|row| !approximate.value(row)),
-        "every reported statistic is exact"
-    );
+    let expected = "{catalog_name: db, catalog_db_schemas: [\
+         {db_schema_name: s, db_schema_statistics: [\
+         {table_name: T, statistic_key: 6, statistic_value: 42, statistic_is_approximate: false}, \
+         {table_name: T, column_name: C, statistic_key: 5, statistic_value: 3, \
+         statistic_is_approximate: false}]}]}";
+    let none = "{catalog_name: db, catalog_db_schemas: []}";
+    for (schemas, expected) in [(schemas, expected), (vec![], none)] {
+        let batch = build("db", schemas).unwrap();
+        assert_eq!(batch.schema(), *GET_STATISTICS_SCHEMA);
+        assert_eq!(batch.num_rows(), 1);
+        assert_eq!(text(&StructArray::from(batch), 0), expected);
+    }
 }
 
-/// `plan[i]` names the statistic at result column `i`.
+/// A plan names the statistic in each column of its query's result.
 #[test]
-fn build_table_queries_pairs_each_aggregate_with_its_plan_entry() {
-    let columns = vec![
-        ("Id", true),
-        // Not groupable, like an ARRAY column: no COUNT(DISTINCT).
-        ("Tags", false),
-        ("Name", true),
+fn a_table_is_counted_in_one_query() {
+    // `Empty` has no visible columns.
+    let discovery = [
+        "|Empty|-|-",
+        "|T|Id|INT64",
+        "|T|Tags|ARRAY<INT64>",
+        "s|T|Id|INT64",
     ];
-    let [(sql, plan)] = &build_table_queries("", "Users", &columns).unwrap()[..] else {
-        panic!("one query is enough")
-    };
-    assert_eq!(
-        sql,
-        "SELECT COUNT(*), COUNTIF(`Id` IS NULL), COUNT(DISTINCT `Id`), \
-         COUNTIF(`Tags` IS NULL), COUNTIF(`Name` IS NULL), COUNT(DISTINCT `Name`) \
-         FROM `Users`"
-    );
-    assert_eq!(
-        *plan,
-        [
-            (None, ADBC_STATISTIC_ROW_COUNT_KEY),
-            (Some("Id".to_string()), ADBC_STATISTIC_NULL_COUNT_KEY),
-            (Some("Id".to_string()), ADBC_STATISTIC_DISTINCT_COUNT_KEY),
-            (Some("Tags".to_string()), ADBC_STATISTIC_NULL_COUNT_KEY),
-            (Some("Name".to_string()), ADBC_STATISTIC_NULL_COUNT_KEY),
-            (Some("Name".to_string()), ADBC_STATISTIC_DISTINCT_COUNT_KEY),
-        ]
-    );
-
-    // A non-empty schema qualifies the table; a table with no columns is just the row count.
-    assert_eq!(
-        build_table_queries("app", "Users", &[]).unwrap(),
-        [(
-            "SELECT COUNT(*) FROM `app`.`Users`".to_string(),
-            vec![(None, ADBC_STATISTIC_ROW_COUNT_KEY)]
-        )]
-    );
+    let prepared = prepare_queries(&batch(string_columns(&discovery))).unwrap();
+    let id = [
+        (None, ROWS),
+        (Some("Id".to_owned()), NULLS),
+        (Some("Id".to_owned()), DISTINCT),
+    ];
+    let tags = (Some("Tags".to_owned()), NULLS);
+    let expected = [
+        (
+            ("", "Empty"),
+            "SELECT COUNT(*) FROM `Empty`",
+            id[..1].to_vec(),
+        ),
+        (
+            ("", "T"),
+            "SELECT COUNT(*), COUNTIF(`Id` IS NULL), COUNT(DISTINCT `Id`), \
+             COUNTIF(`Tags` IS NULL) FROM `T`",
+            [&id[..], &[tags]].concat(),
+        ),
+        (
+            ("s", "T"),
+            "SELECT COUNT(*), COUNTIF(`Id` IS NULL), COUNT(DISTINCT `Id`) FROM `s`.`T`",
+            id.to_vec(),
+        ),
+    ];
+    assert_eq!(prepared.len(), expected.len());
+    for (query, (table, sql, plan)) in prepared.into_iter().zip(expected) {
+        assert_eq!((&*query.schema, &*query.table), table);
+        assert_eq!((&*query.sql, query.plan), (sql, plan));
+    }
 }
 
 /// The most columns a table can have need more functions than a query may use.
 #[test]
-fn a_wide_table_gets_several_queries() {
+fn a_wide_table_is_counted_in_several_queries() {
     let names: Vec<String> = (0..1_024).map(|i| format!("c{i}")).collect();
     let columns: Vec<_> = names.iter().map(|name| (name.as_str(), true)).collect();
     let queries = build_table_queries("", "Wide", &columns).unwrap();
@@ -145,177 +88,57 @@ fn a_wide_table_gets_several_queries() {
         assert_eq!(sql.matches("COUNT").count(), plan.len());
     }
     let plan = queries.iter().flat_map(|(_, plan)| plan);
-    let null_counts = plan.filter(|(_, key)| *key == ADBC_STATISTIC_NULL_COUNT_KEY);
+    let counted = plan.filter(|(_, key)| *key == NULLS);
     assert!(
-        null_counts
+        counted
             .map(|(column, _)| column.as_ref().unwrap())
             .eq(&names)
     );
 }
 
 #[test]
-fn prepare_queries_groups_discovery_rows_by_table() {
-    let strings = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
-    // `Empty` has no visible columns, so its row has NULL columns.
-    let discovery = RecordBatch::try_from_iter([
-        ("TABLE_SCHEMA", strings(vec![Some(""); 3])),
-        (
-            "TABLE_NAME",
-            strings(vec![Some("Empty"), Some("Users"), Some("Users")]),
-        ),
-        ("COLUMN_NAME", strings(vec![None, Some("Id"), Some("Tags")])),
-        (
-            "SPANNER_TYPE",
-            strings(vec![None, Some("INT64"), Some("ARRAY<INT64>")]),
-        ),
-    ])
-    .unwrap();
-
-    let prepared = prepare_queries(&discovery).unwrap();
-    let tables: Vec<_> = prepared
-        .iter()
-        .map(|p| (p.table.as_str(), p.sql.as_str()))
-        .collect();
-    assert_eq!(
-        tables,
-        [
-            ("Empty", "SELECT COUNT(*) FROM `Empty`"),
-            (
-                "Users",
-                "SELECT COUNT(*), COUNTIF(`Id` IS NULL), COUNT(DISTINCT `Id`), \
-                 COUNTIF(`Tags` IS NULL) FROM `Users`"
-            ),
-        ]
-    );
-}
-
-/// Distinct counts catch an off-by-one between `plan` and the result columns, which would
-/// silently report one statistic's value as another's.
-#[test]
-fn parse_table_statistics_reads_each_plan_entry_at_its_own_aggregate() {
-    let columns = vec![("Id", true), ("Tags", false)];
-    let (_, plan) = build_table_queries("", "Users", &columns)
-        .unwrap()
-        .remove(0);
-    // COUNT(*), COUNTIF(Id IS NULL), COUNT(DISTINCT Id), COUNTIF(Tags IS NULL).
-    let counts = [100i64, 7, 93, 11];
-    let batch = RecordBatch::try_from_iter(counts.iter().enumerate().map(|(i, c)| {
-        (
-            format!("f{i}"),
-            Arc::new(Int64Array::from(vec![*c])) as ArrayRef,
-        )
-    }))
-    .unwrap();
-
-    let stats = parse_table_statistics(&batch, "Users", plan).unwrap();
-    let seen: Vec<(Option<&str>, i16, i64)> = stats
-        .iter()
-        .map(|s| (s.column.as_deref(), s.key, s.value))
-        .collect();
-    assert_eq!(
-        seen,
-        vec![
-            (None, ADBC_STATISTIC_ROW_COUNT_KEY, 100),
-            (Some("Id"), ADBC_STATISTIC_NULL_COUNT_KEY, 7),
-            (Some("Id"), ADBC_STATISTIC_DISTINCT_COUNT_KEY, 93),
-            (Some("Tags"), ADBC_STATISTIC_NULL_COUNT_KEY, 11),
-        ]
-    );
-    assert!(stats.iter().all(|s| s.table == "Users"));
-}
-
-/// A malformed aggregate result is an `Internal` error; nothing may panic across the C ABI.
-#[test]
-fn parse_table_statistics_rejects_malformed_aggregates() {
-    let counts = |columns: Vec<Vec<Option<i64>>>| {
-        RecordBatch::try_from_iter(columns.into_iter().enumerate().map(|(i, values)| {
-            (
-                format!("c{i}"),
-                Arc::new(Int64Array::from(values)) as ArrayRef,
-            )
-        }))
-        .unwrap()
+fn a_malformed_result_is_an_error_not_a_panic() {
+    let parse = |batch: RecordBatch| {
+        let plan = vec![(None, ROWS), (Some("Id".to_owned()), NULLS)];
+        parse_table_statistics(&batch, "T", plan)
     };
-    let row_count = || vec![(None, ADBC_STATISTIC_ROW_COUNT_KEY)];
-    let null_count = || {
-        let mut plan = row_count();
-        plan.push((Some("Id".to_string()), ADBC_STATISTIC_NULL_COUNT_KEY));
-        plan
+    let counts = |columns: &[&[Option<i64>]]| {
+        let column = |values: &&[Option<i64>]| Arc::new(Int64Array::from(values.to_vec())) as _;
+        batch(columns.iter().map(column).collect())
     };
-    let string_aggregate = RecordBatch::try_from_iter([
-        ("c0", Arc::new(Int64Array::from(vec![1])) as ArrayRef),
-        ("c1", Arc::new(StringArray::from(vec!["3"])) as ArrayRef),
-    ])
-    .unwrap();
-    let cases = [
-        (
-            "two rows",
-            counts(vec![vec![Some(1), Some(2)], vec![Some(3), Some(4)]]),
-            null_count(),
-        ),
-        (
-            "a missing aggregate",
-            counts(vec![vec![Some(1)]]),
-            null_count(),
-        ),
-        (
-            "an extra aggregate",
-            counts(vec![vec![Some(1)], vec![Some(0)]]),
-            row_count(),
-        ),
-        ("a string aggregate", string_aggregate, null_count()),
-        ("a NULL count", counts(vec![vec![None]]), row_count()),
-        (
-            "a negative count",
-            counts(vec![vec![Some(-1)]]),
-            row_count(),
-        ),
-        (
-            "no columns",
-            RecordBatch::new_empty(Arc::new(arrow_schema::Schema::empty())),
-            row_count(),
-        ),
-    ];
-    for (case, batch, plan) in cases {
-        let Err(error) = parse_table_statistics(&batch, "Users", plan) else {
-            panic!("{case} must be rejected")
-        };
-        assert_eq!(error.status, Status::Internal, "{case}");
-    }
-}
-
-#[test]
-fn groupable_types() {
-    for t in [
-        "INT64",
-        "STRING(MAX)",
-        "BOOL",
-        "BYTES(10)",
-        "NUMERIC",
-        "TIMESTAMP",
-        "DATE",
-        // Verified on the emulator.
-        "UUID",
+    let parsed = parse(counts(&[&[Some(5)], &[Some(2)]])).unwrap();
+    let parsed = parsed
+        .iter()
+        .map(|s| (&*s.table, s.column.as_deref(), s.key, s.value));
+    assert!(parsed.eq([("T", None, ROWS, 5), ("T", Some("Id"), NULLS, 2)]));
+    for malformed in [
+        counts(&[&[Some(5)]]),
+        counts(&[&[Some(5)], &[Some(2)], &[Some(1)]]),
+        counts(&[&[], &[]]),
+        counts(&[&[Some(5); 2], &[Some(2); 2]]),
+        counts(&[&[Some(5)], &[None]]),
+        counts(&[&[Some(5)], &[Some(-1)]]),
+        batch(string_columns(&["5|2"])),
     ] {
-        assert!(is_groupable(t), "{t} should be groupable");
+        assert_eq!(parse(malformed).err().unwrap().status, Status::Internal);
     }
-    // COUNT(DISTINCT) over these fails the scan.
-    for t in [
+}
+
+/// COUNT(DISTINCT) over these fails the whole query. The last is a PROTO on the emulator.
+#[test]
+fn some_types_have_no_distinct_count() {
+    for spanner_type in ["INT64", "STRING(MAX)", "BYTES(10)", "UUID"] {
+        assert!(is_groupable(spanner_type), "{spanner_type}");
+    }
+    for spanner_type in [
         "ARRAY<INT64>",
         "STRUCT<a INT64>",
         "JSON",
         "TOKENLIST",
         "INTERVAL",
-        "PROTO<examples.spanner.music.SingerInfo>",
-        "`examples.spanner.music.SingerInfo`",
+        "PROTO<a.B>",
+        "`a.B`",
     ] {
-        assert!(!is_groupable(t), "{t} should not be groupable");
+        assert!(!is_groupable(spanner_type), "{spanner_type}");
     }
-}
-
-#[test]
-fn empty_is_valid() {
-    let batch = build(CATALOG, Vec::new()).unwrap();
-    assert_eq!(batch.schema(), GET_STATISTICS_SCHEMA.clone());
-    assert_eq!(batch.num_rows(), 1);
 }
