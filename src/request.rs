@@ -32,24 +32,7 @@ pub(crate) fn parse_priority(value: &str) -> Result<Priority> {
     }
 }
 
-// Client request builders share setters but no common trait.
-macro_rules! apply_to_request_builder {
-    ($(#[$attr:meta])* $name:ident($builder:ty)) => {
-        $(#[$attr])*
-        #[must_use]
-        pub(crate) fn $name(&self, mut builder: $builder) -> $builder {
-            if let Some(priority) = self.priority.parsed() {
-                builder = builder.set_priority(priority.clone());
-            }
-            if let Some(tag) = &self.request_tag {
-                builder = builder.set_request_tag(tag.as_str());
-            }
-            builder
-        }
-    };
-}
-
-// The read/write and write-only builders share these commit options.
+// The read/write and write-only builders share these commit options but no common trait.
 macro_rules! apply_to_commit_builder {
     ($(#[$attr:meta])* $name:ident($builder:ty)) => {
         $(#[$attr])*
@@ -88,9 +71,14 @@ pub(crate) struct RequestConfig {
 }
 
 impl RequestConfig {
-    apply_to_request_builder! {
-        /// Apply the priority and request tag to a query or DML statement.
-        apply_to_statement(StatementBuilder)
+    /// Apply the priority and request tag to a query or DML statement.
+    #[must_use]
+    pub(crate) fn apply_to_statement(&self, builder: StatementBuilder) -> StatementBuilder {
+        let builder = self.apply_priority_to_statement(builder);
+        match &self.request_tag {
+            Some(tag) => builder.set_request_tag(tag.as_str()),
+            None => builder,
+        }
     }
 
     /// Apply only the priority, for internal metadata queries, which must not carry user tags.
@@ -105,9 +93,16 @@ impl RequestConfig {
         }
     }
 
-    apply_to_request_builder! {
-        /// Apply the priority and request tag to a whole `ExecuteBatchDml` batch.
-        apply_to_batch_dml(BatchDmlBuilder)
+    /// Apply the priority and request tag to a whole `ExecuteBatchDml` batch.
+    #[must_use]
+    pub(crate) fn apply_to_batch_dml(&self, mut builder: BatchDmlBuilder) -> BatchDmlBuilder {
+        if let Some(priority) = self.priority.parsed() {
+            builder = builder.set_priority(priority.clone());
+        }
+        if let Some(tag) = &self.request_tag {
+            builder = builder.set_request_tag(tag.as_str());
+        }
+        builder
     }
 
     /// Apply BatchWrite options. The service ignores request tags on this path, and the

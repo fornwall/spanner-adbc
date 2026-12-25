@@ -95,8 +95,8 @@ impl<T> RawParsed<T> {
         Ok(())
     }
 
-    pub(crate) fn raw(&self) -> Option<&str> {
-        self.0.as_ref().map(|(raw, _)| raw.as_str())
+    pub(crate) fn raw(&self) -> Option<String> {
+        self.0.as_ref().map(|(raw, _)| raw.clone())
     }
 
     pub(crate) fn parsed(&self) -> Option<&T> {
@@ -286,12 +286,13 @@ impl SharedConfig {
     /// Return a shared option, or `NotFound` when it is unset or unknown.
     pub(crate) fn option_string(&self, key: &str) -> Result<String> {
         use crate::*;
-        let value: Option<String> = match key {
-            OPTION_READ_STALENESS => self.read_staleness.raw().map(str::to_string),
-            OPTION_REQUEST_PRIORITY => self.request.priority.raw().map(str::to_string),
+        let number = |value: Option<f64>| value.map(|n| n.to_string());
+        let value = match key {
+            OPTION_READ_STALENESS => self.read_staleness.raw(),
+            OPTION_REQUEST_PRIORITY => self.request.priority.raw(),
             OPTION_REQUEST_TAG => self.request.request_tag.clone(),
-            OPTION_DIRECTED_READ => self.directed_read.raw().map(str::to_string),
-            OPTION_MAX_COMMIT_DELAY => self.request.max_commit_delay.raw().map(str::to_string),
+            OPTION_DIRECTED_READ => self.directed_read.raw(),
+            OPTION_MAX_COMMIT_DELAY => self.request.max_commit_delay.raw(),
             OPTION_COMMIT_STATS => Some(self.request.return_commit_stats.to_string()),
             OPTION_EXCLUDE_TXN_FROM_CHANGE_STREAMS => {
                 Some(self.request.exclude_txn_from_change_streams.to_string())
@@ -304,20 +305,14 @@ impl SharedConfig {
                 self.query_options.optimizer_statistics_package.clone()
             }
             OPTION_MAX_TIMESTAMP_PRECISION => Some(self.timestamp_precision.as_str().to_string()),
-            OPTION_RPC_TIMEOUT_QUERY => self.timeouts.query.map(|s| s.to_string()),
-            OPTION_RPC_TIMEOUT_UPDATE => self.timeouts.update.map(|s| s.to_string()),
-            OPTION_RPC_TIMEOUT_FETCH => self.timeouts.fetch.map(|s| s.to_string()),
+            OPTION_RPC_TIMEOUT_QUERY => number(self.timeouts.query),
+            OPTION_RPC_TIMEOUT_UPDATE => number(self.timeouts.update),
+            OPTION_RPC_TIMEOUT_FETCH => number(self.timeouts.fetch),
             OPTION_RETRY_MAX_ATTEMPTS => self.retry.max_attempts.map(|n| n.to_string()),
-            OPTION_RETRY_MAX_ELAPSED_SECONDS => {
-                self.retry.max_elapsed_seconds.map(|s| s.to_string())
-            }
-            OPTION_RETRY_BACKOFF_INITIAL_SECONDS => {
-                self.retry.backoff_initial_seconds.map(|s| s.to_string())
-            }
-            OPTION_RETRY_BACKOFF_MAX_SECONDS => {
-                self.retry.backoff_max_seconds.map(|s| s.to_string())
-            }
-            OPTION_RETRY_BACKOFF_MULTIPLIER => self.retry.backoff_multiplier.map(|m| m.to_string()),
+            OPTION_RETRY_MAX_ELAPSED_SECONDS => number(self.retry.max_elapsed_seconds),
+            OPTION_RETRY_BACKOFF_INITIAL_SECONDS => number(self.retry.backoff_initial_seconds),
+            OPTION_RETRY_BACKOFF_MAX_SECONDS => number(self.retry.backoff_max_seconds),
+            OPTION_RETRY_BACKOFF_MULTIPLIER => number(self.retry.backoff_multiplier),
             _ => None,
         };
         value.ok_or_else(|| crate::error::option_not_set(key))
