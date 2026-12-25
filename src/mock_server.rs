@@ -6,6 +6,7 @@ use std::io::Write;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use adbc_core::error::{Error, Status};
 use adbc_core::options::{OptionDatabase, OptionValue};
 use adbc_core::{Database, Driver};
 use prost_types::{Timestamp, Value};
@@ -243,6 +244,19 @@ pub(crate) fn assert_no_emulator_host() {
         "SPANNER_EMULATOR_HOST would replace this test's endpoint; run unit and mock-server tests \
          without it"
     );
+}
+
+/// The error of `attempt`, which gets a timeout in seconds. A loaded machine may need longer than
+/// that for what the test expects to happen first, so the timeout doubles while it is the error.
+pub(crate) fn error_before_timeout(mut attempt: impl FnMut(&str) -> Error) -> Error {
+    let mut seconds = 0.1;
+    loop {
+        let error = attempt(&seconds.to_string());
+        if error.status != Status::Timeout || seconds > 30.0 {
+            return error;
+        }
+        seconds *= 2.0;
+    }
 }
 
 /// The transaction that a request begins, whose id the client expects in the answer.

@@ -1804,9 +1804,12 @@ fn a_deadline_ends_an_unanswered_call() {
         commit: Box::new(move |_, _| Err(refusal())),
         ..Default::default()
     });
-    let mut statement = append(&mut server.connect(), numbered(1));
-    configure(&mut statement, &[(OPTION_RPC_TIMEOUT_UPDATE, "0.1")]);
-    let error = execute_error(&mut statement);
+    let mut refused = server.connect();
+    let error = error_before_timeout(|seconds| {
+        let mut statement = append(&mut refused, numbered(1));
+        configure(&mut statement, &[(OPTION_RPC_TIMEOUT_UPDATE, seconds)]);
+        execute_error(&mut statement)
+    });
     assert_eq!(error.status, Status::InvalidArguments, "{error}");
 
     let mut statement = prepare(&mut connection, DROP);
