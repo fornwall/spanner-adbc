@@ -83,5 +83,6 @@ jobs:
           if [ -n "$issue" ]; then
             gh issue comment "$issue" --body "$BODY"
           else
+            gh label create nightly-fuzz-failure 2>/dev/null || true # Fails if it exists.
             gh issue create --title "Nightly fuzz run failed" --label nightly-fuzz-failure --body "$BODY"
           fi
