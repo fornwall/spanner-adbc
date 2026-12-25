@@ -24,9 +24,9 @@ def cookbook(spanner_database):
     options = database_options(spanner_database)
     connect = spanner.connect
     with connect(db_kwargs=options, autocommit=True) as conn, conn.cursor() as cur:
-        cur.execute("DROP TABLE IF EXISTS Singers")
-        for statement in re.split(r"(?=^INSERT)", SETUP, flags=re.MULTILINE):
-            cur.execute(statement)
+        create, insert = re.split(r"(?=^INSERT)", SETUP, flags=re.MULTILINE)
+        cur.execute("DROP TABLE IF EXISTS Singers; " + create)
+        cur.execute(insert)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(spanner, "connect", lambda uri, **kwargs: connect(None, options, **kwargs))
         yield

@@ -38,9 +38,11 @@ def test_python_rows_read_back_into_pandas(spanner_database):
         spanner.connect(db_kwargs=database_options(spanner_database), autocommit=True) as conn,
         conn.cursor() as cur,
     ):
-        cur.execute("DROP TABLE IF EXISTS AdbcPandas")
         definitions = ", ".join(f"{name} {sql_type}" for name, sql_type in columns.items())
-        cur.execute(f"CREATE TABLE AdbcPandas ({definitions}) PRIMARY KEY (Id)")
+        cur.execute(
+            "DROP TABLE IF EXISTS AdbcPandas; "
+            f"CREATE TABLE AdbcPandas ({definitions}) PRIMARY KEY (Id)"
+        )
         cur.executemany(
             f"INSERT INTO AdbcPandas ({', '.join(columns)}) VALUES (@{', @'.join(columns)})", rows
         )
@@ -78,8 +80,10 @@ def test_polars_frame_round_trips(spanner_database):
         spanner.connect(db_kwargs=database_options(spanner_database), autocommit=True) as conn,
         conn.cursor() as cur,
     ):
-        cur.execute("DROP TABLE IF EXISTS AdbcPolars")
-        cur.execute(f"CREATE TABLE AdbcPolars ({', '.join(definitions)}) PRIMARY KEY (Id)")
+        cur.execute(
+            "DROP TABLE IF EXISTS AdbcPolars; "
+            f"CREATE TABLE AdbcPolars ({', '.join(definitions)}) PRIMARY KEY (Id)"
+        )
         assert cur.adbc_ingest("AdbcPolars", frame, mode="append") == 3
         out = pl.read_database("SELECT * FROM AdbcPolars ORDER BY Id", connection=conn)
     assert_frame_equal(out, frame)
