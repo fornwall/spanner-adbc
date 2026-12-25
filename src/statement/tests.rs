@@ -3,57 +3,6 @@ use adbc_core::error::Status;
 use arrow_array::Array;
 
 #[test]
-fn partitioned_dml_accepts_a_single_statement() {
-    for sql in [
-        "UPDATE Singers SET Active = true WHERE Active = false",
-        "DELETE FROM Singers WHERE SingerId > 100",
-        "DELETE FROM Singers WHERE SingerId > 100;",
-    ] {
-        assert!(check_partitioned_dml(sql, true, 0).is_ok(), "{sql}");
-    }
-    assert!(check_partitioned_dml("DELETE FROM Singers WHERE SingerId = @id", true, 1).is_ok());
-}
-
-#[test]
-fn partitioned_dml_rejects_what_it_cannot_express() {
-    let sql = "UPDATE Singers SET Active = true WHERE Active = false";
-    let error = check_partitioned_dml(sql, false, 0).unwrap_err();
-    assert_eq!(error.status, Status::InvalidState);
-    // Committing leaves autocommit off, so it is no remedy.
-    assert!(
-        error.message.contains("spanner.dml.partitioned")
-            && error.message.ends_with(
-                "manual transaction. Enable adbc.connection.autocommit, or unset the option"
-            ),
-        "{}",
-        error.message
-    );
-    let error = check_partitioned_dml(&format!("{sql}; {sql}"), true, 0).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(
-        error.message.contains("spanner.dml.partitioned")
-            && error.message.contains("batch of 2 statements"),
-        "{}",
-        error.message
-    );
-    let error = check_partitioned_dml(&format!("{sql} THEN RETURN SingerId"), true, 0).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(
-        error.message.contains("spanner.dml.partitioned") && error.message.contains("THEN RETURN"),
-        "{}",
-        error.message
-    );
-    let error = check_partitioned_dml(sql, true, 3).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(
-        error.message.contains("spanner.dml.partitioned")
-            && error.message.contains("3 parameter rows"),
-        "{}",
-        error.message
-    );
-}
-
-#[test]
 fn query_only_guard_rejects_ddl_and_dml() {
     for (entry_point, rationale) in [
         ("execute_schema", "planned in a read-only schema probe"),

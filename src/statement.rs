@@ -875,7 +875,12 @@ fn check_batch(statements: &[&str]) -> Result<()> {
 /// Reject what Partitioned DML can't express, with a clearer error than Spanner's. It runs one
 /// statement in its own transaction type and returns no rows, which rules out manual
 /// transactions, `THEN RETURN`, `;`-batches and multiple bound rows.
-fn check_partitioned_dml(sql: &str, autocommit: bool, bound_rows: usize) -> Result<()> {
+fn check_partitioned_dml(
+    sql: &str,
+    statements: usize,
+    autocommit: bool,
+    bound_rows: usize,
+) -> Result<()> {
     if !autocommit {
         return Err(invalid_state(
             "option spanner.dml.partitioned is set, but autocommit is off: partitioned DML is its \
@@ -890,7 +895,6 @@ fn check_partitioned_dml(sql: &str, autocommit: bool, bound_rows: usize) -> Resu
              transaction",
         ));
     }
-    let statements = crate::sql::split_statements(sql).len();
     if statements > 1 {
         return Err(invalid_argument(format!(
             "option spanner.dml.partitioned is set, but the SQL is a `;`-separated batch of \

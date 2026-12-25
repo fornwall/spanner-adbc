@@ -1092,6 +1092,34 @@ fn bound_dml_runs_once_per_row() {
     assert_eq!((sent.sql.as_str(), value(sent.params)), (sql, "0".into()));
 }
 
+/// Partitioned DML runs one statement in a transaction of its own and returns no rows.
+#[test]
+fn partitioned_dml_refuses_what_it_cannot_express() {
+    let server = serve(Script::default());
+    let mut connection = server.connect();
+    let batch = format!("{INSERT}; {INSERT}");
+    for (sql, rows, reason) in [
+        (batch.as_str(), 1, "batch of 2 statements"),
+        (RETURNING, 1, "THEN RETURN"),
+        (BOUND_INSERT, 3, "3 parameter rows"),
+    ] {
+        let mut statement = prepare(&mut connection, sql);
+        statement.bind(numbered(rows)).unwrap();
+        configure(&mut statement, &[(OPTION_DML_PARTITIONED, "true")]);
+        let error = execute_error(&mut statement);
+        assert_eq!(error.status, Status::InvalidArguments, "{error}");
+        assert!(error.message.contains(reason), "{error}");
+    }
+    set_autocommit(&mut connection, false);
+    let mut statement = prepare(&mut connection, INSERT);
+    configure(&mut statement, &[(OPTION_DML_PARTITIONED, "true")]);
+    let error = execute_error(&mut statement);
+    assert_eq!(error.status, Status::InvalidState, "{error}");
+    // Committing leaves autocommit off, so it is no remedy.
+    let remedy = "manual transaction. Enable adbc.connection.autocommit, or unset the option";
+    assert!(error.message.ends_with(remedy), "{error}");
+}
+
 /// Spanner stops at an error but keeps the partitions that already committed, so the error says so
 /// unless Spanner refused to run the statement.
 #[test]
