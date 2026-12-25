@@ -987,6 +987,7 @@ fn bound_dml_runs_once_per_row() {
     let sql = BOUND_INSERT;
     assert_eq!(bound(sql, 2).execute_update().unwrap(), Some(2));
     for (row, sent) in server.batch_dml.one().statements.into_iter().enumerate() {
+        assert_eq!(sent.param_types["c"], wire_type(TypeCode::String));
         assert_eq!(
             (sent.sql.as_str(), value(sent.params)),
             (sql, row.to_string().into())
@@ -1577,13 +1578,28 @@ fn an_execution_uses_up_the_bound_data() {
     let server = serve(Script::default());
     let mut connection = server.connect();
     let mut statement = prepare(&mut connection, "SELECT c FROM t WHERE c = @c");
-    statement.bind(numbered(2)).unwrap();
-    let error = statement.execute_partitions().unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    let reason = "at most one bound parameter row, but 2 rows";
-    assert!(error.message.contains(reason), "{error}");
-    assert_eq!(fetch(&mut statement), ["v"]);
-    assert_eq!(server.queries.one().params, None);
+    let column = numbered(2).column(0).clone();
+    let columns = [("a", column.clone()), ("b", column)];
+    let columns = RecordBatch::try_from_iter(columns).unwrap();
+    for (rows, partitioned, reason) in [
+        (columns, false, "but 2 column(s)"),
+        (
+            numbered(2),
+            true,
+            "at most one bound parameter row, but 2 rows",
+        ),
+    ] {
+        statement.bind(rows).unwrap();
+        let result = match partitioned {
+            true => statement.execute_partitions().map(drop),
+            false => statement.execute_update().map(drop),
+        };
+        let error = result.unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        assert!(error.message.contains(reason), "{error}");
+        assert_eq!(fetch(&mut statement), ["v"]);
+        assert_eq!(server.queries.one().params, None);
+    }
 
     statement.bind(numbered(1)).unwrap();
     fetch(&mut statement);
@@ -2014,6 +2030,44 @@ fn a_failed_resumption_reports_spanners_error() {
     assert_eq!(detail(&error, "google.rpc.retryinfo"), expected);
     let resumed = server.queries.take().into_iter().map(|q| q.resume_token);
     assert_eq!(resumed.collect::<Vec<_>>(), [&b""[..], b"1"]);
+}
+
+/// Mutations take names as they are, so reserved words need no quoting.
+#[test]
+fn an_ingest_inserts_each_row() {
+    let server = serve(Script::default());
+    let mut connection = server.connect();
+    let order: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), None]));
+    let rows = [
+        ("order", order, true),
+        ("c", numbered(2).remove_column(0), true),
+    ];
+    let rows = RecordBatch::try_from_iter_with_nullable(rows).unwrap();
+    for (schema, table) in [("", "group"), ("select", "select.group")] {
+        let mut ingest = append(&mut connection, rows.clone());
+        configure(
+            &mut ingest,
+            &[
+                ("adbc.ingest.target_db_schema", schema),
+                ("adbc.ingest.target_table", "group"),
+            ],
+        );
+        assert_eq!(ingest.execute_update().unwrap(), Some(2));
+        let null = Value::from(prost_types::value::Kind::NullValue(0));
+        let expected = [["a".into(), "0".into()], [null, "1".into()]].map(|values| {
+            let write = v1::mutation::Write {
+                table: table.to_string(),
+                columns: ["order", "c"].map(String::from).to_vec(),
+                values: vec![prost_types::ListValue {
+                    values: values.to_vec(),
+                }],
+            };
+            v1::Mutation {
+                operation: Some(v1::mutation::Operation::Insert(write)),
+            }
+        });
+        assert_eq!(server.commits.one().mutations, expected);
+    }
 }
 
 /// Index entries count towards Spanner's mutation limit too, so a chunk within the driver's own

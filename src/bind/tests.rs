@@ -1,262 +1,126 @@
 use std::sync::Arc;
 
 use adbc_core::error::Status;
-use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::types::ArrowPrimitiveType;
 use arrow_array::{
     ArrayRef, BinaryArray, BinaryViewArray, BooleanArray, Date32Array, Date64Array,
-    Decimal128Array, DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float16Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray,
-    LargeListArray, LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
+    DictionaryArray, FixedSizeBinaryArray, FixedSizeListArray, Float16Array, Float32Array,
+    Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeBinaryArray, LargeListArray,
+    LargeStringArray, ListArray, NullArray, StringArray, StringViewArray,
     TimestampMicrosecondArray, TimestampMillisecondArray, TimestampNanosecondArray,
     TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array, UInt64Array,
 };
-use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{Field, Schema};
-use google_cloud_spanner::statement::Statement;
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::Schema;
 
 use super::*;
 
-fn batch(fields: Vec<Field>, columns: Vec<ArrayRef>) -> RecordBatch {
-    RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).unwrap()
+/// What binding each cell of `array` sends. The array can be a slice of shared buffers, so cells
+/// must be read through it. The ADBC PostgreSQL driver had this bug for sliced lists
+/// (apache/arrow-adbc#4320).
+#[track_caller]
+fn sent(array: &dyn Array) -> Vec<Value> {
+    let value = |array: &dyn Array, row| cell_value(Target::Parameter("p"), array, row).unwrap();
+    let sent: Vec<_> = (0..array.len()).map(|row| value(array, row)).collect();
+    for (row, cell) in sent.iter().enumerate() {
+        assert_eq!(value(&array.slice(row, 1), 0), *cell);
+    }
+    sent
 }
 
-/// A one-column batch named `p`.
-fn column_batch(array: ArrayRef) -> RecordBatch {
-    batch(
-        vec![Field::new("p", array.data_type().clone(), true)],
-        vec![array],
-    )
+/// The rows of `array` that can't be bound because of `reason`. An ingest, which checks all values
+/// before it changes anything, must stop at the first.
+#[track_caller]
+fn refused(array: &ArrayRef, reason: &str) -> Vec<usize> {
+    let mut refused = Vec::new();
+    let mut first = None;
+    for row in 0..array.len() {
+        let Err(error) = cell_value(Target::Column("c"), array, row) else {
+            continue;
+        };
+        assert_eq!(error.status, Status::InvalidArguments, "{error}");
+        let bound_to = "cannot bind ingest column \"c\"";
+        assert!(error.message.starts_with(bound_to), "{error}");
+        assert!(error.message.contains(reason), "{error}");
+        refused.push(row);
+        first.get_or_insert(error.message);
+    }
+    let batch = RecordBatch::try_from_iter_with_nullable([("c", array.clone(), true)]).unwrap();
+    let checked = check_ingest_values(&batch).err();
+    assert_eq!(checked.map(|error| error.message), first);
+    refused
 }
 
-/// The value and parameter type that binding `array[row]` as `@p` sends.
-fn param(array: &dyn Array, row: usize) -> (Value, Option<Type>) {
-    let field = Field::new("p", array.data_type().clone(), true);
-    (
-        cell_value(Target::Parameter("p"), array, row).unwrap(),
-        parameter_type(&field),
-    )
+fn field(data_type: DataType) -> Field {
+    Field::new("item", data_type, true)
 }
 
-/// Bind every column of `batch` at `row` as `@p0`, `@p1`, ...
-fn bind_row(batch: &RecordBatch, row: usize) -> Result<StatementBuilder> {
-    let names: Vec<String> = (0..batch.num_columns()).map(|i| format!("p{i}")).collect();
-    bind_params(Statement::builder("SELECT 1"), &names, batch, row)
+/// The type of a parameter for `field`, and that of a new column.
+fn spanner_types(field: &Field) -> (Option<Type>, String) {
+    (parameter_type(field), spanner_column_type(field).unwrap())
 }
 
-/// A nullable field tagged with the `arrow.json` extension, as the read path produces for JSON
-/// columns.
-fn json_field(name: &str, data_type: DataType) -> Field {
-    Field::new(name, data_type, true).with_metadata(std::collections::HashMap::from([(
-        "ARROW:extension:name".to_string(),
-        "arrow.json".to_string(),
-    )]))
-}
-
-fn int_batch(names: &[&str]) -> RecordBatch {
-    batch(
-        names
-            .iter()
-            .map(|n| Field::new(*n, DataType::Int64, false))
-            .collect(),
-        names
-            .iter()
-            .map(|_| Arc::new(Int64Array::from(vec![1])) as ArrayRef)
-            .collect(),
-    )
-}
-
+/// Each type sends a value and a null, which keeps the type.
 #[test]
 fn scalars_bind_with_their_spanner_types() {
-    let f16 = <Float16Type as ArrowPrimitiveType>::Native::from_f32;
-    let micros = 1_705_322_096_789_012_i64;
-    let cases: Vec<(ArrayRef, Value, Type)> = vec![
-        (
-            Arc::new(BooleanArray::from(vec![Some(true), None])),
-            Value::from(true),
-            types::bool(),
-        ),
-        // Integers widen to INT64, which travels as a decimal string.
-        (
-            Arc::new(Int8Array::from(vec![Some(i8::MIN), None])),
-            Value::from("-128"),
-            types::int64(),
-        ),
-        (
-            Arc::new(Int16Array::from(vec![Some(i16::MIN), None])),
-            Value::from("-32768"),
-            types::int64(),
-        ),
-        (
-            Arc::new(Int32Array::from(vec![Some(i32::MIN), None])),
-            Value::from("-2147483648"),
-            types::int64(),
-        ),
-        (
-            Arc::new(Int64Array::from(vec![Some(i64::MIN), None])),
-            Value::from("-9223372036854775808"),
-            types::int64(),
-        ),
-        (
-            Arc::new(UInt8Array::from(vec![Some(u8::MAX), None])),
-            Value::from("255"),
-            types::int64(),
-        ),
-        (
-            Arc::new(UInt16Array::from(vec![Some(u16::MAX), None])),
-            Value::from("65535"),
-            types::int64(),
-        ),
-        (
-            Arc::new(UInt32Array::from(vec![Some(u32::MAX), None])),
-            Value::from("4294967295"),
-            types::int64(),
-        ),
-        // Narrow floats widen to f64 exactly.
-        (
-            Arc::new(Float16Array::from(vec![Some(f16(-1.5)), None])),
-            Value::from(-1.5),
-            types::float32(),
-        ),
-        (
-            Arc::new(Float32Array::from(vec![Some(0.1), None])),
-            Value::from(f64::from(0.1_f32)),
-            types::float32(),
-        ),
-        (
-            Arc::new(Float64Array::from(vec![Some(f64::NAN), None])),
-            Value::from("NaN"),
-            types::float64(),
-        ),
-        (
-            Arc::new(StringArray::from(vec![Some("hello"), None])),
-            Value::from("hello"),
-            types::string(),
-        ),
-        (
-            Arc::new(LargeStringArray::from(vec![Some("hello"), None])),
-            Value::from("hello"),
-            types::string(),
-        ),
-        (
-            Arc::new(StringViewArray::from(vec![
-                Some("longer than a view's twelve inline bytes"),
-                None,
-            ])),
-            Value::from("longer than a view's twelve inline bytes"),
-            types::string(),
-        ),
-        // BYTES travel as base64: "abcd" is "YWJjZA==".
-        (
-            Arc::new(BinaryArray::from(vec![Some(b"abcd".as_ref()), None])),
-            Value::from("YWJjZA=="),
-            types::bytes(),
-        ),
-        (
-            Arc::new(LargeBinaryArray::from(vec![Some(b"abcd".as_ref()), None])),
-            Value::from("YWJjZA=="),
-            types::bytes(),
-        ),
-        (
-            Arc::new(BinaryViewArray::from(vec![Some(b"abcd".as_ref()), None])),
-            Value::from("YWJjZA=="),
-            types::bytes(),
-        ),
-        (
-            Arc::new(
-                FixedSizeBinaryArray::try_from_sparse_iter_with_size(
-                    [Some(b"abcd"), None].into_iter(),
-                    4,
-                )
-                .unwrap(),
-            ),
-            Value::from("YWJjZA=="),
-            types::bytes(),
-        ),
-        (
-            Arc::new(Date32Array::from(vec![Some(19_737), None])),
-            Value::from("2024-01-15"),
-            types::date(),
-        ),
-        (
-            Arc::new(Date64Array::from(vec![Some(19_737 * 86_400_000), None])),
-            Value::from("2024-01-15"),
-            types::date(),
-        ),
-        // Each timestamp unit keeps its own precision.
-        (
-            Arc::new(TimestampSecondArray::from(vec![
-                Some(micros / 1_000_000),
-                None,
-            ])),
-            Value::from("2024-01-15T12:34:56Z"),
-            types::timestamp(),
-        ),
-        (
-            Arc::new(TimestampMillisecondArray::from(vec![
-                Some(micros / 1_000),
-                None,
-            ])),
-            Value::from("2024-01-15T12:34:56.789Z"),
-            types::timestamp(),
-        ),
-        (
-            Arc::new(TimestampMicrosecondArray::from(vec![Some(micros), None])),
-            Value::from("2024-01-15T12:34:56.789012Z"),
-            types::timestamp(),
-        ),
-        (
-            Arc::new(
-                TimestampNanosecondArray::from(vec![Some(micros * 1_000 + 999), None])
-                    .with_timezone("+02:00"),
-            ),
-            Value::from("2024-01-15T12:34:56.789012999Z"),
-            types::timestamp(),
-        ),
-        (
-            Arc::new(
-                Decimal128Array::from(vec![Some(1_500_000_000), None])
-                    .with_precision_and_scale(38, 9)
-                    .unwrap(),
-            ),
-            Value::from("1.500000000"),
-            types::numeric(),
-        ),
-        (
-            Arc::new(
-                Decimal128Array::from(vec![Some(-99), None])
-                    .with_precision_and_scale(38, -2)
-                    .unwrap(),
-            ),
-            Value::from("-9900.000000000"),
-            types::numeric(),
-        ),
-    ];
-    for (array, value, spanner_type) in cases {
-        let data_type = array.data_type();
-        assert_eq!(
-            param(array.as_ref(), 0),
-            (value, Some(spanner_type.clone())),
-            "{data_type}"
-        );
-        // A null keeps the column's type.
-        assert_eq!(
-            param(array.as_ref(), 1),
-            (Value::null(), Some(spanner_type)),
-            "{data_type}"
-        );
+    macro_rules! check {
+        ($($array:ident($value:expr) => $sent:expr, $spanner_type:ident $column_type:literal;)*) => {$(
+            let array = $array::from(vec![Some($value), None]);
+            assert_eq!(sent(&array), [Value::from($sent), Value::null()]);
+            let types = spanner_types(&field(array.data_type().clone()));
+            assert_eq!(types, (Some(types::$spanner_type()), $column_type.to_string()));
+        )*};
     }
+    let f16 = <Float16Type as ArrowPrimitiveType>::Native::from_f32;
+    let long = "longer than a view's twelve inline bytes";
+    let abcd = b"abcd".as_ref();
+    let micros = 1_705_322_096_789_012_i64;
+    check! {
+        BooleanArray(true) => true, bool "BOOL";
+        // Integers widen to INT64, which travels as a decimal string.
+        Int8Array(i8::MIN) => "-128", int64 "INT64";
+        Int16Array(i16::MIN) => "-32768", int64 "INT64";
+        Int32Array(i32::MIN) => "-2147483648", int64 "INT64";
+        Int64Array(i64::MIN) => "-9223372036854775808", int64 "INT64";
+        UInt8Array(u8::MAX) => "255", int64 "INT64";
+        UInt16Array(u16::MAX) => "65535", int64 "INT64";
+        UInt32Array(u32::MAX) => "4294967295", int64 "INT64";
+        // Narrow floats widen to f64 exactly.
+        Float16Array(f16(-1.5)) => -1.5, float32 "FLOAT32";
+        Float32Array(0.1) => f64::from(0.1_f32), float32 "FLOAT32";
+        Float64Array(f64::NAN) => "NaN", float64 "FLOAT64";
+        StringArray("hello") => "hello", string "STRING(MAX)";
+        LargeStringArray("hello") => "hello", string "STRING(MAX)";
+        StringViewArray(long) => long, string "STRING(MAX)";
+        // BYTES travel as base64.
+        BinaryArray(abcd) => "YWJjZA==", bytes "BYTES(MAX)";
+        LargeBinaryArray(abcd) => "YWJjZA==", bytes "BYTES(MAX)";
+        BinaryViewArray(abcd) => "YWJjZA==", bytes "BYTES(MAX)";
+        Date32Array(19_737) => "2024-01-15", date "DATE";
+        Date64Array(19_737 * 86_400_000) => "2024-01-15", date "DATE";
+        // Each timestamp unit keeps its own precision.
+        TimestampSecondArray(micros / 1_000_000) => "2024-01-15T12:34:56Z", timestamp "TIMESTAMP";
+        TimestampMillisecondArray(micros / 1_000) => "2024-01-15T12:34:56.789Z", timestamp "TIMESTAMP";
+        TimestampMicrosecondArray(micros) => "2024-01-15T12:34:56.789012Z", timestamp "TIMESTAMP";
+        TimestampNanosecondArray(-1) => "1969-12-31T23:59:59.999999999Z", timestamp "TIMESTAMP";
+        Decimal128Array(1_500_000_000) => "0.150000000", numeric "NUMERIC";
+    }
+    let sized = FixedSizeBinaryArray::try_from(vec![Some(abcd), None]).unwrap();
+    assert_eq!(sent(&sized), [Value::from("YWJjZA=="), Value::null()]);
+    // A time zone only says how to show an instant.
+    let zoned = TimestampSecondArray::from(vec![0]).with_timezone("+02:00");
+    assert_eq!(sent(&zoned), [Value::from("1970-01-01T00:00:00Z")]);
     // Arrow `Null` leaves the type to the SQL.
-    assert_eq!(param(&NullArray::new(1), 0), (Value::null(), None));
+    assert_eq!(sent(&NullArray::new(1)), [Value::null()]);
+    assert_eq!(parameter_type(&field(DataType::Null)), None);
 }
 
-/// Decimals bind at `NUMERIC`'s scale 9 when they fit it exactly, whatever their own scale.
+/// Decimals bind at `NUMERIC`'s scale 9 if they fit it exactly, whatever their own scale.
 #[test]
-fn decimals_bind_exactly_or_name_the_numeric_limit() {
-    let decimal = |value: i128, scale: i8| {
-        Decimal128Array::from(vec![value])
-            .with_precision_and_scale(38, scale)
-            .unwrap()
+fn decimals_bind_exactly_or_not_at_all() {
+    let decimals = |value, scale| -> ArrayRef {
+        let decimals = Decimal128Array::from(vec![0, value]);
+        Arc::new(decimals.with_precision_and_scale(38, scale).unwrap())
     };
     let max = 10_i128.pow(38) - 1;
     for (value, scale, expected) in [
@@ -268,19 +132,18 @@ fn decimals_bind_exactly_or_name_the_numeric_limit() {
         // Digits past the ninth fractional one may be zeros.
         (15_000_000_000, 10, "1.500000000"),
         (10_i128.pow(37), 38, "0.100000000"),
-        (99, -2, "9900.000000000"),
+        (-99, -2, "-9900.000000000"),
         (
-            10_i128.pow(28) - 1,
+            10_i128.pow(27),
             -1,
-            "99999999999999999999999999990.000000000",
+            "10000000000000000000000000000.000000000",
         ),
         (0, i8::MIN, "0.000000000"),
     ] {
-        assert_eq!(
-            param(&decimal(value, scale), 0).0,
-            Value::from(expected),
-            "{value} at scale {scale}"
-        );
+        let decimals = decimals(value, scale);
+        let expected = ["0.000000000", expected].map(Value::from);
+        assert_eq!(sent(&decimals), expected);
+        assert!(stored_values_convert(&decimals));
     }
     for (value, scale) in [
         (1, 10),
@@ -288,77 +151,74 @@ fn decimals_bind_exactly_or_name_the_numeric_limit() {
         (max, 38),
         (max + 1, 9),
         (10_i128.pow(29), 0),
+        (10_i128.pow(28), -1),
         (1, -29),
         (1, i8::MIN),
         (i128::MIN, -1),
     ] {
-        let array = decimal(value, scale);
-        let b = column_batch(Arc::new(array.clone()));
-        for (error, target) in [
-            (bind_row(&b, 0).unwrap_err(), "parameter \"p0\""),
-            (check_ingest_values(&b).unwrap_err(), "ingest column \"p\""),
-        ] {
-            assert_eq!(error.status, Status::InvalidArguments);
-            assert_eq!(
-                error.message,
-                format!(
-                    "cannot bind {target} as NUMERIC: {} does not fit Spanner's NUMERIC, which \
-                     holds up to 29 integer and 9 fractional digits (precision 38, scale 9)",
-                    array.value_as_string(0)
-                )
-            );
-        }
+        let decimals = decimals(value, scale);
+        let shown = decimals.as_primitive::<Decimal128Type>().value_as_string(1);
+        let reason = format!(" as NUMERIC: {shown} does not fit Spanner's NUMERIC");
+        assert_eq!(refused(&decimals, &reason), [1]);
     }
 }
 
+/// Spanner's dates and timestamps are in the years 1 to 9999.
 #[test]
-fn timestamp_string_keeps_negative_subsecond_instants() {
-    // One nanosecond before the epoch, not truncated toward zero.
-    assert_eq!(
-        timestamp_string(Target::Parameter("t"), TimeUnit::Nanosecond, -1).unwrap(),
-        "1969-12-31T23:59:59.999999999Z"
-    );
-    assert_eq!(
-        timestamp_string(Target::Parameter("t"), TimeUnit::Millisecond, -1).unwrap(),
-        "1969-12-31T23:59:59.999Z"
-    );
-}
-
-#[test]
-fn temporal_binding_accepts_spanner_range_boundaries() {
-    for date in ["0001-01-01", "9999-12-31"] {
-        let days = crate::conversion::parse_date_days(date).unwrap();
-        assert_eq!(
-            date_string(Target::Parameter("d"), days.into()).unwrap(),
-            date
-        );
-    }
-    for (unit, multiplier, fraction) in [
-        (TimeUnit::Second, 1, ""),
-        (TimeUnit::Millisecond, 1_000, ".999"),
-        (TimeUnit::Microsecond, 1_000_000, ".999999"),
-    ] {
-        assert_eq!(
-            timestamp_string(Target::Parameter("t"), unit, -62_135_596_800 * multiplier).unwrap(),
-            match unit {
-                TimeUnit::Second => "0001-01-01T00:00:00Z",
-                TimeUnit::Millisecond => "0001-01-01T00:00:00.000Z",
-                _ => "0001-01-01T00:00:00.000000Z",
+fn values_outside_spanners_years_are_refused() {
+    // 0001-01-01 and the day after 9999-12-31.
+    let (first, end) = (-719_162_i64, 2_932_897);
+    macro_rules! check {
+        ($($array:ident($per_day:literal) => $first:literal, $last:literal;)*) => {$({
+            let (first, end) = (first * $per_day, end * $per_day);
+            let edges = [first, end - 1, first - 1, end];
+            let edges = edges.into_iter().map(|value| value as _);
+            let column: ArrayRef = Arc::new($array::from_iter_values(edges));
+            assert_eq!(refused(&column, " is out of range"), [2, 3]);
+            for row in 0..4 {
+                assert_eq!(stored_values_convert(&column.slice(row, 1)), row < 2);
             }
-        );
-        assert_eq!(
-            timestamp_string(
-                Target::Parameter("t"),
-                unit,
-                253_402_300_800 * multiplier - 1
-            )
-            .unwrap(),
-            format!("9999-12-31T23:59:59{fraction}Z")
-        );
+            assert_eq!(sent(&column.slice(0, 2)), [$first, $last].map(Value::from));
+        })*};
     }
-    for value in [i64::MIN, i64::MAX] {
-        assert!(timestamp_string(Target::Parameter("t"), TimeUnit::Nanosecond, value).is_ok());
+    check! {
+        Date32Array(1) => "0001-01-01", "9999-12-31";
+        TimestampSecondArray(86_400) => "0001-01-01T00:00:00Z", "9999-12-31T23:59:59Z";
+        TimestampMillisecondArray(86_400_000) => "0001-01-01T00:00:00.000Z", "9999-12-31T23:59:59.999Z";
+        TimestampMicrosecondArray(86_400_000_000) =>
+            "0001-01-01T00:00:00.000000Z", "9999-12-31T23:59:59.999999Z";
     }
+
+    let day = 86_400_000;
+    // The last two don't fit a Date32 either.
+    let days = [first, first - 1, end, i64::MIN / day, i64::MAX / day];
+    let dates: ArrayRef = Arc::new(Date64Array::from_iter_values(days.map(|days| days * day)));
+    assert_eq!(refused(&dates, " is out of range"), [1, 2, 3, 4]);
+    // Arrow requires whole days in a Date64, but its constructors don't check.
+    let times: ArrayRef = Arc::new(Date64Array::from(vec![1, 0, -1]));
+    assert_eq!(refused(&times, " is not a whole number of days"), [0, 2]);
+
+    let dates = Date32Array::from(vec![0, i32::MAX]);
+    let keys = Int8Array::from(vec![0, 1]);
+    let lists = || [0, i32::MAX].map(|day| Some([Some(day)]));
+    let nested: [ArrayRef; _] = [
+        Arc::new(DictionaryArray::new(keys, Arc::new(dates.clone()))),
+        Arc::new(ListArray::from_iter_primitive::<Date32Type, _, _>(lists())),
+        Arc::new(LargeListArray::from_iter_primitive::<Date32Type, _, _>(
+            lists(),
+        )),
+        Arc::new(FixedSizeListArray::from_iter_primitive::<Date32Type, _, _>(
+            lists(),
+            1,
+        )),
+    ];
+    for column in nested {
+        assert_eq!(refused(&column, " is out of range"), [1]);
+    }
+    // What is stored under a null is never sent.
+    let nulls = NullBuffer::from(vec![true, false]);
+    let hidden: ArrayRef = Arc::new(Date32Array::new(dates.values().clone(), Some(nulls)));
+    assert!(refused(&hidden, "").is_empty());
 }
 
 /// The read path's parsers, themselves tested against chrono, read back what binding writes.
@@ -394,745 +254,212 @@ fn temporal_text_parses_back_to_the_same_value() {
     }
 }
 
+/// A null array and an empty one stay distinct.
 #[test]
-fn temporal_binding_rejects_values_spanner_cannot_store() {
-    let day = 86_400_000;
-    let out_of_range: Vec<ArrayRef> = vec![
-        Arc::new(Date32Array::from(vec![-719_163, 2_932_897])),
-        Arc::new(Date64Array::from(vec![-719_163 * day, 2_932_897 * day])),
-        // Beyond the Date32 range.
-        Arc::new(Date64Array::from(vec![
-            i64::MIN / day * day,
-            i64::MAX / day * day,
-        ])),
-        Arc::new(TimestampSecondArray::from(vec![
-            -62_135_596_801,
-            253_402_300_800,
-        ])),
-        Arc::new(TimestampMillisecondArray::from(vec![
-            -62_135_596_800_001,
-            253_402_300_800_000,
-        ])),
-        Arc::new(TimestampMicrosecondArray::from(vec![
-            -62_135_596_800_000_001,
-            253_402_300_800_000_000,
-        ])),
-        Arc::new(ListArray::from_iter_primitive::<Date32Type, _, _>([
-            Some(vec![Some(-719_163)]),
-            Some(vec![Some(2_932_897)]),
-        ])),
-    ];
-    // Arrow requires whole days in a Date64, but its constructors don't check.
-    let time_of_day: Vec<ArrayRef> = vec![
-        Arc::new(Date64Array::from(vec![1, -1])),
-        Arc::new(ListArray::from_iter_primitive::<Date64Type, _, _>([
-            Some(vec![Some(1)]),
-            Some(vec![Some(-1)]),
-        ])),
-    ];
-    for (arrays, reason) in [
-        (out_of_range, "is out of range"),
-        (time_of_day, "is not a whole number of days"),
-    ] {
-        for array in arrays {
-            let b = batch(
-                vec![Field::new("created_at", array.data_type().clone(), false)],
-                vec![array],
-            );
-            for row in 0..2 {
-                let error = bind_params(
-                    Statement::builder("SELECT @created_at"),
-                    &["created_at".into()],
-                    &b,
-                    row,
-                )
-                .unwrap_err();
-                assert_eq!(error.status, Status::InvalidArguments);
-                assert!(
-                    error
-                        .message
-                        .starts_with("cannot bind parameter \"created_at\" as "),
-                    "{error}"
-                );
-                assert!(error.message.contains(reason), "{error}");
-                // Ingest names the column instead.
-                assert_eq!(
-                    insert_mutation("events", &b, row).unwrap_err().message,
-                    error.message.replacen("parameter", "ingest column", 1)
-                );
-            }
-        }
-    }
-}
+fn lists_bind_as_arrays() {
+    let ints = || [Some(vec![Some(1), None, Some(3)]), None, Some(vec![])];
+    let expected = ints().map(|list| match list {
+        Some(list) => Value::from(list.into_iter().collect::<Vec<Option<i32>>>()),
+        None => Value::null(),
+    });
+    let list = ListArray::from_iter_primitive::<Int32Type, _, _>(ints());
+    assert_eq!(sent(&list), expected);
+    let list = LargeListArray::from_iter_primitive::<Int32Type, _, _>(ints());
+    assert_eq!(sent(&list), expected);
 
-#[test]
-fn lists_bind_as_arrays_of_their_element_type() {
-    let int = |v: i64| Value::from(v);
-    let lists: Vec<ArrayRef> = vec![
-        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>([
-            Some(vec![Some(1), None, Some(3)]),
-            None,
-            Some(vec![]),
-        ])),
-        Arc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>([
-            Some(vec![Some(1), None, Some(3)]),
-            None,
-            Some(vec![]),
-        ])),
-    ];
-    for list in lists {
-        let data_type = list.data_type();
-        let array_type = Some(types::array(types::int64()));
-        assert_eq!(
-            param(list.as_ref(), 0),
-            (
-                Value::from(vec![int(1), Value::null(), int(3)]),
-                array_type.clone()
-            ),
-            "{data_type}"
-        );
-        // A null array and an empty array stay distinct.
-        assert_eq!(
-            param(list.as_ref(), 1),
-            (Value::null(), array_type.clone()),
-            "{data_type}"
-        );
-        assert_eq!(
-            param(list.as_ref(), 2),
-            (Value::from(Vec::<Value>::new()), array_type),
-            "{data_type}"
-        );
+    // Floats, as in embeddings, have their own code, which must encode them like a column's.
+    let floats = Float32Array::from(vec![Some(0.5), None, Some(f32::NAN), Some(f32::INFINITY)]);
+    let doubles: Float64Array = floats.iter().map(|value| value.map(f64::from)).collect();
+    let floats: [ArrayRef; _] = [Arc::new(floats), Arc::new(doubles)];
+    for floats in floats {
+        let cells = sent(&floats);
+        let expected = cells.chunks(2).map(|pair| Value::from(pair.to_vec()));
+        let item = Arc::new(field(floats.data_type().clone()));
+        let pairs = FixedSizeListArray::new(item, 2, floats, None);
+        assert_eq!(sent(&pairs), expected.collect::<Vec<_>>());
     }
-    // Fixed-size lists, such as embeddings, bind the same way.
-    let embeddings = FixedSizeListArray::from_iter_primitive::<Float32Type, _, _>(
-        [
-            Some(vec![Some(0.5), Some(1.5)]),
-            None,
-            Some(vec![Some(2.5), None]),
-        ],
-        2,
-    );
-    let array_type = Some(types::array(types::float32()));
-    assert_eq!(
-        param(&embeddings, 0),
-        (
-            Value::from(vec![Value::from(0.5), Value::from(1.5)]),
-            array_type.clone()
-        )
-    );
-    assert_eq!(param(&embeddings, 1), (Value::null(), array_type.clone()));
-    assert_eq!(
-        param(&embeddings.slice(2, 1), 0),
-        (
-            Value::from(vec![Value::from(2.5), Value::null()]),
-            array_type
-        )
-    );
+
     // pyarrow and Polars type `[]` and `[None]` as `List(Null)`. Spanner rejects an ARRAY type
     // without an element type, so these bind untyped and take their type from the SQL.
-    let nulls = ListArray::new(
-        Arc::new(Field::new("item", DataType::Null, true)),
-        OffsetBuffer::new(ScalarBuffer::from(vec![0, 1, 1])),
-        Arc::new(NullArray::new(1)),
-        None,
-    );
-    assert_eq!(param(&nulls, 0), (Value::from(vec![Value::null()]), None));
-    assert_eq!(param(&nulls, 1), (Value::from(Vec::<Value>::new()), None));
-    // Float elements have a path of their own, which must encode them as a column's cells.
-    let floats = [Some(0.5), None, Some(f32::NAN), Some(f32::NEG_INFINITY)];
-    let doubles = floats.map(|v| v.map(f64::from));
-    for elements in [
-        Arc::new(Float32Array::from(floats.to_vec())) as ArrayRef,
-        Arc::new(Float64Array::from(doubles.to_vec())),
-    ] {
-        let cells: Vec<Value> = (0..elements.len())
-            .map(|row| param(elements.as_ref(), row).0)
-            .collect();
-        let list = list_value(Target::Parameter("p"), elements.as_ref()).unwrap();
-        assert_eq!(list, Value::from(cells));
-    }
+    let item = Arc::new(field(DataType::Null));
+    let offsets = OffsetBuffer::from_lengths([1, 0]);
+    let nulls = ListArray::new(item, offsets, Arc::new(NullArray::new(1)), None);
+    let expected = [vec![Value::null()], vec![]].map(Value::from);
+    assert_eq!(sent(&nulls), expected);
+    assert_eq!(parameter_type(&field(nulls.data_type().clone())), None);
 }
 
-#[test]
-fn binds_cells_of_sliced_arrays_at_their_offset() {
-    // Slices are views into shared buffers, so row `i` must be read through the view. The ADBC
-    // PostgreSQL driver had this bug for sliced lists (apache/arrow-adbc#4320).
-    let ints: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(20), None]));
-    let strings: ArrayRef = Arc::new(StringArray::from(vec![Some("alpha"), Some("beta"), None]));
-    let dictionary: ArrayRef = Arc::new(
-        vec![Some("alpha"), Some("beta"), None]
-            .into_iter()
-            .collect::<DictionaryArray<Int32Type>>(),
-    );
-    for (array, second) in [(ints, "20"), (strings, "beta"), (dictionary, "beta")] {
-        let sliced = array.slice(1, 2);
-        assert_eq!(param(sliced.as_ref(), 0).0, Value::from(second));
-        assert_eq!(param(sliced.as_ref(), 1).0, Value::null());
-    }
-
-    // Both the list and its child values start at nonzero offsets.
-    let values = Int64Array::from(vec![Some(99), Some(1), Some(2), None, Some(4)]).slice(1, 4);
-    let lists = LargeListArray::new(
-        Arc::new(Field::new("item", DataType::Int64, true)),
-        OffsetBuffer::new(ScalarBuffer::from(vec![0_i64, 1, 4, 4, 4])),
-        Arc::new(values),
-        Some(NullBuffer::from(vec![true, true, true, false])),
-    )
-    .slice(1, 3);
-    assert_eq!(
-        param(&lists, 0).0,
-        Value::from(vec![Value::from(2_i64), Value::null(), Value::from(4_i64)])
-    );
-    assert_eq!(param(&lists, 1).0, Value::from(Vec::<Value>::new()));
-    assert_eq!(param(&lists, 2).0, Value::null());
-}
-
+/// A valid key can select a null value. The ADBC PostgreSQL driver once mishandled this
+/// ("insufficient data left in message").
 #[test]
 fn dictionary_cells_bind_as_their_values() {
-    // A valid key can select a null value. The ADBC PostgreSQL driver once mishandled this
-    // ("insufficient data left in message").
-    let strings = DictionaryArray::new(
-        Int8Array::from(vec![Some(1), None, Some(0)]),
-        Arc::new(StringArray::from(vec![None, Some("a")])),
-    );
-    assert_eq!(
-        param(&strings, 0),
-        (Value::from("a"), Some(types::string()))
-    );
-    assert_eq!(param(&strings, 1), (Value::null(), Some(types::string())));
-    assert_eq!(param(&strings, 2), (Value::null(), Some(types::string())));
-    // Values keep their own widening.
-    let ints = DictionaryArray::new(
-        Int8Array::from(vec![Some(1)]),
-        Arc::new(Int32Array::from(vec![7, 9])),
-    );
-    assert_eq!(param(&ints, 0), (Value::from("9"), Some(types::int64())));
-    // A null key on a dictionary of lists binds a null array.
-    let one = || [Some(vec![Some(1)])];
-    let list_values: Vec<ArrayRef> = vec![
-        Arc::new(ListArray::from_iter_primitive::<Int64Type, _, _>(one())),
-        Arc::new(LargeListArray::from_iter_primitive::<Int64Type, _, _>(one())),
-        Arc::new(FixedSizeListArray::from_iter_primitive::<Int64Type, _, _>(
-            one(),
+    let keys = || Int8Array::from(vec![Some(1), None, Some(0)]);
+    let strings = StringArray::from(vec![None, Some("a")]);
+    let strings = DictionaryArray::new(keys(), Arc::new(strings));
+    let expected = [Some("a"), None, None];
+    assert_eq!(sent(&strings), expected.map(Value::from));
+
+    let lists = || [None, Some([Some(1)])];
+    let lists: [ArrayRef; _] = [
+        Arc::new(ListArray::from_iter_primitive::<Int32Type, _, _>(lists())),
+        Arc::new(LargeListArray::from_iter_primitive::<Int32Type, _, _>(
+            lists(),
+        )),
+        Arc::new(FixedSizeListArray::from_iter_primitive::<Int32Type, _, _>(
+            lists(),
             1,
         )),
     ];
-    let array_type = Some(types::array(types::int64()));
-    for values in list_values {
-        let lists = DictionaryArray::new(Int8Array::from(vec![Some(0), None]), values);
-        assert_eq!(
-            param(&lists, 0),
-            (Value::from(vec![Value::from(1_i64)]), array_type.clone())
-        );
-        assert_eq!(param(&lists, 1), (Value::null(), array_type.clone()));
+    for lists in lists {
+        let lists = DictionaryArray::new(keys(), lists);
+        let expected = [Some(vec![1]), None, None];
+        assert_eq!(sent(&lists), expected.map(Value::from));
     }
+
     // Polars sends `List(Categorical)` as a list of dictionary-encoded strings.
-    let categories = DictionaryArray::new(
-        Int8Array::from(vec![Some(1), None, Some(0)]),
-        Arc::new(StringArray::from(vec![None, Some("a")])),
-    );
-    let categorical_lists = LargeListArray::new(
-        Arc::new(Field::new("item", categories.data_type().clone(), true)),
-        OffsetBuffer::new(ScalarBuffer::from(vec![0_i64, 3, 3])),
-        Arc::new(categories),
-        Some(NullBuffer::from(vec![true, false])),
-    );
-    let array_type = Some(types::array(types::string()));
-    assert_eq!(
-        param(&categorical_lists, 0),
-        (
-            Value::from(vec![Value::from("a"), Value::null(), Value::null()]),
-            array_type.clone()
-        )
-    );
-    assert_eq!(param(&categorical_lists, 1), (Value::null(), array_type));
-    // Mutations decode them too.
-    let dbg = format!(
-        "{:?}",
-        insert_mutation("t", &column_batch(Arc::new(strings)), 0).unwrap()
-    );
-    assert!(dbg.contains(r#"StringValue("a")"#), "{dbg}");
+    let item = Arc::new(field(strings.data_type().clone()));
+    let offsets = OffsetBuffer::from_lengths([1, 2]);
+    let lists = LargeListArray::new(item, offsets, Arc::new(strings), None);
+    let expected = [vec![Some("a")], vec![None, None]];
+    assert_eq!(sent(&lists), expected.map(Value::from));
 }
 
+/// Dictionaries count as their values, lists as arrays, and strings with the `arrow.json` tag, which
+/// the read path gives JSON columns, as JSON.
 #[test]
-fn rejects_unsupported_types_naming_the_parameter_and_type() {
-    let mut nested = ListBuilder::new(ListBuilder::new(Int64Array::builder(0)));
-    nested.values().values().append_value(1);
-    nested.values().append(true);
-    nested.append(true);
-    let arrays: Vec<(ArrayRef, &str)> = vec![
-        (Arc::new(UInt64Array::from(vec![1])), "UInt64"),
-        (Arc::new(nested.finish()), "List(List(Int64))"),
-        // Rejected on null keys too.
-        (
-            Arc::new(DictionaryArray::new(
-                Int32Array::from(vec![None, Some(0)]),
-                Arc::new(UInt64Array::from(vec![1])),
-            )),
-            "UInt64",
-        ),
-        (
-            Arc::new(ListArray::new_null(
-                Arc::new(Field::new(
-                    "item",
-                    DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::UInt64)),
-                    true,
-                )),
-                1,
-            )),
-            "List(Dictionary(Int32, UInt64))",
-        ),
-    ];
-    for (array, type_name) in arrays {
-        let b = column_batch(array.clone());
-        for row in 0..array.len() {
-            for (error, target) in [
-                (bind_row(&b, row).unwrap_err(), "parameter \"p0\""),
-                (
-                    insert_mutation("t", &b, row).unwrap_err(),
-                    "ingest column \"p\"",
-                ),
-            ] {
-                assert_eq!(error.status, Status::InvalidArguments);
-                assert_eq!(
-                    error.message,
-                    format!("cannot bind {target}: unsupported Arrow type {type_name}")
-                );
-            }
-        }
+fn nested_types_map_to_spanner_types() {
+    use DataType::{Date32, Decimal128, Dictionary, FixedSizeBinary, FixedSizeList, Float32};
+    use DataType::{Int8, Int64, LargeList, LargeUtf8, List, Null, UInt64, Utf8};
+    use types::{array, bytes, date, float32, int64, json, string};
+    let tagged =
+        |data_type| field(data_type).with_metadata([("ARROW:extension:name", "arrow.json")]);
+    let dictionary = |values| Dictionary(Box::new(Int8), Box::new(values));
+    let list = |item| List(Arc::new(item));
+    macro_rules! check {
+        ($($field:expr => $spanner_type:expr, $column_type:literal;)*) => {$(
+            let expected = (Some($spanner_type), $column_type.to_string());
+            assert_eq!(spanner_types(&$field), expected);
+        )*};
     }
-    // Arrow arrays cannot have a scale above 38, but a C ABI schema can declare one.
-    assert!(!is_bindable(&DataType::Decimal128(38, 39)));
-}
-
-#[test]
-fn json_tagged_strings_bind_as_json() {
-    let docs = Arc::new(StringArray::from(vec![Some(r#"{"a":1}"#), None]));
-    let tags = {
-        let mut lists = ListBuilder::new(StringBuilder::new())
-            .with_field(Arc::new(json_field("item", DataType::Utf8)));
-        lists.values().append_value(r#"{"a":1}"#);
-        lists.values().append_null();
-        lists.append(true);
-        lists.append(false);
-        lists.finish()
-    };
-    let dictionary_tags =
-        DictionaryArray::new(Int8Array::from(vec![Some(0), None]), Arc::new(tags.clone()));
-    // Arrow allows extension arrays to be dictionary-encoded, at any depth.
-    let nested = DictionaryArray::new(
-        Int8Array::from(vec![Some(0), Some(1), None]),
-        Arc::new(DictionaryArray::new(
-            Int8Array::from(vec![Some(0), None]),
-            Arc::new(StringArray::from(vec![r#"{"a":1}"#])),
-        )),
-    );
-    let b = batch(
-        vec![
-            json_field("doc", DataType::Utf8),
-            Field::new("plain", DataType::Utf8, true),
-            Field::new("tags", tags.data_type().clone(), true),
-            Field::new("dictionary_tags", dictionary_tags.data_type().clone(), true),
-            json_field("nested", nested.data_type().clone()),
-            // The tag is only defined over string storage.
-            json_field("n", DataType::Int64),
-        ],
-        vec![
-            docs.clone(),
-            docs,
-            Arc::new(tags),
-            Arc::new(dictionary_tags),
-            Arc::new(nested.slice(0, 2)),
-            Arc::new(Int64Array::from(vec![7, 8])),
-        ],
-    );
-    for row in 0..2 {
-        let dbg = format!("{:?}", bind_row(&b, row).unwrap().build());
-        for expected in [
-            r#""p0": Type(Type { code: Json"#,
-            r#""p1": Type(Type { code: String"#,
-            r#""p2": Type(Type { code: Array, array_element_type: Some(Type { code: Json"#,
-            r#""p3": Type(Type { code: Array, array_element_type: Some(Type { code: Json"#,
-            r#""p4": Type(Type { code: Json"#,
-            r#""p5": Type(Type { code: Int64"#,
-        ] {
-            assert!(dbg.contains(expected), "row {row} lacks {expected}: {dbg}");
-        }
+    check! {
+        field(FixedSizeBinary(4)) => bytes(), "BYTES(MAX)";
+        field(dictionary(Utf8)) => string(), "STRING(MAX)";
+        field(list(field(Date32))) => array(date()), "ARRAY<DATE>";
+        field(list(field(dictionary(LargeUtf8)))) => array(string()), "ARRAY<STRING(MAX)>";
+        field(FixedSizeList(Arc::new(field(Float32)), 768)) => array(float32()), "ARRAY<FLOAT32>";
+        tagged(Utf8) => json(), "JSON";
+        tagged(dictionary(dictionary(Utf8))) => json(), "JSON";
+        field(list(tagged(Utf8))) => array(json()), "ARRAY<JSON>";
+        field(dictionary(LargeList(Arc::new(tagged(Utf8))))) => array(json()), "ARRAY<JSON>";
+        // The tag is only defined over string storage.
+        tagged(Int64) => int64(), "INT64";
     }
-    // Spanner types mutation values from the target column, so JSON travels as a plain string.
-    let dbg = format!("{:?}", insert_mutation("t", &b, 0).unwrap());
-    assert!(dbg.contains(r#"StringValue("{\"a\":1}")"#), "{dbg}");
-    // A null outer key keeps the JSON type as well.
-    let field = json_field("nested", nested.data_type().clone());
-    assert_eq!(
-        cell_value(Target::Parameter("nested"), &nested, 2).unwrap(),
-        Value::null()
-    );
-    assert_eq!(parameter_type(&field), Some(types::json()));
-}
 
-#[test]
-fn maps_arrow_types_to_ingest_columns() {
-    let list = |data_type| DataType::List(Arc::new(Field::new("item", data_type, true)));
-    let dictionary =
-        |data_type| DataType::Dictionary(Box::new(DataType::Int32), Box::new(data_type));
-    let json_item = || Arc::new(json_field("item", DataType::Utf8));
-    for (field, ddl) in [
-        (Field::new("c", DataType::Int8, true), "INT64"),
-        (Field::new("c", DataType::UInt32, true), "INT64"),
-        (Field::new("c", DataType::Float16, true), "FLOAT32"),
-        (Field::new("c", DataType::Float64, true), "FLOAT64"),
-        (Field::new("c", DataType::Boolean, true), "BOOL"),
-        (Field::new("c", DataType::Utf8View, true), "STRING(MAX)"),
-        (
-            Field::new("c", DataType::FixedSizeBinary(4), true),
-            "BYTES(MAX)",
-        ),
-        (Field::new("c", DataType::Date64, true), "DATE"),
-        (
-            Field::new("c", DataType::Timestamp(TimeUnit::Second, None), true),
-            "TIMESTAMP",
-        ),
-        (
-            Field::new("c", DataType::Decimal128(38, -2), true),
-            "NUMERIC",
-        ),
-        (
-            Field::new("c", dictionary(DataType::Utf8), true),
-            "STRING(MAX)",
-        ),
-        (Field::new("c", list(DataType::Date32), true), "ARRAY<DATE>"),
-        (
-            Field::new("c", list(dictionary(DataType::LargeUtf8)), true),
-            "ARRAY<STRING(MAX)>",
-        ),
-        (
-            Field::new(
-                "c",
-                DataType::FixedSizeList(Arc::new(Field::new("item", DataType::Float32, true)), 768),
-                true,
-            ),
-            "ARRAY<FLOAT32>",
-        ),
-        (json_field("c", DataType::Utf8), "JSON"),
-        (json_field("c", dictionary(DataType::Utf8)), "JSON"),
-        (
-            Field::new("c", DataType::List(json_item()), true),
-            "ARRAY<JSON>",
-        ),
-        (
-            Field::new("c", dictionary(DataType::LargeList(json_item())), true),
-            "ARRAY<JSON>",
-        ),
+    // Arrow arrays have no scale above 38, but a schema from the C ABI can declare one.
+    let overflowing = Decimal128(38, 39);
+    for (data_type, bindable) in [
+        (Null, true),
+        (list(field(Null)), true),
+        (UInt64, false),
+        (overflowing.clone(), false),
+        (dictionary(overflowing.clone()), false),
+        (list(field(overflowing)), false),
+        (list(field(list(field(Int64)))), false),
+        (dictionary(list(field(list(field(Int64))))), false),
+        (list(field(dictionary(UInt64))), false),
     ] {
-        assert_eq!(
-            spanner_column_type(&field).unwrap(),
-            ddl,
-            "{}",
-            field.data_type()
-        );
-    }
-}
-
-#[test]
-fn ingest_ddl_rejects_types_the_value_encoder_cannot_bind() {
-    let list = |data_type| DataType::List(Arc::new(Field::new("item", data_type, true)));
-    let dictionary =
-        |data_type| DataType::Dictionary(Box::new(DataType::Int32), Box::new(data_type));
-    for data_type in [
-        DataType::UInt64,
-        DataType::Null,
-        DataType::Decimal128(38, 39),
-        dictionary(DataType::Decimal128(38, 39)),
-        list(DataType::Decimal128(38, 39)),
-        list(DataType::Null),
-        list(list(DataType::Int64)),
-        dictionary(list(list(DataType::Int64))),
-        list(dictionary(DataType::UInt64)),
-    ] {
-        let schema = Schema::new(vec![
-            Field::new("ok", DataType::Int64, true),
-            Field::new("bad", data_type.clone(), true),
-        ]);
+        assert_eq!(is_bindable(&data_type), bindable, "{data_type}");
+        let schema = Schema::new(vec![Field::new("c", data_type, true)]);
         let error = create_table_sql("t", None, &schema, false).unwrap_err();
         assert_eq!(error.status, Status::InvalidArguments);
-        assert!(
-            error.message.starts_with(
-                "ingest column \"bad\": cannot create a Spanner column for Arrow type"
-            ),
-            "{data_type}: {error}"
-        );
+        let expected = "ingest column \"c\": cannot create a Spanner column for Arrow type ";
+        assert!(error.message.starts_with(expected), "{error}");
     }
 }
 
+/// An unsupported type is refused even for a null.
 #[test]
-fn builds_create_table_sql() {
+fn unsupported_types_are_refused() {
+    let numbers: ArrayRef = Arc::new(UInt64Array::from(vec![Some(1), None]));
+    let keys = Int8Array::from(vec![None, Some(0)]);
+    let dictionary: ArrayRef = Arc::new(DictionaryArray::new(keys, numbers.clone()));
+    let nulls = |item| -> ArrayRef { Arc::new(ListArray::new_null(Arc::new(field(item)), 2)) };
+    let lists = nulls(nulls(DataType::Int64).data_type().clone());
+    let dictionaries = nulls(dictionary.data_type().clone());
+    for (array, data_type) in [
+        (&numbers, "UInt64"),
+        (&dictionary, "UInt64"),
+        (&lists, "List(List(Int64))"),
+        (&dictionaries, "List(Dictionary(Int8, UInt64))"),
+    ] {
+        let reason = format!(": unsupported Arrow type {data_type}");
+        assert_eq!(refused(array, &reason), [0, 1]);
+    }
+    let error = cell_value(Target::Parameter("p"), &numbers, 0).unwrap_err();
+    let expected = "cannot bind parameter \"p\": unsupported Arrow type UInt64";
+    assert_eq!(error.message, expected);
+}
+
+/// Without a primary key, Spanner adds a hidden one.
+#[test]
+fn a_new_table_keeps_names_and_nullability() {
     let schema = Schema::new(vec![
-        Field::new("idx", DataType::Int64, false),
+        Field::new("order", DataType::Int64, false),
         Field::new("name", DataType::Utf8, true),
     ]);
-    // No PRIMARY KEY: Spanner adds a hidden rowid key. Arrow nullability carries over.
-    assert_eq!(
-        create_table_sql("my_table", None, &schema, false).unwrap(),
-        "CREATE TABLE `my_table` (`idx` INT64 NOT NULL, `name` STRING(MAX))"
-    );
-    assert!(
-        create_table_sql("t", None, &schema, true)
-            .unwrap()
-            .starts_with("CREATE TABLE IF NOT EXISTS `t`")
-    );
-    assert!(
-        create_table_sql("t", Some("app"), &schema, false)
-            .unwrap()
-            .starts_with("CREATE TABLE `app`.`t`")
-    );
+    let columns = "(`order` INT64 NOT NULL, `name` STRING(MAX))";
+    let sql = create_table_sql("t", None, &schema, false).unwrap();
+    assert_eq!(sql, format!("CREATE TABLE `t` {columns}"));
+    let sql = create_table_sql("t", Some("app"), &schema, true).unwrap();
+    let expected = format!("CREATE TABLE IF NOT EXISTS `app`.`t` {columns}");
+    assert_eq!(sql, expected);
 }
 
+/// Arrow accepts this column because all its keys are valid, but the column that an ingest creates
+/// for it is `NOT NULL`.
 #[test]
-fn builds_insert_mutations_with_raw_names() {
-    let b = batch(
-        vec![
-            Field::new("index", DataType::Int64, false),
-            Field::new("Name", DataType::Utf8, true),
-        ],
-        vec![
-            Arc::new(Int64Array::from(vec![7, 8])),
-            Arc::new(StringArray::from(vec![Some("Alice"), None])),
-        ],
-    );
-    // Mutations carry raw names, so reserved words need no quoting.
-    let dbg = format!("{:?}", insert_mutation("create", &b, 0).unwrap());
-    for needle in [
-        "Insert",
-        "\"create\"",
-        "\"index\"",
-        "\"Name\"",
-        r#"StringValue("7")"#,
-        r#"StringValue("Alice")"#,
-    ] {
-        assert!(dbg.contains(needle), "missing {needle} in: {dbg}");
-    }
-    let dbg = format!("{:?}", insert_mutation("create", &b, 1).unwrap());
-    assert!(dbg.contains("NullValue"), "no NULL for row 1: {dbg}");
-}
-
-/// The pre-DDL check must fail exactly where building the mutations would, including on a later
-/// row and inside dictionaries and lists.
-#[test]
-fn ingest_value_check_fails_where_mutation_building_would() {
-    let bad_second_rows: Vec<ArrayRef> = vec![
-        Arc::new(Date32Array::from(vec![0, i32::MAX])),
-        Arc::new(Date64Array::from(vec![0, 1])),
-        Arc::new(TimestampSecondArray::from(vec![0, i64::MAX])),
-        Arc::new(
-            Decimal128Array::from(vec![0, 1])
-                .with_precision_and_scale(38, 10)
-                .unwrap(),
-        ),
-        Arc::new(DictionaryArray::new(
-            Int32Array::from(vec![0, 1]),
-            Arc::new(Date32Array::from(vec![0, i32::MAX])),
-        )),
-        Arc::new(ListArray::from_iter_primitive::<Date32Type, _, _>([
-            Some(vec![Some(0)]),
-            Some(vec![Some(i32::MAX)]),
-        ])),
-        Arc::new(LargeListArray::from_iter_primitive::<Date32Type, _, _>([
-            Some(vec![Some(0)]),
-            Some(vec![Some(i32::MAX)]),
-        ])),
-        Arc::new(FixedSizeListArray::from_iter_primitive::<Date32Type, _, _>(
-            [Some(vec![Some(0)]), Some(vec![Some(i32::MAX)])],
-            1,
-        )),
-    ];
-    for array in bad_second_rows {
-        let b = batch(
-            vec![
-                Field::new("id", DataType::Int64, false),
-                Field::new("d", array.data_type().clone(), false),
-            ],
-            vec![Arc::new(Int64Array::from(vec![1, 2])), array],
-        );
-        assert!(insert_mutation("t", &b, 0).is_ok());
-        let expected = insert_mutation("t", &b, 1).unwrap_err();
-        let error = check_ingest_values(&b).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments);
-        assert_eq!(error.message, expected.message);
-        assert!(check_ingest_values(&b.slice(0, 1)).is_ok());
-    }
-    let unsupported = column_batch(Arc::new(UInt64Array::from(vec![1])));
-    assert!(check_ingest_values(&unsupported).is_err());
-    // Arrow accepts nulls in this non-nullable column because the dictionary's keys are all
-    // valid.
-    let null_value = DictionaryArray::new(
-        Int8Array::from(vec![0, 1]),
-        Arc::new(StringArray::from(vec![Some("a"), None])),
-    );
-    let b = batch(
-        vec![Field::new("label", null_value.data_type().clone(), false)],
-        vec![Arc::new(null_value)],
-    );
-    let error = check_ingest_values(&b).unwrap_err();
+fn an_ingest_refuses_a_null_value_in_a_non_nullable_dictionary() {
+    let strings = Arc::new(StringArray::from(vec![Some("a"), None]));
+    let column: ArrayRef = Arc::new(DictionaryArray::new(Int8Array::from(vec![0, 1]), strings));
+    let batch = RecordBatch::try_from_iter_with_nullable([("c", column, false)]).unwrap();
+    let error = check_ingest_values(&batch).unwrap_err();
     assert_eq!(error.status, Status::InvalidArguments);
-    assert!(
-        error.message.contains("\"label\" is non-nullable"),
-        "{error}"
-    );
-    assert!(check_ingest_values(&b.slice(0, 1)).is_ok());
+    let expected = "ingest column \"c\" is non-nullable but contains nulls";
+    assert!(error.message.starts_with(expected), "{error}");
+    check_ingest_values(&batch.slice(0, 1)).unwrap();
 }
 
-/// Checking a column's stored values at once agrees with converting each, at the edges of every
-/// range.
+/// Names are case-insensitive, and reach Spanner in the query's spelling.
 #[test]
-fn stored_values_convert_if_each_of_them_does() {
-    let edges = |per_second: i64| {
-        let (first, end) = (-62_135_596_800, 253_402_300_800);
-        vec![
-            first * per_second - 1,
-            first * per_second,
-            end * per_second - 1,
-            end * per_second,
-        ]
+fn columns_resolve_to_parameters_by_position_or_by_name() {
+    let resolve = |sql, columns: &[&str], by_name| {
+        let column: ArrayRef = Arc::new(NullArray::new(0));
+        let columns = columns.iter().map(|name| (*name, column.clone(), true));
+        let batch = RecordBatch::try_from_iter_with_nullable(columns).unwrap();
+        resolve_parameter_names(sql, &batch, by_name)
     };
-    let decimals = |scale| {
-        Decimal128Array::from(vec![10_i128.pow(38), 10_i128.pow(38) - 1, 10, 1])
-            .with_precision_and_scale(38, scale)
-            .unwrap()
-    };
-    let columns: Vec<ArrayRef> = vec![
-        Arc::new(Date32Array::from(vec![
-            -719_163, -719_162, 2_932_896, 2_932_897,
-        ])),
-        Arc::new(TimestampSecondArray::from(edges(1))),
-        Arc::new(TimestampMillisecondArray::from(edges(1_000))),
-        Arc::new(TimestampMicrosecondArray::from(edges(1_000_000))),
-        Arc::new(decimals(9)),
-        Arc::new(decimals(10)),
-    ];
-    for column in columns {
-        for row in 0..column.len() {
-            let converts = cell_value(Target::Column("c"), column.as_ref(), row).is_ok();
-            assert_eq!(
-                stored_values_convert(column.slice(row, 1).as_ref()),
-                converts,
-                "row {row} of {column:?}"
-            );
-        }
-        assert!(!stored_values_convert(column.as_ref()), "{column:?}");
-    }
-    // A bad value under a null is never sent, so the ingest goes ahead.
-    let hidden = Date32Array::new(
-        vec![0, i32::MAX].into(),
-        Some(NullBuffer::from(vec![true, false])),
-    );
-    assert!(!stored_values_convert(&hidden));
-    assert!(check_ingest_values(&column_batch(Arc::new(hidden))).is_ok());
-}
+    // By position, the names of the columns don't matter.
+    let names = resolve("SELECT @a, @b, '?'", &["b", "a"], false).unwrap();
+    assert_eq!(names, ["a", "b"]);
+    // Spanner reports the parameters without a column, here `@c`.
+    let names = resolve("SELECT @a, @b, @c", &["b", "A"], true).unwrap();
+    assert_eq!(names, ["b", "a"]);
 
-#[test]
-fn mutation_table_joins_schema_with_a_dot() {
-    assert_eq!(mutation_table(None, "Users"), "Users");
-    assert_eq!(mutation_table(Some(""), "Users"), "Users");
-    assert_eq!(mutation_table(Some("app"), "Users"), "app.Users");
-}
-
-#[test]
-fn resolves_parameters_by_name() {
-    // Columns bind in their own order under the query's spelling; @c stays unbound for Spanner
-    // to report.
-    assert_eq!(
-        resolve_parameter_names("SELECT @a, @b, @c", &int_batch(&["b", "A"]), true).unwrap(),
-        vec!["b", "a"],
-    );
-    let err = resolve_parameter_names("SELECT @a, @b", &int_batch(&["a", "x"]), true).unwrap_err();
-    assert_eq!(err.status, Status::InvalidArguments);
-    assert!(
-        err.message.contains("cannot bind column \"x\"") && err.message.contains("[\"a\", \"b\"]"),
-        "{}",
-        err.message
-    );
-    // Names are case-insensitive, so two columns can name one parameter.
-    let err =
-        resolve_parameter_names("SELECT @NaMe", &int_batch(&["name", "NAME"]), true).unwrap_err();
-    assert_eq!(err.status, Status::InvalidArguments);
-    assert!(err.message.contains("same query parameter"), "{err}");
-}
-
-#[test]
-fn resolves_parameters_positionally() {
-    // Column names that happen to match parameters don't reorder them.
-    assert_eq!(
-        resolve_parameter_names("SELECT @a, @b", &int_batch(&["b", "a"]), false).unwrap(),
-        vec!["a", "b"],
-    );
-    for (sql, columns) in [("SELECT @a, @b", &["a"][..]), ("SELECT @p1", &["x", "y"])] {
-        let err = resolve_parameter_names(sql, &int_batch(columns), false).unwrap_err();
-        assert_eq!(err.status, Status::InvalidArguments);
-        assert!(
-            err.message.contains("parameter count mismatch") && !err.message.contains('?'),
-            "{sql}: {}",
-            err.message
-        );
-    }
-}
-
-#[test]
-fn a_failed_resolution_of_question_mark_sql_points_to_named_parameters() {
-    for (sql, columns, by_name) in [
-        ("SELECT * FROM t WHERE id = ?", &["x"][..], false),
-        ("INSERT INTO t (a, b) VALUES (@a, ?)", &["x", "y"], false),
-        ("SELECT * FROM t WHERE id = ?", &["x"], true),
+    for (sql, columns, by_name, reason) in [
+        ("SELECT @a, @b", &["a"][..], false, "but 1 column(s)"),
+        ("SELECT @a", &["a", "b"], false, "but 2 column(s)"),
+        ("SELECT @a, @b", &["a", "x"], true, "column \"x\""),
+        ("SELECT @a", &["a", "A"], true, "the same query parameter"),
+        ("SELECT ?", &["x"], false, "0 parameter(s)"),
+        ("SELECT @a, ?", &["x", "y"], false, "1 parameter(s)"),
+        ("SELECT ?", &["x"], true, "column \"x\""),
+        ("SELECT '?' -- ?", &["x"], false, "0 parameter(s)"),
     ] {
-        let err = resolve_parameter_names(sql, &int_batch(columns), by_name).unwrap_err();
-        assert_eq!(err.status, Status::InvalidArguments);
-        assert!(
-            err.message.contains("`?` placeholder") && err.message.contains("`@p1`"),
-            "{sql}: {}",
-            err.message
-        );
+        let error = resolve(sql, columns, by_name).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments);
+        assert!(error.message.contains(reason), "{error}");
+        // GoogleSQL has no `?` placeholders, so the error points to named parameters.
+        let hint = error.message.ends_with(POSITIONAL_PLACEHOLDER_HINT);
+        assert_eq!(hint, sql.contains('?') && !sql.contains('\''), "{error}");
     }
-    // A `?` in a literal or comment is not a placeholder.
-    let b = int_batch(&["x"]);
-    let err = resolve_parameter_names("SELECT '?' -- ?", &b, false).unwrap_err();
-    assert!(!err.message.contains("placeholder"), "{}", err.message);
-    // Resolution that succeeds is unaffected.
-    assert_eq!(
-        resolve_parameter_names("SELECT @p, '?'", &b, false).unwrap(),
-        vec!["p"]
-    );
-}
-
-#[test]
-fn bind_params_binds_each_row_under_the_resolved_names() {
-    let b = batch(
-        vec![
-            Field::new("a", DataType::Int64, false),
-            Field::new("b", DataType::Utf8, true),
-        ],
-        vec![
-            Arc::new(Int64Array::from(vec![1, 3])),
-            Arc::new(StringArray::from(vec![Some("x"), None])),
-        ],
-    );
-    let names = resolve_parameter_names("SELECT @a, @b", &b, false).unwrap();
-    let bind = |row| {
-        let built = bind_params(Statement::builder("SELECT @a, @b"), &names, &b, row).unwrap();
-        format!("{:?}", built.build())
-    };
-    let row0 = bind(0);
-    for needle in [
-        r#""a": Value(Value { kind: Some(StringValue("1")) })"#,
-        r#""b": Value(Value { kind: Some(StringValue("x")) })"#,
-        r#""a": Type(Type { code: Int64"#,
-        r#""b": Type(Type { code: String"#,
-    ] {
-        assert!(row0.contains(needle), "missing {needle} in: {row0}");
-    }
-    let row1 = bind(1);
-    assert!(
-        row1.contains(r#"StringValue("3")"#) && row1.contains("NullValue"),
-        "{row1}"
-    );
-    assert!(!row1.contains(r#"StringValue("1")"#), "{row1}");
 }
