@@ -56,8 +56,7 @@ fi
 
 # One build tree per mode, because CMake's cache keeps the first compiler and flags.
 build_dir="${ADBC_VALIDATION_BUILD_DIR:-.adbc-validation-build${sanitize:+-san}${rust_sanitize:+-rust}}"
-cmake -S adbc-validation -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
-  -DSPANNER_VALIDATION_SANITIZE="$sanitize"
+cmake -S adbc-validation -B "$build_dir" -DSPANNER_VALIDATION_SANITIZE="$sanitize"
 cmake --build "$build_dir" --target spanner_validation -j "$(getconf _NPROCESSORS_ONLN)"
 suite="$build_dir/spanner_validation"
 
