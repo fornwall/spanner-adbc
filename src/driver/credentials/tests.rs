@@ -140,13 +140,15 @@ fn first_token_retries_transient_failures_and_keeps_only_the_io_cause() {
             calls: calls.clone(),
         });
         let mut failure = None;
-        let waited = tokio::time::timeout(
-            Duration::from_millis(400),
-            first_token(&credentials, &mut failure),
-        )
-        .await;
-        assert!(waited.is_err(), "a transient failure is retried");
-        assert!(calls.load(Ordering::SeqCst) >= 2);
+        let retried = tokio::time::timeout(Duration::from_secs(30), async {
+            while calls.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        tokio::select! {
+            given_up = first_token(&credentials, &mut failure) => panic!("{given_up:?}"),
+            retried = retried => retried.expect("a transient failure is retried"),
+        }
         assert_eq!(failure.as_deref(), Some("no metadata server"));
 
         calls.store(0, Ordering::SeqCst);

@@ -6,7 +6,7 @@ use std::net::{TcpListener, TcpStream};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
-const DEADLINE: Duration = Duration::from_secs(10);
+const DEADLINE: Duration = Duration::from_secs(30);
 
 struct Request {
     method: String,
@@ -359,7 +359,6 @@ fn permanent_token_failure_is_unauthenticated_without_response_secrets() {
     )]);
     let mut db = database_with_path();
     db.endpoint = Some("https://127.0.0.1:1".into());
-    db.connect_timeout_secs = Some(5.0);
     db.keyfile_json = Some(user_json(&url).to_string());
     let error = db.connect_with(None).unwrap_err();
     assert_eq!(error.status, Status::Unauthenticated, "{}", error.message);

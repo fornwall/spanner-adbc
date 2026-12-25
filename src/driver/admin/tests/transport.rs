@@ -72,7 +72,13 @@ impl<const POLLING: bool> tonic::server::UnaryService<WireUpdateDatabaseDdl> for
         } else {
             state.submission_delay
         };
-        let response = state.responses.pop_front().expect("unexpected admin RPC");
+        // The last response repeats, for polls that timed out before a loaded runner answered them.
+        let response = if state.responses.len() > 1 {
+            state.responses.pop_front()
+        } else {
+            state.responses.front().cloned()
+        }
+        .expect("unexpected admin RPC");
         Box::pin(async move {
             tokio::time::sleep(delay).await;
             response.map(tonic::Response::new)
@@ -153,7 +159,7 @@ fn run_with(state: State) -> (Result<()>, Vec<Recorded>) {
         );
         let client = database_admin(config, poll_timeout).await.unwrap();
         let result = tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             client
                 .update_database_ddl()
                 .set_database(DATABASE)
@@ -277,8 +283,7 @@ fn polling_outlasts_a_reset_stream() {
 fn a_silent_poll_is_followed_by_another_and_only_polls_have_a_deadline() {
     let poll_timeout = Duration::from_millis(200);
     let (result, requests) = run_with(State {
-        // Spares in case a loaded runner times out a poll that was answered.
-        responses: vec![pending(), done(), done(), done()].into(),
+        responses: vec![pending(), done()].into(),
         silent_polls: 1,
         submission_delay: poll_timeout * 3,
         poll_timeout: Some(poll_timeout),

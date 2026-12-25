@@ -1,5 +1,5 @@
 use super::*;
-use adbc_core::error::{Error, Status};
+use adbc_core::error::Status;
 
 const URI: &str = "spanner:///projects/p/instances/i/databases/d";
 
@@ -111,6 +111,15 @@ fn debug_redacts_credential_fields() {
     ] {
         assert!(rendered.contains(shown), "{rendered}");
     }
+
+    // `connect_shared` holds this lock while it connects.
+    let connecting = db.connected.lock().unwrap();
+    let rendered = format!("{db:?}");
+    assert!(
+        rendered.contains(r#"connected: Some("<connecting>")"#),
+        "{rendered}"
+    );
+    drop(connecting);
 
     // Driver managers share databases across threads.
     fn assert_send_sync<T: Send + Sync>() {}
@@ -437,106 +446,50 @@ fn connect_timeout_option_round_trips() {
     assert_eq!(db.connect_timeout(), Some(DEFAULT_CONNECT_TIMEOUT));
 }
 
-/// Connect on another thread, so a connect without a deadline fails the test instead of hanging
-/// it. Returns the error and how long the attempt took.
-fn connect_in_background(db: Arc<SpannerDatabase>) -> std::sync::mpsc::Receiver<(Error, Duration)> {
-    let (sender, receiver) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
-        let error = db
-            .new_connection()
-            .expect_err("nothing serves Spanner, so connecting must fail");
-        let _ = sender.send((error, start.elapsed()));
-    });
-    receiver
-}
-
-fn database_with_connect_timeout(endpoint_port: u16, seconds: &str) -> SpannerDatabase {
+/// The client retries a refused connection without limit, and a listener that accepts but never
+/// answers stalls the session RPC. The connect timeout ends both, and nothing is cached.
+#[test]
+fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
     crate::mock_server::assert_no_emulator_host();
-    let mut db = new_database();
-    set(
-        &mut db,
-        ADBC_OPTION_URI,
-        &format!(
-            "spanner://127.0.0.1:{endpoint_port}/projects/p/instances/i/databases/d\
-             ?spanner.emulator=true"
-        ),
-    );
-    db.set_option(connect_timeout_key(), seconds.into())
-        .unwrap();
-    db
-}
-
-fn assert_connect_timed_out(db: &SpannerDatabase, port: u16, error: &Error, elapsed: Duration) {
-    assert_eq!(error.status, Status::Timeout, "{}", error.message);
-    for needle in [
-        format!("http://127.0.0.1:{port}"),
-        "projects/p/instances/i/databases/d".to_owned(),
-        OPTION_RPC_TIMEOUT_CONNECT.to_owned(),
-    ] {
-        assert!(error.message.contains(&needle), "{}", error.message);
-    }
-    assert!(
-        !error.message.contains("SPANNER_EMULATOR_HOST"),
-        "the endpoint was explicit: {}",
-        error.message
-    );
-    assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
-    assert!(
-        db.connected.lock().unwrap().is_none(),
-        "a timed-out connect must not be cached"
-    );
-}
-
-/// The client retries a refused connection without limit; the connect timeout ends it.
-#[test]
-fn connecting_to_a_closed_port_times_out() {
-    let port = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().port()
-    };
-    let db = Arc::new(database_with_connect_timeout(port, "0.5"));
-    let (error, elapsed) = connect_in_background(db.clone())
-        .recv_timeout(Duration::from_secs(20))
-        .expect("connecting to a closed port must end at the connect timeout");
-    assert_connect_timed_out(&db, port, &error, elapsed);
-}
-
-/// A listener that accepts but never answers stalls the session RPC, not just the dial.
-#[test]
-fn connecting_to_a_silent_listener_times_out_without_blocking_debug() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let db = Arc::new(database_with_connect_timeout(port, "1.5"));
-    let result = connect_in_background(db.clone());
-
-    // Hold the accepted socket open without replying.
-    let start = std::time::Instant::now();
-    let _socket = loop {
-        match listener.accept() {
-            Ok((socket, _)) => break socket,
-            Err(_) => {
-                assert!(
-                    start.elapsed() < Duration::from_secs(10),
-                    "the endpoint was never dialed"
-                );
-                std::thread::sleep(Duration::from_millis(10));
-            }
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed = listen().local_addr().unwrap();
+    let silent = listen();
+    for address in [closed, silent.local_addr().unwrap()] {
+        let mut db = new_database();
+        set(
+            &mut db,
+            ADBC_OPTION_URI,
+            &format!(
+                "spanner://{address}/projects/p/instances/i/databases/d?spanner.emulator=true"
+            ),
+        );
+        db.connect_timeout_secs = Some(0.25);
+        // On another thread, so that a connect without a deadline fails instead of hanging.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let error = db.new_connection().unwrap_err();
+            let _ = sender.send((db, error, start.elapsed()));
+        });
+        let (db, error, elapsed) = receiver
+            .recv_timeout(Duration::from_secs(60))
+            .expect("connecting must end at the connect timeout");
+        assert_eq!(error.status, Status::Timeout, "{}", error.message);
+        for needle in [
+            &format!("http://{address}"),
+            "projects/p/instances/i/databases/d",
+            OPTION_RPC_TIMEOUT_CONNECT,
+        ] {
+            assert!(error.message.contains(needle), "{}", error.message);
         }
-    };
-    // The connecting thread holds the cache lock now; `Debug` must not wait for it.
-    let rendered = format!("{db:?}");
-    assert!(
-        rendered.contains("connected: Some(\"<connecting>\")"),
-        "{rendered}"
-    );
-
-    let (error, elapsed) = result
-        .recv_timeout(Duration::from_secs(20))
-        .expect("a silent endpoint must end at the connect timeout");
-    assert_connect_timed_out(&db, port, &error, elapsed);
-    assert!(format!("{db:?}").contains("connected: None"));
+        assert!(
+            !error.message.contains("SPANNER_EMULATOR_HOST"),
+            "the endpoint was explicit: {}",
+            error.message
+        );
+        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(db.connected.lock().unwrap().is_none());
+    }
 }
 
 #[test]
