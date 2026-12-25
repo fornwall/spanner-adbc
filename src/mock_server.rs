@@ -1,6 +1,7 @@
 //! An in-process mock Spanner server for unit tests and `tests/mock_spanner.rs`, which includes this
 //! file by path and so reaches the driver through `super`.
 
+use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -71,7 +72,9 @@ impl MockServer {
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_secs(120));
             if watched.upgrade().is_some() {
-                eprintln!("watchdog: {test} still running after two minutes; aborting");
+                // The test harness would capture `eprintln!`, and the abort lose it.
+                let message = "still running after two minutes; aborting";
+                let _ = writeln!(std::io::stderr(), "watchdog: {test} {message}");
                 std::process::abort();
             }
         });

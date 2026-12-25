@@ -962,6 +962,3 @@ fn check_unsupported_true(value: OptionValue, what: &str, rejection: &str) -> Re
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests;
