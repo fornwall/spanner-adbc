@@ -1,330 +1,132 @@
 use super::*;
-use crate::driver::tests::{get, new_database, set};
+use crate::driver::tests::{database, get, set};
 use adbc_core::constants::ADBC_OPTION_URI;
 use adbc_core::error::Status;
-use adbc_core::options::{OptionDatabase, OptionValue};
 
-const DB_PATH: &str = "projects/p/instances/i/databases/d";
+const PATH: &str = "projects/p/instances/i/databases/d";
 
-fn set_uri(db: &mut SpannerDatabase, uri: &str) -> Result<()> {
-    db.set_option(OptionDatabase::Uri, OptionValue::String(uri.into()))
-}
-
-/// What users paste from other tools gets the accepted form back.
-#[test]
-fn a_uri_without_the_spanner_scheme_names_the_accepted_form() {
-    for uri in [
-        DB_PATH.to_owned(),
-        format!("spanner:{DB_PATH}"),
-        format!("spanner:/{DB_PATH}"),
-        format!("cloudspanner:///{DB_PATH}"),
-        format!("jdbc:cloudspanner:/{DB_PATH};autoConfigEmulator=true"),
-        format!("spanner+spanner:///{DB_PATH}"),
-    ] {
-        let error = set_uri(&mut new_database(), &uri).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "{uri}");
-        assert!(error.message.contains(URI_FORM), "{}", error.message);
-    }
+fn options(database: &SpannerDatabase) -> [Option<String>; URI_QUERY_OPTIONS.len()] {
+    URI_QUERY_OPTIONS.map(|option| get(database, option).ok())
 }
 
 #[test]
-fn malformed_uris_do_not_echo_credentials() {
-    let secret = "ya29.private-token";
-    for uri in [
-        format!("postgres:///{DB_PATH}?{OPTION_ACCESS_TOKEN}={secret}"),
-        format!("{DB_PATH}?{OPTION_ACCESS_TOKEN}={secret}"),
-        format!("spanner:/{DB_PATH}?{OPTION_ACCESS_TOKEN}={secret}"),
-        format!("spanner:///{secret}?{OPTION_ACCESS_TOKEN}={secret}"),
-        format!("spanner:///{DB_PATH}?{OPTION_ACCESS_TOKEN}={secret}"),
-        format!("spanner:///{DB_PATH}?{OPTION_ACCESS_TOKEN}%={secret}"),
-        format!("spanner:///{DB_PATH}?{OPTION_KEYFILE_JSON}={secret}%"),
-        format!("spanner:///{DB_PATH}?spanner.auth.keyfile={secret}%"),
-    ] {
-        let mut db = new_database();
-        let error = set_uri(&mut db, &uri).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments);
-        assert!(!error.message.contains(secret), "{}", error.message);
-        assert_eq!(db.uri, None);
-    }
-}
-
-#[test]
-fn uri_userinfo_is_rejected_without_storing_or_echoing_it() {
-    let mut db = new_database();
-    let original = format!("spanner:///{DB_PATH}");
-    set_uri(&mut db, &original).unwrap();
-    let error = set_uri(
-        &mut db,
-        &format!("spanner://user:private-password@localhost:9010/{DB_PATH}"),
-    )
-    .unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("userinfo"));
-    assert!(error.message.contains("spanner.auth."));
-    assert!(!error.message.contains("private-password"));
-    assert_eq!(db.uri.as_deref(), Some(original.as_str()));
-    assert_eq!(db.endpoint, None);
-    assert!(!format!("{db:?}").contains("private-password"));
-}
-
-#[test]
-fn a_scheme_uri_sets_the_database_path() {
-    for uri in [
-        format!("spanner:///{DB_PATH}"),
-        format!("Spanner:///{DB_PATH}"), // schemes are case-insensitive
-    ] {
-        let mut db = new_database();
-        set_uri(&mut db, &uri).unwrap();
-        assert_eq!(db.database.as_deref(), Some(DB_PATH), "uri: {uri}");
-        assert_eq!(db.endpoint, None, "uri: {uri}");
-    }
-}
-
-#[test]
-fn a_host_authority_becomes_the_endpoint() {
-    let mut db = new_database();
-    set_uri(&mut db, &format!("spanner://emu-host:9010/{DB_PATH}")).unwrap();
-    assert_eq!(db.database.as_deref(), Some(DB_PATH));
-    assert_eq!(db.endpoint.as_deref(), Some("emu-host:9010"));
-    set_uri(&mut db, &format!("spanner:// /{DB_PATH}")).unwrap();
-    assert_eq!(db.endpoint, None, "a blank endpoint unsets it");
-}
-
-#[test]
-fn every_non_secret_database_level_option_is_accepted_as_a_query_parameter() {
-    let mut db = new_database();
-    set_uri(
-        &mut db,
-        &format!(
-            "spanner:///{DB_PATH}\
-             ?spanner.auth.keyfile=/path/key.json\
-             &spanner.auth.impersonate.target_principal=target%40p.iam.gserviceaccount.com\
-             &spanner.auth.impersonate.delegates=a%40p.iam.gserviceaccount.com,b%40p.iam.gserviceaccount.com\
-             &spanner.auth.impersonate.scopes=https://www.googleapis.com/auth/cloud-platform\
-             &spanner.auth.impersonate.lifetime=900\
-             &spanner.auth.quota_project=billing-project\
-             &spanner.rpc.timeout_seconds.connect=2.5"
-        ),
-    )
-    .unwrap();
-    assert_eq!(db.keyfile.as_deref(), Some("/path/key.json"));
-    assert_eq!(db.connect_timeout_secs, Some(2.5));
-    assert_eq!(db.quota_project.as_deref(), Some("billing-project"));
-    assert_eq!(
-        db.impersonate_target_principal.as_deref(),
-        Some("target@p.iam.gserviceaccount.com")
-    );
-    assert_eq!(
-        db.impersonate_delegates,
-        vec![
-            "a@p.iam.gserviceaccount.com".to_string(),
-            "b@p.iam.gserviceaccount.com".to_string()
-        ]
-    );
-    assert_eq!(
-        db.impersonate_scopes,
-        vec!["https://www.googleapis.com/auth/cloud-platform".to_string()]
-    );
-    assert_eq!(db.impersonate_lifetime_secs, Some(900));
-}
-
-#[test]
-fn an_explicit_option_set_after_the_uri_wins() {
-    let mut db = new_database();
-    set_uri(
-        &mut db,
-        &format!("spanner:///{DB_PATH}?spanner.endpoint=http://from-uri:9010"),
-    )
-    .unwrap();
-    set(&mut db, OPTION_ENDPOINT, "http://explicit:9010");
-    assert_eq!(db.endpoint.as_deref(), Some("http://explicit:9010"));
-}
-
-#[test]
-fn a_uri_set_after_an_explicit_option_overwrites_only_what_it_carries() {
-    let mut db = new_database();
-    set(&mut db, OPTION_ENDPOINT, "http://explicit:9010");
-    set(&mut db, OPTION_EMULATOR, "true");
-    set_uri(
-        &mut db,
-        &format!("spanner:///{DB_PATH}?spanner.endpoint=http://from-uri:9010"),
-    )
-    .unwrap();
-    assert_eq!(db.endpoint.as_deref(), Some("http://from-uri:9010"));
-    assert!(db.emulator);
-    set_uri(&mut db, "spanner:///projects/p2/instances/i2/databases/d2").unwrap();
-    assert_eq!(
-        db.database.as_deref(),
-        Some("projects/p2/instances/i2/databases/d2")
-    );
-    assert_eq!(db.endpoint.as_deref(), Some("http://from-uri:9010"));
-    assert!(db.emulator);
-    assert_eq!(
-        get(&db, ADBC_OPTION_URI).unwrap(),
-        "spanner:///projects/p2/instances/i2/databases/d2"
-    );
-}
-
-#[test]
-fn an_unknown_query_parameter_is_rejected_by_name() {
-    let mut db = new_database();
-    let error = set_uri(
-        &mut db,
-        &format!("spanner:///{DB_PATH}?spanner.databoost=1"),
-    )
-    .unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("spanner.databoost"));
-    // The URI path is the only way to name the database.
-    let error = set_uri(&mut db, &format!("spanner:///{DB_PATH}?uri=x")).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("uri"));
-}
-
-#[test]
-fn secret_bearing_query_parameters_are_rejected() {
-    for (key, value) in [
+fn a_uri_sets_the_database_and_options() {
+    let domain_scoped = "projects/example.com:p/instances/i/databases/d";
+    for (uri, path, carried) in [
+        ("spanner:///PATH", PATH, &[][..]),
+        ("Spanner:///PATH", PATH, &[]),
         (
-            OPTION_KEYFILE_JSON,
-            "%7B%22type%22%3A%22service_account%22%7D",
+            "spanner:///projects/example.com%3Ap/instances/i/databases/d",
+            domain_scoped,
+            &[],
         ),
-        (OPTION_ACCESS_TOKEN, "ya29.uri-token"),
-    ] {
-        let mut db = new_database();
-        let error = set_uri(&mut db, &format!("spanner:///{DB_PATH}?{key}={value}")).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "key: {key}");
-        assert!(error.message.contains(key), "{}", error.message);
-        assert!(error.message.contains("secret"), "{}", error.message);
-        assert_eq!(db.keyfile_json, None, "key: {key}");
-        assert_eq!(db.access_token, None, "key: {key}");
-    }
-}
-
-#[test]
-fn a_rejected_uri_leaves_the_configuration_untouched() {
-    let mut db = new_database();
-    let error = set_uri(&mut db, "bogus").unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert_eq!(
-        get(&db, ADBC_OPTION_URI).unwrap_err().status,
-        Status::NotFound
-    );
-    let good = format!("spanner:///{DB_PATH}");
-    set_uri(&mut db, &good).unwrap();
-    set(&mut db, OPTION_ENDPOINT, "http://kept:9010");
-    for bad in [
-        "spanner:///projects/p2/instances/i2/databases/d2?bogus.key=1".to_string(),
-        "spanner:///projects/p2/instances/i2/databases/d2?spanner.emulator=maybe".to_string(),
-        "spanner://host:9010/projects/p2/instances/i2/databases/d2?spanner.auth.keyfile=%G1"
-            .to_string(),
-        format!(
-            "spanner://host:9010/projects/p2/instances/i2/databases/d2?{OPTION_ACCESS_TOKEN}=ya29.x"
+        (
+            "spanner://emulator:9010/PATH",
+            PATH,
+            &[(OPTION_ENDPOINT, "emulator:9010")],
+        ),
+        (
+            "spanner://emulator:9010/PATH?spanner.endpoint=http%3A%2F%2Fother:1",
+            PATH,
+            &[(OPTION_ENDPOINT, "http://other:1")],
+        ),
+        (
+            "spanner:///PATH?&spanner%2Eemulator=true&spanner.auth.quota_project=billing&",
+            PATH,
+            &[(OPTION_EMULATOR, "true"), (OPTION_QUOTA_PROJECT, "billing")],
+        ),
+        // A plus is a space only in form encoding, which URIs don't use.
+        (
+            "spanner:///PATH?spanner.auth.keyfile=/a+b%20c",
+            PATH,
+            &[(OPTION_KEYFILE, "/a+b c")],
         ),
     ] {
-        let error = set_uri(&mut db, &bad).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "uri: {bad}");
-        assert_eq!(db.database.as_deref(), Some(DB_PATH), "uri: {bad}");
-        assert_eq!(
-            db.endpoint.as_deref(),
-            Some("http://kept:9010"),
-            "uri: {bad}"
-        );
-        assert!(!db.emulator, "uri: {bad}");
-        assert_eq!(get(&db, ADBC_OPTION_URI).unwrap(), good);
+        let uri = uri.replace("PATH", PATH);
+        let db = database(&[(ADBC_OPTION_URI, &uri)]);
+        assert_eq!(db.database.as_deref(), Some(path));
+        assert_eq!(options(&db), options(&database(carried)), "{uri}");
+        assert_eq!(get(&db, ADBC_OPTION_URI).unwrap(), uri);
     }
 }
 
 #[test]
-fn malformed_percent_encoding_is_rejected() {
-    for bad in ["%G1", "%1", "%", "a%+5b"] {
-        let error = percent_decode(bad).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "input: {bad}");
-        assert!(error.message.contains("percent-encoding"), "input: {bad}");
-    }
-    // RFC 3986, not form encoding: `+` stays a literal plus.
-    assert_eq!(percent_decode("a+b%20c%3D1").unwrap(), "a+b c=1");
-    let error = percent_decode("%FF%FE").unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("UTF-8"));
+fn a_uri_changes_only_what_it_carries() {
+    let uri = format!("spanner:///{PATH}?spanner.emulator=false");
+    let db = database(&[
+        (OPTION_ENDPOINT, "http://kept:9010"),
+        (OPTION_EMULATOR, "true"),
+        (ADBC_OPTION_URI, &uri),
+    ]);
+    assert_eq!(get(&db, OPTION_ENDPOINT).unwrap(), "http://kept:9010");
+    assert_eq!(get(&db, OPTION_EMULATOR).unwrap(), "false");
 }
 
+/// The error of a refused URI quotes no credential that it carries.
 #[test]
-fn a_uri_with_a_bad_database_path_is_rejected() {
-    let mut db = new_database();
-    for bad in [
-        "spanner:///",
-        "spanner:///projects/p",
-        "spanner:///projects//instances/i/databases/d",
-        "spanner:///databases/d/instances/i/projects/p",
-        "spanner:///projects/p/instances/i/databases/d/",
-        "spanner:///projects/p%2Fx/instances/i/databases/d",
-        "spanner:///projects/p/instances/i/databases/%2F",
-        "spanner:///projects/p/instances/i/databases/d\n",
-        "spanner:///projects/p/instances/i/databases/d%0A",
+fn a_refused_uri_says_why_and_changes_nothing() {
+    let path = "database path must be projects/<project>/instances/";
+    let encoding = "malformed percent-encoding";
+    let mut db = database(&[(OPTION_ENDPOINT, "http://kept:9010")]);
+    let before = format!("{db:?}");
+    for (uri, reason) in [
+        // What users paste from other tools gets the accepted form back.
+        ("PATH?spanner.auth.access_token=SECRET", URI_FORM),
+        ("spanner:PATH", URI_FORM),
+        ("spanner:/PATH?spanner.auth.access_token=SECRET", URI_FORM),
+        ("cloudspanner:///PATH", URI_FORM),
+        ("jdbc:cloudspanner:/PATH;autoConfigEmulator=true", URI_FORM),
+        ("spanner+spanner:///PATH", URI_FORM),
+        ("postgres://user:SECRET@localhost/d", URI_FORM),
+        ("spanner://PATH", "use `spanner:///projects/...`"),
+        ("spanner:///", path),
+        ("spanner:///SECRET", path),
+        ("spanner:///projects/p", path),
+        ("spanner:///projects//instances/i/databases/d", path),
+        ("spanner:///databases/d/instances/i/projects/p", path),
+        ("spanner:///PATH/", path),
+        ("spanner:///PATH%2F", path),
+        ("spanner:///PATH\n", path),
+        ("spanner:///PATH%0A", path),
+        ("spanner:///PATH%", encoding),
+        ("spanner:///PATH#SECRET", "must not carry a #fragment"),
+        ("spanner://user:SECRET@localhost:9010/PATH", "userinfo"),
+        (
+            "spanner:///PATH?spanner.auth.access_token=SECRET",
+            r#""spanner.auth.access_token" contains a secret"#,
+        ),
+        (
+            "spanner:///PATH?spanner.auth.keyfile_json=SECRET",
+            r#""spanner.auth.keyfile_json" contains a secret"#,
+        ),
+        (
+            "spanner:///PATH?spanner.databoost=true",
+            r#"unknown connection URI query parameter "spanner.databoost"; supported parameters: "#,
+        ),
+        ("spanner:///PATH?uri=x", r#"query parameter "uri""#),
+        (
+            "spanner:///PATH?spanner.auth.access_token%=SECRET",
+            encoding,
+        ),
+        ("spanner:///PATH?spanner.auth.keyfile=SECRET%", encoding),
+        ("spanner:///PATH?spanner.auth.keyfile=SECRET%1", encoding),
+        ("spanner:///PATH?spanner.auth.keyfile=SECRET%G1", encoding),
+        ("spanner:///PATH?spanner.auth.keyfile=SECRET%+5", encoding),
+        (
+            "spanner:///PATH?spanner.auth.keyfile=SECRET%FF",
+            "percent-decodes to invalid UTF-8",
+        ),
+        (
+            "spanner://other:1/PATH?spanner.auth.keyfile=/key.json&spanner.emulator=maybe",
+            r#"option spanner.emulator expects the string "true" or "false", got "maybe""#,
+        ),
     ] {
-        let error = set_uri(&mut db, bad).unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "uri: {bad}");
-        assert!(error.message.contains("database path"), "uri: {bad}");
+        let uri = uri.replace("PATH", PATH);
+        let error = set(&mut db, ADBC_OPTION_URI, uri.as_str()).unwrap_err();
+        assert_eq!(error.status, Status::InvalidArguments, "{uri}");
+        let message = error.message;
+        assert!(message.contains(reason), "{uri}: {message}");
+        assert!(!message.contains("SECRET"), "{message}");
+        assert_eq!(format!("{db:?}"), before, "{uri}");
     }
-    // Two slashes make `projects` the host authority.
-    let error = set_uri(&mut db, &format!("spanner://{DB_PATH}")).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("host authority"));
-    assert!(error.message.contains("spanner:///projects/"));
-}
-
-#[test]
-fn database_path_segments_are_percent_decoded() {
-    let mut db = new_database();
-    let uri = "spanner:///projects/example.com%3Amy-project/instances/i/databases/d";
-    set_uri(&mut db, uri).unwrap();
-    assert_eq!(
-        db.database.as_deref(),
-        Some("projects/example.com:my-project/instances/i/databases/d")
-    );
-    assert_eq!(db.uri.as_deref(), Some(uri));
-}
-
-#[test]
-fn a_uri_fragment_is_rejected() {
-    let mut db = new_database();
-    let error = set_uri(&mut db, &format!("spanner:///{DB_PATH}#frag")).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("#fragment"));
-}
-
-#[test]
-fn a_uri_survives_a_set_get_set_replay() {
-    // Dumping options and replaying them must reproduce the same state.
-    let uri = format!(
-        "spanner://authority:9010/{DB_PATH}\
-         ?spanner.endpoint=http%3A%2F%2Flocalhost%3A9010\
-         &spanner.emulator=true\
-         &spanner.auth.keyfile=/path/key.json"
-    );
-    let mut db = new_database();
-    set_uri(&mut db, &uri).unwrap();
-    let dumped = get(&db, ADBC_OPTION_URI).unwrap();
-    assert_eq!(dumped, uri);
-    assert_eq!(get(&db, OPTION_ENDPOINT).unwrap(), "http://localhost:9010");
-    assert_eq!(get(&db, OPTION_EMULATOR).unwrap(), "true");
-
-    let mut replayed = new_database();
-    set_uri(&mut replayed, &dumped).unwrap();
-    assert_eq!(get(&replayed, ADBC_OPTION_URI).unwrap(), uri);
-    assert_eq!(replayed.database, db.database);
-    assert_eq!(replayed.endpoint, db.endpoint);
-    assert_eq!(replayed.emulator, db.emulator);
-    assert_eq!(replayed.keyfile, db.keyfile);
-}
-
-#[test]
-fn uri_query_keys_are_percent_decoded_and_empty_segments_tolerated() {
-    let mut db = new_database();
-    set_uri(
-        &mut db,
-        &format!("spanner:///{DB_PATH}?&spanner%2Eemulator=true&"),
-    )
-    .unwrap();
-    assert!(db.emulator);
 }

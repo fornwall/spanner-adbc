@@ -43,7 +43,8 @@ const FAILING_POLLS_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug)]
 pub(crate) struct DatabaseAdmin {
     config: ClientConfig,
-    /// [`POLL_TIMEOUT`], shorter in tests.
+    /// [`FIRST_POLL_INTERVAL`] and [`POLL_TIMEOUT`], shorter in tests.
+    first_poll_interval: Duration,
     poll_timeout: Duration,
 }
 
@@ -54,6 +55,7 @@ impl DatabaseAdmin {
         config.cred = Some(credentials);
         Self {
             config,
+            first_poll_interval: FIRST_POLL_INTERVAL,
             poll_timeout: POLL_TIMEOUT,
         }
     }
@@ -112,7 +114,7 @@ impl DatabaseAdmin {
 
         let mut answered = Instant::now();
         let name = std::mem::take(&mut operation.name);
-        let mut interval = FIRST_POLL_INTERVAL;
+        let mut interval = self.first_poll_interval;
         while !operation.done {
             tokio::time::sleep(interval).await;
             interval = next_poll_interval(interval);

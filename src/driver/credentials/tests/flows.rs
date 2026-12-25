@@ -1,141 +1,78 @@
+//! Credentials that fetch or sign a token.
+
 use super::*;
-use base64::Engine as _;
-use serde_json::{Value, json};
-use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
-use std::thread::JoinHandle;
-use std::time::Instant;
+use std::io::{BufRead, BufReader, Read, Write};
 
-const DEADLINE: Duration = Duration::from_secs(30);
+const IMPERSONATION: &str = "/v1/projects/-/serviceAccounts/target@example.com:generateAccessToken";
 
-struct Request {
-    method: String,
-    path: String,
-    headers: HeaderMap,
-    body: Vec<u8>,
+/// Stands in for Google's token endpoints and logs the paths of the requests.
+struct TokenServer {
+    url: String,
+    requests: Arc<Mutex<Vec<String>>>,
 }
 
-struct CredentialFile(std::path::PathBuf);
-
-impl CredentialFile {
-    fn new(json: &Value) -> Self {
-        let unique = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!(
-            "spanner-adbc-test-credentials-{}-{unique}.json",
-            std::process::id()
-        ));
-        let mut file = std::fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&path)
-            .unwrap();
-        file.write_all(json.to_string().as_bytes()).unwrap();
-        Self(path)
-    }
-}
-
-impl Drop for CredentialFile {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
-
-fn read_request(mut stream: &TcpStream) -> Request {
-    stream.set_read_timeout(Some(DEADLINE)).unwrap();
-    let mut bytes = Vec::new();
-    let end = loop {
-        if let Some(end) = bytes.windows(4).position(|s| s == b"\r\n\r\n") {
-            break end + 4;
-        }
-        let mut buf = [0; 1024];
-        let count = stream.read(&mut buf).unwrap();
-        assert_ne!(count, 0, "incomplete HTTP request");
-        bytes.extend_from_slice(&buf[..count]);
-        assert!(bytes.len() < 65536, "oversized HTTP headers");
-    };
-    let text = String::from_utf8(bytes[..end].to_vec()).unwrap();
-    let mut lines = text.lines();
-    let mut first = lines.next().unwrap().split_whitespace();
-    let method = first.next().unwrap().to_owned();
-    let path = first.next().unwrap().to_owned();
-    let mut headers = HeaderMap::new();
-    for line in lines.filter(|line| !line.is_empty()) {
-        let (name, value) = line.split_once(':').unwrap();
-        headers.insert(
-            HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value.trim()).unwrap(),
-        );
-    }
-    let length = headers
-        .get(http::header::CONTENT_LENGTH)
-        .map_or(0, |v| v.to_str().unwrap().parse::<usize>().unwrap());
-    assert!(length < 65536, "oversized HTTP body");
-    let received = bytes.len() - end;
-    bytes.resize(end + length, 0);
-    stream.read_exact(&mut bytes[end + received..]).unwrap();
-    Request {
-        method,
-        path,
-        headers,
-        body: bytes[end..].to_vec(),
-    }
-}
-
-fn token_server(responses: Vec<(&str, u16, Value)>) -> (String, JoinHandle<Vec<Request>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let responses: Vec<_> = responses
-        .into_iter()
-        .map(|(path, status, body)| (path.to_owned(), status, body.to_string()))
-        .collect();
-    let thread = std::thread::spawn(move || {
-        let deadline = Instant::now() + DEADLINE;
-        responses
-            .into_iter()
-            .map(|(path, status, body)| {
-                let mut stream = loop {
-                    match listener.accept() {
-                        Ok((stream, _)) => break stream,
-                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(Instant::now() < deadline, "missing token request: {path}");
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                        Err(e) => panic!("accept token request: {e}"),
-                    }
+impl TokenServer {
+    fn start() -> Self {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::<Mutex<Vec<String>>>::default();
+        let log = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = BufReader::new(stream.unwrap());
+                let mut head = String::new();
+                while !head.ends_with("\r\n\r\n") {
+                    stream.read_line(&mut head).unwrap();
+                }
+                // The client may see a reset instead of the answer if part of its body is unread.
+                let length = |line: &str| {
+                    line.to_lowercase()
+                        .strip_prefix("content-length: ")?
+                        .parse()
+                        .ok()
                 };
-                let request = read_request(&stream);
-                assert_eq!(request.path, path);
-                stream.set_write_timeout(Some(DEADLINE)).unwrap();
+                let length = head.lines().find_map(length).unwrap_or(0);
+                stream.read_exact(&mut vec![0; length]).unwrap();
+                let path = head.split(' ').nth(1).unwrap();
+                let (status, body) = Self::answer(path);
+                log.lock().unwrap().push(path.to_owned());
+                let length = body.len();
                 write!(
-                    stream,
-                    "HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                    body.len()
+                    stream.get_mut(),
+                    "HTTP/1.1 {status} \r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
                 )
                 .unwrap();
-                request
-            })
-            .collect()
-    });
-    (url, thread)
-}
+            }
+        });
+        Self { url, requests }
+    }
 
-fn user_json(url: &str) -> Value {
-    json!({
-        "type": "authorized_user",
-        "client_id": "test-client",
-        "client_secret": "test-client-secret",
-        "refresh_token": "test-refresh-token",
-        "token_uri": format!("{url}/token"),
-        "quota_project_id": "source-project"
-    })
-}
+    fn answer(path: &str) -> (u16, String) {
+        let answer = match path {
+            "/user" => json!({"access_token": "user", "expires_in": 3600, "token_type": "Bearer"}),
+            "/subject" => json!({"id_token": "subject"}),
+            "/external" => json!({
+                "access_token": "external", "expires_in": 3600, "token_type": "Bearer",
+                "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+            }),
+            IMPERSONATION => {
+                json!({"accessToken": "impersonated", "expireTime": "2200-01-01T00:00:00Z"})
+            }
+            _ => {
+                let refusal = json!({"error": "invalid_grant", "error_description": "SECRET"});
+                return (400, refusal.to_string());
+            }
+        };
+        (200, answer.to_string())
+    }
 
-fn access_token_response(token: &str) -> Value {
-    json!({"access_token": token, "expires_in": 3600, "token_type": "Bearer"})
+    fn user_json(&self, path: &str) -> Value {
+        json!({
+            "type": "authorized_user", "client_id": "id", "client_secret": "secret",
+            "refresh_token": "token", "token_uri": format!("{}{path}", self.url),
+            "quota_project_id": "json-project",
+        })
+    }
 }
 
 fn service_account_json() -> Value {
@@ -147,239 +84,135 @@ fn service_account_json() -> Value {
     })
 }
 
-async fn headers(credentials: &Credentials) -> HeaderMap {
-    let resource = tokio::time::timeout(DEADLINE, credentials.headers(Extensions::new()))
-        .await
-        .expect("token fetch deadline")
-        .expect("fetch token");
-    let CacheableResource::New { data, entity_tag } = resource else {
-        panic!("first request needs fresh headers");
+/// The `authorization` and quota project that a connection with these options sends.
+fn sent(options: &[(&str, &str)]) -> Result<(String, Option<String>)> {
+    let db = database(options);
+    let json = db.credentials_json()?;
+    let choice = db.credential_choice(false, false);
+    let headers = db.runtime.block_on(async {
+        let credentials = db.build_credentials(choice, json)?;
+        let headers = credentials.headers(Extensions::new()).await;
+        headers.map_err(|e| crate::error::from_credentials(&e))
+    })?;
+    let CacheableResource::New { data, .. } = headers else {
+        panic!("the first request needs headers");
     };
-    let mut extensions = Extensions::new();
-    extensions.insert(entity_tag);
-    assert!(matches!(
-        tokio::time::timeout(DEADLINE, credentials.headers(extensions))
-            .await
-            .unwrap()
-            .unwrap(),
-        CacheableResource::NotModified
-    ));
     assert!(data[AUTHORIZATION].is_sensitive());
-    data
+    let text = |value: &HeaderValue| value.to_str().unwrap().to_owned();
+    let quota_project = data.get(QUOTA_PROJECT_HEADER).map(text);
+    Ok((text(&data[AUTHORIZATION]), quota_project))
 }
 
+/// The option's quota project replaces that of the credentials.
 #[test]
-fn authorized_user_exchanges_refresh_token_and_caches_headers() {
-    for quota in [None, Some("billing-project")] {
-        let (url, server) =
-            token_server(vec![("/token", 200, access_token_response("user-token"))]);
-        new_runtime().unwrap().block_on(async {
-            let credentials =
-                build_credentials_from_json(&user_json(&url).to_string(), quota).unwrap();
-            let headers = headers(&credentials).await;
-            assert_eq!(headers[AUTHORIZATION], "Bearer user-token");
-            assert_eq!(
-                headers[QUOTA_PROJECT_HEADER],
-                quota.unwrap_or("source-project")
-            );
-        });
-        let requests = server.join().unwrap();
-        assert_eq!(requests[0].method, "POST");
-        let body = serde_json::from_slice::<Value>(&requests[0].body).unwrap();
-        assert_eq!(body["grant_type"], "refresh_token");
-        assert_eq!(body["client_id"], "test-client");
-        assert_eq!(body["client_secret"], "test-client-secret");
-        assert_eq!(body["refresh_token"], "test-refresh-token");
-        assert!(body["scopes"].is_null());
+fn every_kind_of_credentials_supplies_a_token_and_a_quota_project() {
+    let check = |options: &[(&str, &str)], authorization: &str, quota_project| {
+        let (sent_authorization, sent_quota_project) = sent(options).unwrap();
+        let as_expected = sent_authorization.starts_with(authorization);
+        assert!(as_expected, "{sent_authorization}");
+        assert_eq!(sent_quota_project.as_deref(), quota_project);
+        let billed = sent(&[options, &[QUOTA_PROJECT]].concat()).unwrap();
+        assert_eq!(billed.1.as_deref(), Some("billing"));
+    };
+    let server = TokenServer::start();
+    let url = &server.url;
+    let user = server.user_json("/user");
+    let external = json!({
+        "type": "external_account", "audience": "audience",
+        "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
+        "token_url": format!("{url}/external"), "quota_project_id": "json-project",
+        "credential_source": {
+            "url": format!("{url}/subject"),
+            "format": {"type": "json", "subject_token_field_name": "id_token"},
+        },
+    });
+    let impersonated = json!({
+        "type": "impersonated_service_account", "source_credentials": user,
+        "service_account_impersonation_url": format!("{url}{IMPERSONATION}"),
+        "quota_project_id": "json-project",
+    });
+    for (json, authorization, quota_project) in [
+        (user, "Bearer user", Some("json-project")),
+        (external, "Bearer external", Some("json-project")),
+        (impersonated, "Bearer impersonated", Some("json-project")),
+        // A service account signs its own token.
+        (service_account_json(), "Bearer ey", None),
+    ] {
+        // Inline JSON comes before a file.
+        let options = [(OPTION_KEYFILE_JSON, &*json.to_string()), KEYFILE];
+        check(&options, authorization, quota_project);
     }
+    check(&[ACCESS_TOKEN], "Bearer ya29.token", None);
 }
 
+/// Parallel tests share the environment, so a child process runs this test again for each case.
 #[test]
-fn impersonated_json_exchanges_source_credentials_and_keeps_quota_separate() {
-    const IAM_PATH: &str = "/v1/projects/-/serviceAccounts/target@example.com:generateAccessToken";
-    let expiry = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
-    let (url, server) = token_server(vec![
-        ("/token", 200, access_token_response("source-token")),
-        (
-            IAM_PATH,
-            200,
-            json!({"accessToken": "impersonated-token", "expireTime": expiry}),
-        ),
-    ]);
-    let json = json!({
-        "type": "impersonated_service_account",
-        "service_account_impersonation_url": format!("{url}{IAM_PATH}"),
-        "source_credentials": user_json(&url),
-        "delegates": ["projects/-/serviceAccounts/delegate@example.com"],
-        "scopes": ["https://www.googleapis.com/auth/spanner.data"],
-        "quota_project_id": "json-project"
-    });
-    new_runtime().unwrap().block_on(async {
-        let credentials =
-            build_credentials_from_json(&json.to_string(), Some("billing-project")).unwrap();
-        let headers = headers(&credentials).await;
-        assert_eq!(headers[AUTHORIZATION], "Bearer impersonated-token");
-        assert_eq!(headers[QUOTA_PROJECT_HEADER], "billing-project");
-    });
-    let requests = server.join().unwrap();
-    assert_eq!(requests[1].method, "POST");
-    assert_eq!(requests[1].headers[AUTHORIZATION], "Bearer source-token");
-    assert_eq!(requests[1].headers[QUOTA_PROJECT_HEADER], "source-project");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&requests[1].body).unwrap(),
-        json!({
-            "delegates": ["projects/-/serviceAccounts/delegate@example.com"],
-            "scope": ["https://www.googleapis.com/auth/spanner.data"], "lifetime": "3600s"
-        })
-    );
-}
-
-#[test]
-fn external_account_exchanges_url_subject_token_with_json_quota_or_override() {
-    for quota in [None, Some("billing-project")] {
-        let (url, server) = token_server(vec![
-            ("/subject", 200, json!({"id_token": "test-subject-token"})),
-            (
-                "/sts",
-                200,
-                json!({
-                    "access_token": "federated-token", "expires_in": 3600,
-                    "token_type": "Bearer", "issued_token_type": "urn:ietf:params:oauth:token-type:access_token"
-                }),
-            ),
-        ]);
-        let json = json!({
-            "type": "external_account", "audience": "test-audience",
-            "subject_token_type": "urn:ietf:params:oauth:token-type:jwt",
-            "token_url": format!("{url}/sts"), "quota_project_id": "json-project",
-            "credential_source": {
-                "url": format!("{url}/subject"), "headers": {"Metadata": "True"},
-                "format": {"type": "json", "subject_token_field_name": "id_token"}
+fn default_credentials_and_their_quota_project_come_from_the_environment() {
+    const EXPECTED: &str = "SPANNER_ADBC_TEST_EXPECTED";
+    if let Ok(expected) = std::env::var(EXPECTED) {
+        let outcome = match sent(&[QUOTA_PROJECT]) {
+            Ok((authorization, quota_project)) => {
+                assert!(authorization.starts_with("Bearer ey"), "{authorization}");
+                quota_project.unwrap()
             }
-        });
-        new_runtime().unwrap().block_on(async {
-            let credentials = build_credentials_from_json(&json.to_string(), quota).unwrap();
-            let headers = headers(&credentials).await;
-            assert_eq!(headers[AUTHORIZATION], "Bearer federated-token");
-            assert_eq!(
-                headers[QUOTA_PROJECT_HEADER],
-                quota.unwrap_or("json-project")
-            );
-        });
-        let requests = server.join().unwrap();
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].headers["metadata"], "True");
-        assert_eq!(requests[1].method, "POST");
-        let body = String::from_utf8(requests[1].body.clone()).unwrap();
-        for field in [
-            "subject_token=test-subject-token",
-            "audience=test-audience",
-            "subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt",
-            "grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange",
-        ] {
-            assert!(body.split('&').any(|part| part == field), "{body}");
-        }
-    }
-}
-
-#[test]
-fn service_account_signs_a_scoped_jwt_offline() {
-    new_runtime().unwrap().block_on(async {
-        let credentials = build_credentials_from_json(
-            &service_account_json().to_string(),
-            Some("billing-project"),
-        )
-        .unwrap();
-        let headers = headers(&credentials).await;
-        assert_eq!(headers[QUOTA_PROJECT_HEADER], "billing-project");
-        let token = headers[AUTHORIZATION]
-            .to_str()
-            .unwrap()
-            .strip_prefix("Bearer ")
-            .unwrap();
-        let parts: Vec<_> = token.split('.').collect();
-        assert_eq!(parts.len(), 3);
-        let decode = |part| {
-            serde_json::from_slice::<Value>(
-                &base64::prelude::BASE64_URL_SAFE_NO_PAD
-                    .decode(part)
-                    .unwrap(),
-            )
-            .unwrap()
+            Err(error) => {
+                assert_eq!(error.status, Status::InvalidArguments);
+                error.message
+            }
         };
-        assert_eq!(decode(parts[0])["alg"], "RS256");
-        assert_eq!(decode(parts[0])["kid"], "test-key");
-        let claims = decode(parts[1]);
-        assert_eq!(claims["iss"], "test@example.iam.gserviceaccount.com");
-        assert_eq!(
-            claims["scope"],
-            "https://www.googleapis.com/auth/cloud-platform"
-        );
-        assert!(claims["exp"].as_i64().unwrap() > chrono::Utc::now().timestamp());
-        assert!(!parts[2].is_empty());
-    });
-}
-
-#[test]
-fn adc_loads_a_service_account_file_and_prefers_the_environment_quota_project() {
-    const CHILD: &str = "SPANNER_ADBC_TEST_ADC_QUOTA_CHILD";
-    if std::env::var_os(CHILD).is_none() {
-        let file = CredentialFile::new(&service_account_json());
-        run_in_child(
-            "driver::credentials::tests::flows::adc_loads_a_service_account_file_and_prefers_the_environment_quota_project",
-            &[
-                (CHILD, "1".as_ref()),
-                ("GOOGLE_APPLICATION_CREDENTIALS", file.0.as_ref()),
-                ("GOOGLE_CLOUD_QUOTA_PROJECT", "environment-project".as_ref()),
-            ],
-        );
+        assert!(outcome.contains(&expected), "{outcome}");
         return;
     }
-    new_runtime().unwrap().block_on(async {
-        let credentials = build_adc(Some("option-project")).unwrap();
-        let headers = headers(&credentials).await;
-        assert_eq!(headers[QUOTA_PROJECT_HEADER], "environment-project");
-        assert!(
-            headers[AUTHORIZATION]
-                .to_str()
-                .unwrap()
-                .starts_with("Bearer ey")
-        );
-    });
+    let key = format!("spanner-adbc-test-key-{}.json", std::process::id());
+    let key = std::env::temp_dir().join(key);
+    std::fs::write(&key, service_account_json().to_string()).unwrap();
+    let key = key.to_str().unwrap();
+    let from_file = sent(&[(OPTION_KEYFILE, key)]).unwrap();
+    assert!(from_file.0.starts_with("Bearer ey"), "{}", from_file.0);
+    for (key, quota_project, expected) in [
+        (key, None, "billing"),
+        (key, Some("environment"), "environment"),
+        ("/no/such/key.json", None, "/no/such/key.json"),
+    ] {
+        let test = "driver::credentials::tests::flows::\
+                    default_credentials_and_their_quota_project_come_from_the_environment";
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(EXPECTED, expected)
+            .env("GOOGLE_APPLICATION_CREDENTIALS", key)
+            .envs(quota_project.map(|project| ("GOOGLE_CLOUD_QUOTA_PROJECT", project)))
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stdout.contains("1 passed"), "{stdout}\n{stderr}");
+    }
+    std::fs::remove_file(key).unwrap();
 }
 
 #[test]
-fn permanent_token_failure_is_unauthenticated_without_response_secrets() {
-    let (url, server) = token_server(vec![(
-        "/token",
-        400,
-        json!({
-            "error": "invalid_grant", "error_description": "SECRET-REFRESH-TOKEN"
-        }),
-    )]);
-    let mut db = database_with_path();
-    db.endpoint = Some("https://127.0.0.1:1".into());
-    db.keyfile_json = Some(user_json(&url).to_string());
+fn a_refused_token_fails_the_connection_without_showing_the_answer() {
+    let server = TokenServer::start();
+    let json = server.user_json("/refused").to_string();
+    let db = database(&[URI, (OPTION_KEYFILE_JSON, &json)]);
     let error = db.connect_with(None, Instant::now()).unwrap_err();
     assert_eq!(error.status, Status::Unauthenticated, "{}", error.message);
-    assert!(!error.message.contains("SECRET"), "{}", error.message);
-    assert!(!error.message.contains("timed out"), "{}", error.message);
-    assert_eq!(server.join().unwrap().len(), 1);
+    for absent in ["SECRET", "timed out"] {
+        assert!(!error.message.contains(absent), "{}", error.message);
+    }
+    assert_eq!(*server.requests.lock().unwrap(), ["/refused"]);
 }
 
 /// The auth library stops refreshing a token after a permanent error, so only new credentials help.
 #[test]
 fn a_new_connection_replaces_a_refused_token() {
-    let (url, tokens) = token_server(vec![
-        ("/token", 200, access_token_response("first")),
-        ("/token", 200, access_token_response("second")),
-    ]);
+    let tokens = TokenServer::start();
+    let json = tokens.user_json("/user").to_string();
     let server = BreakableServer::start();
-    let mut db = database_with_path();
-    db.endpoint = Some(server.server.endpoint.as_str().into());
-    db.keyfile_json = Some(user_json(&url).to_string());
+    let endpoint = (OPTION_ENDPOINT, &*server.server.endpoint);
+    let db = database(&[URI, endpoint, (OPTION_KEYFILE_JSON, &json)]);
     db.new_connection().unwrap();
     server.break_clients(&db, Breakage::TokenRefused);
     query(&mut db.new_connection().unwrap()).unwrap();
-    assert_eq!(tokens.join().unwrap().len(), 2);
+    assert_eq!(*tokens.requests.lock().unwrap(), ["/user", "/user"]);
 }

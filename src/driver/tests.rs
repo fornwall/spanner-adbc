@@ -1,408 +1,243 @@
 use super::*;
-use crate::mock_server::{MockServer, Script, answer, emulator_database, serve, silent_after};
-use adbc_core::error::Status;
+use crate::mock_server::{
+    DATABASE_URI, MockServer, Script, answer, emulator_database, serve, silent_after,
+};
 use adbc_core::{Connection, Statement};
+use std::sync::LazyLock;
 
-const URI: &str = "spanner:///projects/p/instances/i/databases/d";
-
-pub(super) fn new_database() -> SpannerDatabase {
-    SpannerDatabase::new(new_runtime().unwrap())
+/// A database with `options`, set in order. The tests that don't connect share a runtime.
+pub(super) fn database(options: &[(&str, &str)]) -> SpannerDatabase {
+    static RUNTIME: LazyLock<SharedRuntime> = LazyLock::new(|| new_runtime().unwrap());
+    let mut database = SpannerDatabase::new(RUNTIME.clone());
+    for (option, value) in options {
+        set(&mut database, option, *value).unwrap();
+    }
+    database
 }
 
-pub(super) fn database_with_path() -> SpannerDatabase {
-    let mut db = new_database();
-    db.database = Some("projects/p/instances/i/databases/d".into());
-    db
+pub(super) fn set(
+    database: &mut SpannerDatabase,
+    option: &str,
+    value: impl Into<OptionValue>,
+) -> Result<()> {
+    database.set_option(option.into(), value.into())
 }
 
-pub(super) fn set(db: &mut SpannerDatabase, key: &str, value: &str) {
-    db.set_option(key.into(), value.into()).unwrap();
+pub(super) fn get(database: &SpannerDatabase, option: &str) -> Result<String> {
+    database.get_option_string(option.into())
 }
 
-pub(super) fn get(db: &SpannerDatabase, key: &str) -> Result<String> {
-    db.get_option_string(key.into())
+/// Templated profiles pass a blank value for what they don't configure.
+#[test]
+fn options_read_back_until_a_blank_value_unsets_them() {
+    // Each option with a value, its stored form and what resets it.
+    let table = [
+        (OPTION_ENDPOINT, "localhost:9010", "localhost:9010", " "),
+        (OPTION_EMULATOR, "true", "true", "false"),
+        (OPTION_INSTANCE_TYPE, "omni", "omni", "cloud"),
+        (OPTION_KEYFILE, "/key.json", "/key.json", ""),
+        (OPTION_IMPERSONATE_TARGET_PRINCIPAL, "a@b", "a@b", ""),
+        (OPTION_IMPERSONATE_DELEGATES, "a, b,,", "a,b", ""),
+        (OPTION_IMPERSONATE_SCOPES, " c ,d", "c,d", ""),
+        (OPTION_IMPERSONATE_LIFETIME, " 900 ", "900", " "),
+        (OPTION_QUOTA_PROJECT, "billing", "billing", ""),
+        (OPTION_RPC_TIMEOUT_CONNECT, " 2.50 ", "2.5", " "),
+    ];
+    assert_eq!(table.map(|(option, ..)| option), URI_QUERY_OPTIONS);
+    for (option, value, stored, reset) in table {
+        let default = get(&database(&[]), option).map_err(|e| e.status);
+        let expected = match reset.trim() {
+            "" => Err(Status::NotFound),
+            default => Ok(default.to_owned()),
+        };
+        assert_eq!(default, expected, "{option}");
+        let uri = format!("{DATABASE_URI}?{option}={value}");
+        for options in [(option, value), (ADBC_OPTION_URI, &uri)] {
+            let mut db = database(&[options]);
+            assert_eq!(get(&db, option).unwrap(), stored);
+            set(&mut db, option, reset).unwrap();
+            assert_eq!(get(&db, option).map_err(|e| e.status), default, "{option}");
+        }
+    }
 }
 
 #[test]
-fn omni_options_validate_before_connecting() {
-    let mut db = new_database();
-    let key = || OptionDatabase::Other(OPTION_INSTANCE_TYPE.into());
-    assert_eq!(db.get_option_string(key()).unwrap(), "cloud");
-    set(
-        &mut db,
-        ADBC_OPTION_URI,
-        "spanner:///projects/default/instances/default/databases/test?spanner.instance_type=omni",
-    );
-    assert_eq!(db.get_option_string(key()).unwrap(), "omni");
-    let error = db.connect(Instant::now()).unwrap_err();
-    assert_eq!(error.status, Status::InvalidState);
-    assert!(
-        error
-            .message
-            .contains("requires an explicit spanner.endpoint")
-    );
-    for invalid in ["", "Omni", "other"] {
-        assert_eq!(
-            db.set_option(key(), invalid.into()).unwrap_err().status,
-            Status::InvalidArguments
-        );
-        assert_eq!(db.get_option_string(key()).unwrap(), "omni");
+fn invalid_option_values_are_refused() {
+    let seconds = "expects a non-negative integer number of seconds";
+    let range = "must be between 1 and 43200 seconds";
+    let unused = "authenticates with Application Default Credentials unless spanner.auth.keyfile";
+    macro_rules! check {
+        ($($status:ident { $($option:expr, $value:expr => $reason:expr;)+ })+) => {$($({
+            let mut db = database(&[(OPTION_IMPERSONATE_LIFETIME, "900")]);
+            let error = set(&mut db, $option, $value).unwrap_err();
+            assert_eq!(error.status, Status::$status, "{}", error.message);
+            for needle in [$option, $reason] {
+                assert!(error.message.contains(needle), "{}", error.message);
+            }
+            assert_eq!(get(&db, OPTION_IMPERSONATE_LIFETIME).unwrap(), "900");
+        })+)+};
     }
-    set(&mut db, OPTION_ENDPOINT, "http://localhost:15000");
-    set(&mut db, OPTION_EMULATOR, "true");
-    assert!(
-        db.connect(Instant::now())
-            .unwrap_err()
-            .message
-            .contains("cannot be combined")
-    );
+    check! {
+        InvalidArguments {
+            ADBC_OPTION_URI, 42 => "expects a string, got the integer 42";
+            OPTION_EMULATOR, "yes" => r#"expects the string "true" or "false", got "yes""#;
+            OPTION_INSTANCE_TYPE, "Omni" => r#"expects "cloud" or "omni", got "Omni""#;
+            OPTION_INSTANCE_TYPE, "" => r#"expects "cloud" or "omni", got """#;
+            OPTION_IMPERSONATE_LIFETIME, "1.5" => seconds;
+            OPTION_IMPERSONATE_LIFETIME, -1 => seconds;
+            OPTION_IMPERSONATE_LIFETIME, 0 => range;
+            OPTION_IMPERSONATE_LIFETIME, "43201" => range;
+            OPTION_RPC_TIMEOUT_CONNECT, "-1" => "a finite, non-negative number of seconds";
+        }
+        NotImplemented {
+            ADBC_OPTION_USERNAME, "name" => unused;
+            ADBC_OPTION_PASSWORD, "secret" => unused;
+            "spanner.other", "value" => "unsupported Spanner database option";
+        }
+    }
+    let mut db = database(&[]);
+    for seconds in [1, 43200] {
+        set(&mut db, OPTION_IMPERSONATE_LIFETIME, seconds).unwrap();
+    }
 }
 
-/// Credentials show only whether they are set, and the client stack only whether it is built;
-/// tests/mock_spanner.rs covers a built stack.
 #[test]
-fn debug_redacts_credential_fields() {
-    let db = new_database();
-    let rendered = format!("{db:?}");
-    for absent in ["keyfile: None", "access_token: None", "connected: None"] {
-        assert!(rendered.contains(absent), "{rendered}");
+fn secrets_are_not_shown() {
+    let db = database(&[
+        (OPTION_KEYFILE, "/SECRET.json"),
+        (OPTION_KEYFILE_JSON, "SECRET"),
+        (OPTION_ACCESS_TOKEN, "SECRET"),
+        (OPTION_QUOTA_PROJECT, "billing"),
+    ]);
+    for option in URI_SECRET_OPTIONS {
+        let error = get(&db, option).unwrap_err();
+        assert_eq!(error.status, Status::NotFound);
+        assert!(error.message.contains("write-only"), "{}", error.message);
+        assert!(!error.message.contains("SECRET"), "{}", error.message);
     }
-
-    let mut db = database_with_path();
-    db.keyfile = Some("/etc/secret/key.json".into());
-    db.keyfile_json = Some(r#"{"private_key":"SUPER-SECRET-PRIVATE-KEY"}"#.into());
-    db.access_token = Some("ya29.LIVE-BEARER-TOKEN".into());
-    db.quota_project = Some("my-billing-project".into());
-    let rendered = format!("{db:?}");
-    for secret in [
-        "SUPER-SECRET-PRIVATE-KEY",
-        "ya29.LIVE-BEARER-TOKEN",
-        "/etc/secret/key.json",
-    ] {
-        assert!(!rendered.contains(secret), "{rendered}");
-    }
-    for field in ["keyfile", "keyfile_json", "access_token"] {
-        assert!(
-            rendered.contains(&format!(r#"{field}: Some("<redacted>")"#)),
-            "{rendered}"
-        );
-    }
-    // A project ID is not a secret.
-    for shown in [
-        "projects/p/instances/i/databases/d",
-        r#"quota_project: Some("my-billing-project")"#,
-    ] {
-        assert!(rendered.contains(shown), "{rendered}");
-    }
-
     // `connect_shared` holds this lock while it connects.
-    let connecting = db.connected.lock().unwrap();
-    let rendered = format!("{db:?}");
-    assert!(
-        rendered.contains(r#"connected: Some("<connecting>")"#),
-        "{rendered}"
-    );
-    drop(connecting);
-
-    // Driver managers share databases across threads.
-    fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<SpannerDatabase>();
+    let _connecting = db.connected.lock().unwrap();
+    let debug = format!("{db:?}");
+    assert!(!debug.contains("SECRET"), "{debug}");
+    for shown in [
+        r#"keyfile: Some("<redacted>")"#,
+        r#"keyfile_json: Some("<redacted>")"#,
+        r#"access_token: Some("<redacted>")"#,
+        r#"quota_project: Some("billing")"#,
+        r#"connected: Some("<connecting>")"#,
+    ] {
+        assert!(debug.contains(shown), "{debug}");
+    }
 }
 
+/// The client sends every request to `SPANNER_EMULATOR_HOST` when it is set, so schema changes
+/// must go there too.
 #[test]
-fn connecting_without_a_uri_names_the_accepted_form() {
-    let db = new_database();
-    let error = db.connect(Instant::now()).unwrap_err();
+fn the_emulator_host_replaces_the_endpoint() {
+    let cloud = (OPTION_ENDPOINT, "https://spanner.example.com");
+    let bare = (OPTION_ENDPOINT, " localhost:15000 ");
+    let emulator = (OPTION_EMULATOR, "true");
+    let omni = (OPTION_INSTANCE_TYPE, "omni");
+    let host = Some(" emulator:9010/ ");
+    let on_host = Ok((Some("http://emulator:9010"), true));
+    let blank = Err("SPANNER_EMULATOR_HOST is set but blank");
+    for (options, emulator_host, expected) in [
+        (&[][..], None, Ok((None, false))),
+        (&[cloud], None, Ok((Some(cloud.1), false))),
+        (&[bare], None, Ok((Some("http://localhost:15000"), false))),
+        (
+            &[bare, emulator],
+            None,
+            Ok((Some("http://localhost:15000"), true)),
+        ),
+        (&[], host, on_host),
+        (&[cloud], host, on_host),
+        (&[bare, omni], host, on_host),
+        (&[emulator], host, on_host),
+        (&[], Some(""), blank),
+        (&[], Some(" "), blank),
+        (&[], Some("/"), blank),
+        (&[emulator], None, Err("needs an endpoint")),
+        (&[omni], None, Err("requires an explicit spanner.endpoint")),
+        (&[bare, omni, emulator], None, Err("cannot be combined")),
+    ] {
+        let db = database(&[&[(ADBC_OPTION_URI, DATABASE_URI)], options].concat());
+        match db.resolve_target(emulator_host) {
+            Ok(target) => {
+                assert_eq!(Ok((target.endpoint.as_deref(), target.emulator)), expected);
+            }
+            Err(error) => {
+                assert_eq!(error.status, Status::InvalidState);
+                let reason = expected.expect_err(&error.message);
+                assert!(error.message.contains(reason), "{}", error.message);
+            }
+        }
+    }
+    let error = database(&[]).resolve_target(None).unwrap_err();
     assert_eq!(error.status, Status::InvalidState);
     assert!(error.message.contains(URI_FORM), "{}", error.message);
-}
-
-#[test]
-fn a_non_string_uri_is_rejected() {
-    let mut db = new_database();
-    let error = db
-        .set_option(OptionDatabase::Uri, OptionValue::Int(42))
-        .unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-}
-
-#[test]
-fn the_uri_option_can_be_spelled_as_an_other_key() {
-    let mut db = new_database();
-    let key = || OptionDatabase::Other("uri".into());
-    db.set_option(key(), URI.into()).unwrap();
-    assert_eq!(db.get_option_string(key()).unwrap(), URI);
-}
-
-#[test]
-fn keyfile_path_round_trips_but_inline_json_is_write_only() {
-    let mut db = new_database();
-    set(&mut db, OPTION_KEYFILE, "/path/to/key.json");
-    let secret_json = r#"{"type":"service_account","private_key":"SUPER-SECRET-PRIVATE-KEY"}"#;
-    db.set_option(
-        OptionDatabase::Other(OPTION_KEYFILE_JSON.into()),
-        OptionValue::String(secret_json.into()),
-    )
-    .unwrap();
-    assert_eq!(get(&db, OPTION_KEYFILE).unwrap(), "/path/to/key.json");
-    let error = get(&db, OPTION_KEYFILE_JSON).unwrap_err();
-    assert_eq!(error.status, Status::NotFound);
-    assert!(error.message.contains("write-only"), "{}", error.message);
-    assert!(
-        !error.message.contains("SUPER-SECRET-PRIVATE-KEY"),
-        "keyfile_json leaked through get_option: {}",
-        error.message
-    );
-    // Only reading it back is refused.
-    assert_eq!(db.keyfile_json.as_deref(), Some(secret_json));
-}
-
-#[test]
-fn unknown_database_option_is_not_implemented() {
-    // ADBC distinguishes unknown options (NotImplemented) from invalid values.
-    let mut db = new_database();
-    let error = db
-        .set_option(
-            OptionDatabase::Other("this_option_does_not_exist".into()),
-            OptionValue::String("x".into()),
-        )
-        .unwrap_err();
-    assert_eq!(error.status, Status::NotImplemented);
-
-    for key in [OptionDatabase::Username, OptionDatabase::Password] {
-        let name = key.as_ref().to_owned();
-        let error = db.set_option(key, "secret".into()).unwrap_err();
-        assert_eq!(error.status, Status::NotImplemented, "{name}");
-        for needle in [&name, "Application Default Credentials", OPTION_KEYFILE] {
-            assert!(error.message.contains(needle), "{}", error.message);
-        }
-        assert!(!error.message.contains("secret"), "{}", error.message);
-    }
 }
 
 /// Databases run on their driver's runtime. `src/ffi/database/tests.rs` checks that the C ABI
 /// uses one driver per process.
 #[test]
-fn every_database_a_driver_creates_shares_the_drivers_runtime() {
+fn the_databases_of_a_driver_share_its_runtime_until_a_fork() {
     let mut driver = SpannerDriver::try_new().unwrap();
-    let first = driver.new_database().unwrap();
-    let second = driver
-        .new_database_with_opts([(OptionDatabase::Uri, URI.into())])
-        .unwrap();
-
-    assert!(
-        Arc::ptr_eq(&first.runtime, &second.runtime),
-        "two databases from one driver must share its runtime"
-    );
-    assert!(Arc::ptr_eq(&driver.runtime, &first.runtime));
-
-    // Separate drivers have separate runtimes, so the checks above are meaningful.
-    let other = SpannerDriver::try_new().unwrap();
-    assert!(!Arc::ptr_eq(&driver.runtime, &other.runtime));
-
-    // After a fork, the child's new databases need a new runtime.
+    let databases = [(); 2].map(|()| driver.new_database().unwrap());
+    for database in databases {
+        assert!(Arc::ptr_eq(&driver.runtime, &database.runtime));
+    }
     driver.runtime = crate::runtime::tests::forked_runtime();
     let child = driver.new_database().unwrap();
     assert!(!child.runtime.forked());
     assert!(Arc::ptr_eq(&driver.runtime, &child.runtime));
 }
 
-#[test]
-fn ensure_scheme_adds_http_only_without_a_scheme() {
-    assert_eq!(ensure_scheme(" localhost:9010 "), "http://localhost:9010");
-    assert_eq!(ensure_scheme("http://host:1"), "http://host:1");
-    assert_eq!(ensure_scheme("[::1]:9010"), "http://[::1]:9010");
-    assert_eq!(ensure_scheme("HTTPS://host:1"), "HTTPS://host:1");
-    assert_eq!(ensure_scheme(""), "");
-}
-
-/// Dialing `""` would fail with `Internal`.
-#[test]
-fn a_blank_endpoint_unsets_it() {
-    let mut db = new_database();
-    set(&mut db, ADBC_OPTION_URI, URI);
-    let key = || OptionDatabase::Other(OPTION_ENDPOINT.into());
-    db.set_option(key(), "http://127.0.0.1:1".into()).unwrap();
-    for blank in ["", "  "] {
-        db.set_option(key(), blank.into()).unwrap();
-        assert_eq!(
-            db.get_option_string(key()).unwrap_err().status,
-            Status::NotFound
-        );
-        let target = db.resolve_target(Some("localhost:9010")).unwrap();
-        assert_eq!(target.endpoint.as_deref(), Some("http://localhost:9010"));
-        assert!(target.emulator);
-        assert_eq!(db.resolve_target(None).unwrap().endpoint, None);
-    }
-}
-
-/// The client refuses a blank variable, so report it before fetching credentials.
-#[test]
-fn a_blank_emulator_host_is_rejected() {
-    let mut db = new_database();
-    set(&mut db, ADBC_OPTION_URI, URI);
-    for blank in ["", "  ", "/"] {
-        let error = db.resolve_target(Some(blank)).unwrap_err();
-        assert_eq!(error.status, Status::InvalidState);
-        assert!(
-            error
-                .message
-                .contains("SPANNER_EMULATOR_HOST is set but blank"),
-            "{}",
-            error.message
-        );
-    }
-}
-
-#[test]
-fn emulator_mode_without_an_endpoint_is_rejected() {
-    let mut db = new_database();
-    set(
-        &mut db,
-        ADBC_OPTION_URI,
-        "spanner:///projects/p/instances/i/databases/d?spanner.emulator=true",
-    );
-    let error = db.resolve_target(None).unwrap_err();
-    assert_eq!(error.status, Status::InvalidState);
-    assert!(
-        error.message.contains("needs an endpoint"),
-        "{}",
-        error.message
-    );
-
-    let target = db.resolve_target(Some("localhost:9010")).unwrap();
-    assert_eq!(target.endpoint.as_deref(), Some("http://localhost:9010"));
-    set(&mut db, OPTION_ENDPOINT, "localhost:9010");
-    assert!(db.resolve_target(None).unwrap().emulator);
-}
-
-/// `0` disables the deadline, so a connect that fails by itself still reports its own error.
-#[test]
-fn a_disabled_connect_timeout_still_reports_credential_errors() {
-    let mut db = database_with_path();
-    db.connect_timeout_secs = Some(0.0);
-    db.keyfile_json = Some("not json".into());
-    let error = db.connect_with(None, Instant::now()).unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments, "{}", error.message);
-    assert!(
-        error.message.contains("invalid credential JSON"),
-        "{}",
-        error.message
-    );
-}
-
-fn connect_timeout_key() -> OptionDatabase {
-    OptionDatabase::Other(OPTION_RPC_TIMEOUT_CONNECT.into())
-}
-
-#[test]
-fn connect_timeout_option_round_trips() {
-    let mut db = new_database();
-    let not_found = |db: &SpannerDatabase| {
-        db.get_option_string(connect_timeout_key())
-            .unwrap_err()
-            .status
-    };
-    assert_eq!(not_found(&db), Status::NotFound);
-    assert_eq!(db.connect_timeout(), Some(DEFAULT_CONNECT_TIMEOUT));
-
-    db.set_option(connect_timeout_key(), " 2.5 ".into())
-        .unwrap();
-    assert_eq!(db.get_option_string(connect_timeout_key()).unwrap(), "2.5");
-    assert_eq!(db.get_option_double(connect_timeout_key()).unwrap(), 2.5);
-    assert_eq!(db.connect_timeout(), Some(Duration::from_millis(2500)));
-
-    db.set_option(connect_timeout_key(), OptionValue::Int(0))
-        .unwrap();
-    assert_eq!(db.get_option_string(connect_timeout_key()).unwrap(), "0");
-    assert_eq!(db.connect_timeout(), None, "0 disables the deadline");
-
-    db.set_option(connect_timeout_key(), OptionValue::Double(7.0))
-        .unwrap();
-    assert_eq!(db.get_option_int(connect_timeout_key()).unwrap(), 7);
-    for invalid in ["-1", "abc", "inf", "NaN", "1e300"] {
-        let error = db
-            .set_option(connect_timeout_key(), invalid.into())
-            .unwrap_err();
-        assert_eq!(error.status, Status::InvalidArguments, "{invalid}");
-    }
-    assert_eq!(
-        db.get_option_string(connect_timeout_key()).unwrap(),
-        "7",
-        "a rejected value keeps the previous one"
-    );
-
-    db.set_option(connect_timeout_key(), "".into()).unwrap();
-    assert_eq!(not_found(&db), Status::NotFound);
-    assert_eq!(db.connect_timeout(), Some(DEFAULT_CONNECT_TIMEOUT));
-}
-
 /// The client retries a refused connection without limit, and a listener that accepts but never
-/// answers stalls the session RPC. The connect timeout ends both.
+/// answers stalls the session RPC. The connect timeout ends both and names the target.
 #[test]
 fn connecting_to_a_closed_port_or_a_silent_listener_times_out() {
     crate::mock_server::assert_no_emulator_host();
     // Nothing listens on port 1. A port that was just closed could go to another test's server.
-    let closed = std::net::SocketAddr::from(([127, 0, 0, 1], 1));
-    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    for address in [closed, silent.local_addr().unwrap()] {
-        let mut db = new_database();
-        set(
-            &mut db,
-            ADBC_OPTION_URI,
-            &format!(
-                "spanner://{address}/projects/p/instances/i/databases/d?spanner.emulator=true"
-            ),
-        );
-        db.connect_timeout_secs = Some(0.25);
+    const CLOSED: &str = "127.0.0.1:1";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let silent = &listener.local_addr().unwrap().to_string();
+    let overridden = "(from SPANNER_EMULATOR_HOST, which overrides spanner.endpoint) ";
+    for (endpoint, emulator_host, address, source) in [
+        (silent.as_str(), None, silent.as_str(), ""),
+        (CLOSED, None, CLOSED, ""),
+        ("", Some(CLOSED), CLOSED, "(from SPANNER_EMULATOR_HOST) "),
+        ("localhost:9010", Some(CLOSED), CLOSED, overridden),
+    ] {
+        let db = database(&[
+            (ADBC_OPTION_URI, DATABASE_URI),
+            (OPTION_ENDPOINT, endpoint),
+            (OPTION_RPC_TIMEOUT_CONNECT, "60.25"),
+        ]);
+        // Checking old clients may have used most of the time.
+        let started = Instant::now() - Duration::from_secs(60);
         // On another thread, so that a connect without a deadline fails instead of hanging.
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let start = std::time::Instant::now();
-            let error = db.new_connection().unwrap_err();
-            let _ = sender.send((error, start.elapsed()));
+            let _ = sender.send(db.connect_with(emulator_host, started));
         });
-        let (error, elapsed) = receiver
-            .recv_timeout(Duration::from_secs(60))
-            .expect("connecting must end at the connect timeout");
+        let error = receiver
+            .recv_timeout(Duration::from_secs(40))
+            .expect("connecting must end at the connect timeout")
+            .unwrap_err();
         assert_eq!(error.status, Status::Timeout, "{}", error.message);
-        for needle in [
-            &format!("http://{address}"),
-            "projects/p/instances/i/databases/d",
-            OPTION_RPC_TIMEOUT_CONNECT,
-        ] {
-            assert!(error.message.contains(needle), "{}", error.message);
-        }
-        assert!(
-            !error.message.contains("SPANNER_EMULATOR_HOST"),
-            "the endpoint was explicit: {}",
-            error.message
+        let expected = format!(
+            "connecting to projects/p/instances/i/databases/d at http://{address} {source}timed \
+             out after 60.25s ({OPTION_RPC_TIMEOUT_CONNECT}); "
         );
-        assert!(elapsed >= Duration::from_millis(250), "{elapsed:?}");
+        assert!(error.message.starts_with(&expected), "{}", error.message);
+        assert!(started.elapsed() >= Duration::from_millis(60_250));
     }
-}
-
-/// The client sends every request to `SPANNER_EMULATOR_HOST` when it is set, so the admin client
-/// must resolve to the same host.
-#[test]
-fn the_emulator_host_replaces_a_configured_endpoint() {
-    let mut db = new_database();
-    set(&mut db, ADBC_OPTION_URI, URI);
-    set(&mut db, OPTION_ENDPOINT, "https://spanner.example.com");
-    let target = db.resolve_target(Some(" emulator:9010/ ")).unwrap();
-    assert_eq!(target.endpoint.as_deref(), Some("http://emulator:9010"));
-    assert!(target.endpoint_from_env);
-    assert!(target.emulator);
-    assert_eq!(
-        db.resolve_target(None).unwrap().endpoint.as_deref(),
-        Some("https://spanner.example.com")
-    );
-
-    set(&mut db, OPTION_ENDPOINT, "http://localhost:15000");
-    set(&mut db, OPTION_INSTANCE_TYPE, "omni");
-    let target = db.resolve_target(Some("emulator:9010")).unwrap();
-    assert_eq!(target.endpoint.as_deref(), Some("http://emulator:9010"));
-    assert!(target.emulator);
+    let default = Some(DEFAULT_CONNECT_TIMEOUT);
+    for (value, timeout) in [("", default), ("0", None)] {
+        let db = database(&[(OPTION_RPC_TIMEOUT_CONNECT, value)]);
+        assert_eq!(db.connect_timeout(), timeout);
+    }
 }
 
 /// How the first client stack a [`BreakableServer`] saw stops working. Later stacks work unless a
@@ -486,7 +321,7 @@ fn a_new_connection_replaces_clients_that_stopped_working() {
         let mut open = database.new_connection().unwrap();
         query(&mut open).unwrap();
         // The check may take half of this, and never finishes on a silent server.
-        database.connect_timeout_secs = Some(4.0);
+        database.connect_timeout_secs = Some(2.0);
         server.break_clients(&database, breakage);
         let mut fresh = database.new_connection().unwrap();
         query(&mut fresh).unwrap_or_else(|e| panic!("{breakage:?}: {e}"));
