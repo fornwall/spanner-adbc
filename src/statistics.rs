@@ -25,7 +25,7 @@ use crate::sql::{qualified_table, quote_ident};
 const INT64_BRANCH: i8 = 0;
 
 /// Bound concurrent aggregate scans to limit load on Spanner.
-const STATISTICS_SCAN_CONCURRENCY: usize = 8;
+pub(crate) const STATISTICS_SCAN_CONCURRENCY: usize = 8;
 
 /// One computed statistic for a table (or one of its columns).
 pub(crate) struct Statistic {

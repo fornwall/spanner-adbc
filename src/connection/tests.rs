@@ -412,8 +412,15 @@ mod statistics_deadline {
     use spanner_grpc_mock::google::spanner::v1;
 
     use super::table_schema_probe::{Requests, connect, serve};
+    use crate::statistics::STATISTICS_SCAN_CONCURRENCY;
 
-    const DELAY: Duration = Duration::from_millis(200);
+    /// How long the server takes to answer each query.
+    const DISCOVERY: Duration = Duration::from_millis(400);
+    const SCAN: Duration = Duration::from_millis(50);
+    /// Enough for four rounds of concurrent scans. Two are left at the deadline, so a stall of this
+    /// process can't hide it.
+    const TABLES: usize = 4 * STATISTICS_SCAN_CONCURRENCY;
+    const DEADLINE: Duration = Duration::from_millis(500);
 
     fn wire_type(code: v1::TypeCode) -> Option<v1::Type> {
         Some(v1::Type {
@@ -422,18 +429,20 @@ mod statistics_deadline {
         })
     }
 
-    /// One table `t` with no visible columns, so the only scan is `COUNT(*)`.
+    /// The tables have no visible columns, so each takes one scan, of `COUNT(*)`.
     fn delayed_response(request: &v1::ExecuteSqlRequest) -> v1::PartialResultSet {
-        use v1::TypeCode::{Int64, String};
-        let (fields, values): (Vec<(&str, v1::TypeCode)>, Vec<Option<&str>>) =
+        use v1::TypeCode;
+        let (fields, values): (Vec<(&str, TypeCode)>, Vec<Option<String>>) =
             if request.sql.contains("INFORMATION_SCHEMA") {
                 let names = ["TABLE_SCHEMA", "TABLE_NAME", "COLUMN_NAME", "SPANNER_TYPE"];
+                let rows = (0..TABLES)
+                    .flat_map(|i| [Some(String::new()), Some(format!("t{i}")), None, None]);
                 (
-                    names.map(|name| (name, String)).to_vec(),
-                    vec![Some(""), Some("t"), None, None],
+                    names.map(|name| (name, TypeCode::String)).to_vec(),
+                    rows.collect(),
                 )
             } else {
-                (vec![("n", Int64)], vec![Some("3")])
+                (vec![("n", TypeCode::Int64)], vec![Some("3".into())])
             };
         let inline_begin = matches!(
             request
@@ -464,7 +473,7 @@ mod statistics_deadline {
                 .into_iter()
                 .map(|value| prost_types::Value {
                     kind: Some(match value {
-                        Some(value) => prost_types::value::Kind::StringValue(value.into()),
+                        Some(value) => prost_types::value::Kind::StringValue(value),
                         None => prost_types::value::Kind::NullValue(0),
                     }),
                 })
@@ -474,8 +483,8 @@ mod statistics_deadline {
         }
     }
 
-    /// The query timeout is one deadline for the whole call. Discovery and the scan each fit in
-    /// it, but together they don't.
+    /// The query timeout is one deadline for the whole call. Discovery and the scans each fit in it,
+    /// but together they don't.
     #[test]
     fn one_query_deadline_covers_discovery_and_scans() {
         let requests = Requests::default();
@@ -485,10 +494,12 @@ mod statistics_deadline {
             .returning(move |request| {
                 let request = request.into_inner();
                 let response = delayed_response(&request);
+                let discovery = request.sql.contains("INFORMATION_SCHEMA");
+                let delay = if discovery { DISCOVERY } else { SCAN };
                 record.lock().unwrap().push(request);
                 let (tx, rx) = tokio::sync::mpsc::channel(1);
                 tokio::spawn(async move {
-                    tokio::time::sleep(DELAY).await;
+                    tokio::time::sleep(delay).await;
                     let _ = tx.send(Ok(response)).await;
                 });
                 Ok(tonic::Response::new(rx))
@@ -498,22 +509,19 @@ mod statistics_deadline {
 
         let statistics = connection.get_statistics(None, None, None, false);
         assert!(statistics.is_ok(), "no deadline: {:?}", statistics.err());
-        assert_eq!(
-            server.requests.lock().unwrap().len(),
-            2,
-            "discovery, one scan"
-        );
+        let sent = server.requests.lock().unwrap().len();
+        assert_eq!(sent, 1 + TABLES, "discovery and the scans");
 
         connection
             .set_option(
                 OptionConnection::Other(crate::OPTION_RPC_TIMEOUT_QUERY.into()),
-                OptionValue::Double(1.5 * DELAY.as_secs_f64()),
+                OptionValue::Double(DEADLINE.as_secs_f64()),
             )
             .unwrap();
         let error = connection
             .get_statistics(None, None, None, false)
             .err()
-            .expect("two sequential delays exceed one deadline");
+            .expect("the two phases exceed one deadline");
         assert_eq!(error.status, Status::Timeout, "{}", error.message);
     }
 }
