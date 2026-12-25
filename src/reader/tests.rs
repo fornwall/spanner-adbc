@@ -1,6 +1,7 @@
 use std::sync::Arc;
 
 use adbc_core::{Connection, Optionable, Statement};
+use arrow_array::cast::AsArray;
 use arrow_schema::Schema;
 use spanner_grpc_mock::MockSpanner;
 use spanner_grpc_mock::google::spanner::v1;
@@ -8,6 +9,32 @@ use tokio::sync::mpsc;
 
 use super::*;
 use crate::mock_server::MockServer;
+
+/// The start of a result with STRING columns called `names`.
+fn columns(names: &[&str]) -> v1::PartialResultSet {
+    let fields = names.iter().map(|name| v1::struct_type::Field {
+        name: name.to_string(),
+        r#type: Some(v1::Type {
+            code: v1::TypeCode::String as i32,
+            ..Default::default()
+        }),
+    });
+    v1::PartialResultSet {
+        metadata: Some(v1::ResultSetMetadata {
+            row_type: Some(v1::StructType {
+                fields: fields.collect(),
+            }),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
+
+fn string(value: String) -> prost_types::Value {
+    prost_types::Value {
+        kind: Some(prost_types::value::Kind::StringValue(value)),
+    }
+}
 
 /// A server that answers a query with `rows`, one STRING value each. The stream stays open for as
 /// long as the returned sender does.
@@ -17,29 +44,11 @@ fn serve_rows(
     MockServer,
     mpsc::Sender<tonic::Result<v1::PartialResultSet>>,
 ) {
-    let column = v1::struct_type::Field {
-        name: "c".to_string(),
-        r#type: Some(v1::Type {
-            code: v1::TypeCode::String as i32,
-            ..Default::default()
-        }),
-    };
-    let row_type = v1::StructType {
-        fields: vec![column],
-    };
-    let metadata = v1::PartialResultSet {
-        metadata: Some(v1::ResultSetMetadata {
-            row_type: Some(row_type),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
     let (tx, rx) = mpsc::channel(rows.len() + 1);
-    tx.try_send(Ok(metadata)).unwrap();
+    tx.try_send(Ok(columns(&["c"]))).unwrap();
     for row in rows {
-        let kind = Some(prost_types::value::Kind::StringValue(row));
         let message = v1::PartialResultSet {
-            values: vec![prost_types::Value { kind }],
+            values: vec![string(row)],
             // The client holds rows back until a resume token covers them.
             resume_token: b"token".to_vec(),
             ..Default::default()
@@ -50,6 +59,39 @@ fn serve_rows(
     mock.expect_execute_streaming_sql()
         .return_once(move |_| Ok(tonic::Response::new(rx)));
     (MockServer::serve(mock), tx)
+}
+
+/// The client starts a stream over that breaks before its first resume token. If the table changed
+/// in between, the new stream has other columns, and its rows must not end up under the old names.
+#[test]
+fn a_restarted_stream_brings_its_own_columns() {
+    let row = |names: &[&str]| v1::PartialResultSet {
+        values: names.iter().map(|name| string(name.repeat(2))).collect(),
+        ..columns(names)
+    };
+    let broken = tonic::Status::unavailable("connection lost");
+    let mut streams = [
+        vec![Ok(row(&["a", "b"])), Err(broken)],
+        vec![Ok(row(&["b", "a", "c"]))],
+    ]
+    .into_iter();
+    let mut mock = MockSpanner::new();
+    mock.expect_execute_streaming_sql().returning(move |_| {
+        let (tx, rx) = mpsc::channel(2);
+        for message in streams.next().unwrap() {
+            tx.try_send(message).unwrap();
+        }
+        Ok(tonic::Response::new(rx))
+    });
+    let server = MockServer::serve(mock);
+    let mut statement = server.connect().new_statement().unwrap();
+    statement.set_sql_query("SELECT * FROM T").unwrap();
+    let batch = statement.execute().unwrap().next().unwrap().unwrap();
+    assert_eq!(batch.num_columns(), 3);
+    for name in ["a", "b", "c"] {
+        let column = batch.column_by_name(name).unwrap().as_string::<i32>();
+        assert_eq!(column.value(0), name.repeat(2));
+    }
 }
 
 /// The prefetch task would otherwise wait for more rows for as long as the server lets it.
@@ -143,7 +185,7 @@ fn pulling_a_batch_yields_between_rows_that_are_ready() {
         // Lets all rows arrive; if some haven't, waiting for them looks like a yield.
         tokio::time::sleep(Duration::from_millis(200)).await;
         let mut rs = Some(rs);
-        let mut pull = std::pin::pin!(pull_batch(&mut rs, &schema, 3));
+        let mut pull = std::pin::pin!(pull_batch(&mut rs, None, &schema, 3));
         assert!(futures_util::poll!(&mut pull).is_pending());
         assert_eq!(pull.await.unwrap().unwrap().unwrap().num_rows(), 3);
     });

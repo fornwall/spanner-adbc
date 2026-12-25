@@ -9,7 +9,7 @@ use std::time::Duration;
 use adbc_core::error::{Result, Status};
 use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, SchemaRef};
-use google_cloud_spanner::result::ResultSet;
+use google_cloud_spanner::result::{ResultSet, Row};
 use google_cloud_spanner::statement::Statement as SpannerSql;
 use tokio::task::JoinHandle;
 
@@ -28,13 +28,15 @@ const CHUNK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 /// stopped, and waiting for rows that have already arrived doesn't suspend it.
 const YIELD_BYTES: usize = 1024 * 1024;
 
-/// Pull up to `max` rows into a batch, stopping early at the end of the result, which sets `rs` to
-/// `None`, or once [`CHUNK_BYTE_BUDGET`] is reached. `None` if no rows are left.
+/// Pull up to `max` rows into a batch, starting with `pulled`, which is already out of `rs`. Stop
+/// early at the end of the result, which sets `rs` to `None`, or once [`CHUNK_BYTE_BUDGET`] is
+/// reached. `None` if no rows are left.
 ///
 /// The outer error is a failed fetch and the inner one a value that can't be converted, which
 /// `execute` leaves for the reader to report.
 async fn pull_batch(
     rs: &mut Option<ResultSet>,
+    mut pulled: Option<Row>,
     schema: &SchemaRef,
     max: usize,
 ) -> Result<Option<Result<RecordBatch>>> {
@@ -49,7 +51,11 @@ async fn pull_batch(
             yields += 1;
             tokio::task::yield_now().await;
         }
-        let Some(row) = result_set.next().await else {
+        let row = match pulled.take() {
+            Some(row) => Some(Ok(row)),
+            None => result_set.next().await,
+        };
+        let Some(row) = row else {
             *rs = None;
             break;
         };
@@ -68,18 +74,21 @@ async fn pull_batch(
 pub(crate) async fn stream_query(
     runtime: SharedRuntime,
     cancel: CancelSignal,
-    rs: ResultSet,
+    mut rs: ResultSet,
     batch_size: usize,
     precision: TimestampPrecision,
     fetch_timeout: Option<Duration>,
     fallback_schema: Option<SchemaRef>,
 ) -> Result<SpannerBatchReader> {
+    // The columns are only settled once there is a row. Before that, a stream that breaks starts
+    // over with a new read, and a schema change may have altered them in the meantime.
+    let row = rs.next().await.transpose().map_err(from_spanner)?;
     let schema = match fallback_schema {
         Some(schema) if rs.metadata().column_names().is_empty() => schema,
         _ => build_schema(rs.metadata(), precision)?,
     };
-    let mut result_set = Some(rs);
-    let first = pull_batch(&mut result_set, &schema, batch_size).await?;
+    let mut result_set = row.is_some().then_some(rs);
+    let first = pull_batch(&mut result_set, row, &schema, batch_size).await?;
     let source = result_set.map(|rs| ResultSetChunks {
         result_set: Some(rs),
         bound: None,
@@ -217,7 +226,7 @@ pub(crate) async fn stream_bound_query(
     let rs = snapshot.execute_query(statement).await?;
     let schema = build_schema(rs.metadata(), precision)?;
     let mut result_set = Some(rs);
-    let first = pull_batch(&mut result_set, &schema, batch_size).await?;
+    let first = pull_batch(&mut result_set, None, &schema, batch_size).await?;
     let source = ResultSetChunks {
         result_set,
         bound: Some((snapshot, statements)),
@@ -252,7 +261,7 @@ impl ResultSetChunks {
     async fn pull(&mut self) -> Result<Option<RecordBatch>> {
         loop {
             if let Some(batch) =
-                pull_batch(&mut self.result_set, &self.schema, self.batch_size).await?
+                pull_batch(&mut self.result_set, None, &self.schema, self.batch_size).await?
             {
                 return batch.map(Some);
             }
