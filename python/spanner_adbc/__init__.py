@@ -31,7 +31,7 @@ ENTRYPOINT = "AdbcSpannerInit"
 
 def connect(
     uri: str | None = None,
-    db_kwargs: Mapping[str, str] | None = None,
+    db_kwargs: Mapping[str, str] | Mapping[DatabaseOptions, str] | None = None,
 ) -> adbc_driver_manager.AdbcDatabase:
     """Create a low-level ADBC database handle for Spanner.
 
@@ -51,8 +51,10 @@ def connect(
     )
 
 
-def _db_kwargs(uri: str | None, db_kwargs: Mapping[str, str] | None) -> dict[str, str]:
-    options = dict(db_kwargs or {})
+def _db_kwargs(
+    uri: str | None, db_kwargs: Mapping[str, str] | Mapping[DatabaseOptions, str] | None
+) -> dict[str, str]:
+    options: dict[str, str] = dict((db_kwargs or {}).items())
     if uri is not None:
         options[DatabaseOptions.URI] = uri
     return options

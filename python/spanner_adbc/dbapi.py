@@ -89,8 +89,8 @@ __all__ = [
 
 def connect(
     uri: str | None = None,
-    db_kwargs: Mapping[str, str] | None = None,
-    conn_kwargs: Mapping[str, str] | None = None,
+    db_kwargs: Mapping[str, str] | Mapping[DatabaseOptions, str] | None = None,
+    conn_kwargs: Mapping[str, str] | Mapping[ConnectionOptions, str] | None = None,
     *,
     autocommit: bool = False,
 ) -> Connection:
@@ -112,13 +112,16 @@ def connect(
         writes cannot share a manual transaction. DDL always applies immediately.
         Overrides ``ConnectionOptions.AUTOCOMMIT`` in *conn_kwargs*.
     """
-    conn_kwargs = dict(conn_kwargs or {})
     # The driver manager assumes a new connection starts in autocommit mode.
-    conn_kwargs.pop(ConnectionOptions.AUTOCOMMIT, None)
+    options = {
+        key: value
+        for key, value in (conn_kwargs or {}).items()
+        if key != ConnectionOptions.AUTOCOMMIT
+    }
     return adbc_driver_manager.dbapi.connect(
         driver=_driver_path(),
         entrypoint=ENTRYPOINT,
         db_kwargs=_db_kwargs(uri, db_kwargs),
-        conn_kwargs=conn_kwargs,
+        conn_kwargs=options,
         autocommit=autocommit,
     )
