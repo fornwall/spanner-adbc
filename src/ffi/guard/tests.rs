@@ -1,183 +1,138 @@
+use std::panic::panic_any;
+use std::sync::Arc;
+
 use super::*;
+use crate::ffi::test_support::{PanicOnDrop, null};
 
 #[test]
-fn catches_a_panic_as_an_internal_error() {
-    let error = catch(|| -> Result<()> { panic!("kaboom") }).unwrap_err();
-    assert_eq!(error.status, Status::Internal);
-    assert!(error.message.contains("kaboom"), "{}", error.message);
-}
-
-#[test]
-fn renders_both_panic_payload_shapes() {
-    assert_eq!(panic_message(&"borrowed"), "borrowed");
-    assert_eq!(panic_message(&"owned".to_string()), "owned");
-    assert_eq!(panic_message(&7_u8), "unknown panic payload");
-}
-
-#[test]
-fn sanitized_cstring_replaces_interior_nuls_instead_of_truncating() {
-    assert_eq!(
-        sanitized_cstring("before\0after").to_bytes(),
-        b"before?after"
-    );
-    assert_eq!(sanitized_cstring("clean").to_bytes(), b"clean");
-    assert_eq!(sanitized_cstring("").to_bytes(), b"");
-}
-
-#[test]
-fn passes_through_ordinary_results() {
-    assert_eq!(catch(|| Ok(7)).unwrap(), 7);
-    let error =
-        catch(|| -> Result<()> { Err(Error::with_message_and_status("nope", Status::NotFound)) })
-            .unwrap_err();
-    assert_eq!(error.status, Status::NotFound);
-}
-
-#[test]
-fn write_string_and_bytes_report_the_required_size_without_writing() {
-    let mut buffer = [0; 2];
-    let mut length = buffer.len();
-    unsafe { write_string("hello", buffer.as_mut_ptr(), &raw mut length) }.unwrap();
-    // Too small: only the required size is reported.
-    assert_eq!(length, 6);
-    assert_eq!(buffer, [0, 0]);
-
-    let mut buffer = [0; 6];
-    let mut length = buffer.len();
-    unsafe { write_string("hello", buffer.as_mut_ptr(), &raw mut length) }.unwrap();
-    assert_eq!(length, 6);
-    assert_eq!(
-        unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_str().unwrap(),
-        "hello"
-    );
-
-    let mut buffer = [0_u8; 1];
-    let mut length = buffer.len();
-    unsafe { write_bytes(b"abc", buffer.as_mut_ptr(), &raw mut length) }.unwrap();
-    assert_eq!(length, 3);
-    assert_eq!(buffer, [0]);
-}
-
-#[test]
-fn write_string_preserves_utf8_and_terminates_empty_values() {
-    let sentinel: c_char = 120;
-    for value in ["", "smörgås"] {
-        let mut buffer = [sentinel; 16];
-        let mut length = value.len() + 1;
-        unsafe { write_string(value, buffer.as_mut_ptr(), &raw mut length) }.unwrap();
-        assert_eq!(length, value.len() + 1);
-        assert_eq!(
-            unsafe { CStr::from_ptr(buffer.as_ptr()) }.to_bytes(),
-            value.as_bytes()
-        );
-        assert_eq!(buffer.get(length), Some(&sentinel));
+fn a_panic_becomes_an_internal_error() {
+    let payload = Arc::new(());
+    let clone = payload.clone();
+    let panics: [(Box<dyn FnOnce()>, _); 4] = [
+        (Box::new(|| panic!("a literal")), "a literal"),
+        (Box::new(|| panic_any("a string".to_owned())), "a string"),
+        (Box::new(|| panic_any(PanicOnDrop)), "unknown panic payload"),
+        (Box::new(|| panic_any(clone)), "unknown panic payload"),
+    ];
+    for (panic, message) in panics {
+        let error = catch(|| {
+            panic();
+            Ok(())
+        });
+        let error = error.unwrap_err();
+        assert_eq!(error.status, Status::Internal);
+        let expected = format!("Uncaught panic in the Spanner driver: {message}");
+        assert_eq!(error.message, expected);
     }
-
-    let mut buffer = [sentinel; 16];
-    let mut length = buffer.len();
-    let error =
-        unsafe { write_string("left\0right", buffer.as_mut_ptr(), &raw mut length) }.unwrap_err();
-    assert_eq!(error.status, Status::Internal);
-    assert!(error.message.contains("byte 4"), "{}", error.message);
-    assert_eq!(length, buffer.len());
-    assert_eq!(buffer, [sentinel; 16]);
+    assert_eq!(Arc::strong_count(&payload), 1, "leaked");
 }
 
-/// Per adbc.h, a reported length within the caller's means the value was written, so a null
-/// buffer claiming room must be refused.
+/// adbc.h: a length of at most the caller's means that the value was written.
 #[test]
-fn a_null_buffer_is_a_size_probe_only_when_it_says_it_holds_nothing() {
-    let mut length = 64;
-    let error =
-        unsafe { write_string("hello", std::ptr::null_mut(), &raw mut length) }.unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("64"), "{}", error.message);
-    assert_eq!(length, 64, "a rejected call reports no size");
+fn a_value_is_written_only_if_it_fits() {
+    const UNTOUCHED: u8 = 0xEE;
+    for value in ["", "hello", "smörgås"] {
+        let bytes = value.as_bytes();
+        for (terminator, required) in [(&[0][..], bytes.len() + 1), (&[], bytes.len())] {
+            for capacity in [required.saturating_sub(1), required, 16] {
+                let mut buffer = [UNTOUCHED; 16];
+                let mut length = capacity;
+                let (dst, len) = (buffer.as_mut_ptr(), &raw mut length);
+                let written = if terminator.is_empty() {
+                    unsafe { write_bytes(bytes, dst, len) }
+                } else {
+                    unsafe { write_string(value, dst.cast(), len) }
+                };
+                written.unwrap();
+                assert_eq!(length, required);
+                let mut expected = [UNTOUCHED; 16];
+                if required <= capacity {
+                    expected[..required].copy_from_slice(&[bytes, terminator].concat());
+                }
+                assert_eq!(buffer, expected, "{value:?} in {capacity} bytes");
+            }
+        }
+    }
+}
 
+#[test]
+fn a_null_buffer_only_asks_for_the_size() {
     let mut length = 0;
-    unsafe { write_string("hello", std::ptr::null_mut(), &raw mut length) }.unwrap();
+    unsafe { write_string("hello", null(), &raw mut length) }.unwrap();
     assert_eq!(length, 6);
-
     let mut length = 0;
-    unsafe { write_bytes(b"abc", std::ptr::null_mut(), &raw mut length) }.unwrap();
+    unsafe { write_bytes(b"abc", null(), &raw mut length) }.unwrap();
     assert_eq!(length, 3);
-    assert!(
-        unsafe { write_bytes(b"", std::ptr::null_mut(), &raw mut length) }.is_err(),
-        "the length is now 3"
-    );
+
+    let mut buffer = [0; 16];
+    let mut length = 16;
+    let len = &raw mut length;
+    for (result, status, problem) in unsafe {
+        [
+            (
+                write_string("hello", null(), len),
+                Status::InvalidArguments,
+                "length of 16",
+            ),
+            (
+                write_bytes(b"", null(), len),
+                Status::InvalidArguments,
+                "length of 16",
+            ),
+            (
+                write_bytes(b"", null(), null()),
+                Status::InvalidArguments,
+                "length must not be null",
+            ),
+            (
+                write_string("a\0b", buffer.as_mut_ptr(), len),
+                Status::Internal,
+                "at byte 1",
+            ),
+        ]
+    } {
+        let error = result.unwrap_err();
+        assert_eq!(error.status, status);
+        assert!(error.message.contains(problem), "{error}");
+    }
+    assert_eq!((length, buffer), (16, [0; 16]));
 }
 
 #[test]
-fn optional_str_maps_null_to_none_and_required_str_rejects_it() {
-    assert_eq!(
-        unsafe { optional_str(std::ptr::null(), "catalog") }.unwrap(),
-        None
-    );
-    let value = CString::new("main").unwrap();
-    assert_eq!(
-        unsafe { optional_str(value.as_ptr(), "catalog") }.unwrap(),
-        Some("main")
-    );
-
-    let error = unsafe { required_str(std::ptr::null(), "table_name") }.unwrap_err();
-    assert_eq!(error.status, Status::InvalidArguments);
-    assert!(error.message.contains("table_name"), "{}", error.message);
-}
-
-#[test]
-fn optional_str_list_reads_until_the_null_terminator() {
-    let first = CString::new("TABLE").unwrap();
-    let second = CString::new("VIEW").unwrap();
-    let array = [first.as_ptr(), second.as_ptr(), std::ptr::null()];
-    assert_eq!(
-        unsafe { optional_str_list(array.as_ptr(), "table_type") }.unwrap(),
-        Some(vec!["TABLE", "VIEW"])
-    );
-    assert_eq!(
-        unsafe { optional_str_list(std::ptr::null(), "table_type") }.unwrap(),
-        None
-    );
-}
-
-#[test]
-fn slice_accepts_null_only_when_empty() {
-    assert_eq!(
-        unsafe { slice::<u8>(std::ptr::null(), 0, "plan") }.unwrap(),
-        b""
-    );
-    assert!(unsafe { slice::<u8>(std::ptr::null(), 1, "plan") }.is_err());
-    let data = [1_u8, 2, 3];
-    assert_eq!(
-        unsafe { slice(data.as_ptr(), data.len(), "plan") }.unwrap(),
-        &data
-    );
-}
-
-#[test]
-fn slice_refuses_a_length_no_allocation_can_have() {
-    let data = [1_u32];
-    // -1 from C, and a count whose size in bytes is too large.
-    for len in [usize::MAX, isize::MAX as usize / 2] {
-        let error = unsafe { slice(data.as_ptr(), len, "info_codes") }.unwrap_err();
+fn string_arguments_are_utf8() {
+    let list = [c"TABLE".as_ptr(), c"VIEW".as_ptr(), null()];
+    unsafe {
+        assert_eq!(optional_str(null(), "o").unwrap(), None);
+        assert_eq!(optional_str(list[0], "o").unwrap(), Some("TABLE"));
+        assert_eq!(optional_str_list(null(), "o").unwrap(), None);
+        let read = optional_str_list(list.as_ptr(), "o").unwrap();
+        assert_eq!(read, Some(vec!["TABLE", "VIEW"]));
+    }
+    for (pointer, problem) in [
+        (null::<c_char>().cast_const(), "o must not be null"),
+        (c"\xFF".as_ptr(), "o must be valid UTF-8"),
+    ] {
+        let error = unsafe { required_str(pointer, "o") }.unwrap_err();
         assert_eq!(error.status, Status::InvalidArguments);
-        assert!(error.message.contains("info_codes"), "{}", error.message);
+        assert!(error.message.starts_with(problem), "{error}");
     }
 }
 
+/// A length can be -1 in C, where that marks a string that ends with a NUL.
 #[test]
-fn contains_recursively_panicking_payload_cleanup() {
-    let error =
-        catch(|| -> Result<()> { std::panic::panic_any(crate::ffi::test_support::PanicOnDrop) })
-            .unwrap_err();
-    assert_eq!(error.status, Status::Internal);
-    assert!(error.message.contains("unknown panic payload"));
-}
-
-#[test]
-fn releases_custom_panic_payloads_when_cleanup_succeeds() {
-    let value = std::sync::Arc::new(());
-    let payload = value.clone();
-    let error = catch(|| -> Result<()> { std::panic::panic_any(payload) }).unwrap_err();
-    assert_eq!(error.status, Status::Internal);
-    assert_eq!(std::sync::Arc::strong_count(&value), 1);
+fn a_slice_needs_a_pointer_and_a_possible_length() {
+    let data = [1_u32, 2];
+    unsafe {
+        assert_eq!(slice(data.as_ptr(), 2, "o").unwrap(), data);
+        assert!(slice::<u32>(null(), 0, "o").unwrap().is_empty());
+        for (pointer, length) in [
+            (null::<u32>().cast_const(), 1),
+            (data.as_ptr(), usize::MAX),
+            (data.as_ptr(), isize::MAX as usize / 2),
+        ] {
+            let error = slice(pointer, length, "o").unwrap_err();
+            assert_eq!(error.status, Status::InvalidArguments);
+            assert!(error.message.contains(&length.to_string()), "{error}");
+        }
+    }
 }

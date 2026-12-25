@@ -1,350 +1,96 @@
+use super::abi::{
+    ADBC_STATUS_INVALID_ARGUMENT, ADBC_STATUS_INVALID_STATE, ADBC_STATUS_NOT_FOUND,
+    ADBC_STATUS_NOT_IMPLEMENTED,
+};
+use super::connection::connection_init;
+use super::handle::{cancel, new_handle, release_handle};
+use super::options::{get_option_string, set_option_string};
+use super::statement::statement_new;
 use super::*;
-use crate::ffi::test_support::{null, zeroed, zeroed_error};
+use crate::ffi::test_support::{call, null, refused, zeroed};
 
-/// Every operation slot in header order, and whether it is populated.
-fn slots(table: &AdbcDriver) -> Vec<(&'static str, bool)> {
-    macro_rules! slots {
-        ($($field:ident),+ $(,)?) => {
-            vec![$((stringify!($field), table.$field.is_some())),+]
-        };
-    }
-    slots![
-        // --- ADBC 1.0.0 ---
-        DatabaseInit,
-        DatabaseNew,
-        DatabaseSetOption,
-        DatabaseRelease,
-        ConnectionCommit,
-        ConnectionGetInfo,
-        ConnectionGetObjects,
-        ConnectionGetTableSchema,
-        ConnectionGetTableTypes,
-        ConnectionInit,
-        ConnectionNew,
-        ConnectionSetOption,
-        ConnectionReadPartition,
-        ConnectionRelease,
-        ConnectionRollback,
-        StatementBind,
-        StatementBindStream,
-        StatementExecuteQuery,
-        StatementExecutePartitions,
-        StatementGetParameterSchema,
-        StatementNew,
-        StatementPrepare,
-        StatementRelease,
-        StatementSetOption,
-        StatementSetSqlQuery,
-        StatementSetSubstraitPlan,
-        // --- ADBC 1.1.0 ---
-        ErrorGetDetailCount,
-        ErrorGetDetail,
-        ErrorFromArrayStream,
-        DatabaseGetOption,
-        DatabaseGetOptionBytes,
-        DatabaseGetOptionDouble,
-        DatabaseGetOptionInt,
-        DatabaseSetOptionBytes,
-        DatabaseSetOptionDouble,
-        DatabaseSetOptionInt,
-        ConnectionCancel,
-        ConnectionGetOption,
-        ConnectionGetOptionBytes,
-        ConnectionGetOptionDouble,
-        ConnectionGetOptionInt,
-        ConnectionGetStatistics,
-        ConnectionGetStatisticNames,
-        ConnectionSetOptionBytes,
-        ConnectionSetOptionDouble,
-        ConnectionSetOptionInt,
-        StatementCancel,
-        StatementExecuteSchema,
-        StatementGetOption,
-        StatementGetOptionBytes,
-        StatementGetOptionDouble,
-        StatementGetOptionInt,
-        StatementSetOptionBytes,
-        StatementSetOptionDouble,
-        StatementSetOptionInt,
-    ]
-}
+const POINTERS: usize = size_of::<AdbcDriver>() / size_of::<*const c_void>();
 
-/// How many of [`slots`] a 1.0.0 caller's allocation covers.
-const PREFIX_SLOTS: usize =
-    (ADBC_DRIVER_1_0_0_SIZE - 3 * size_of::<*const c_void>()) / size_of::<*const c_void>();
-
-/// A vtable initialized at `version`, allocated at the 1.1.0 size so the tail can be inspected.
-fn vtable_at(version: c_int) -> AdbcDriver {
-    let mut table = std::mem::MaybeUninit::<AdbcDriver>::zeroed();
-    let mut error = zeroed_error();
-    let status =
-        unsafe { AdbcSpannerInit(version, table.as_mut_ptr().cast::<c_void>(), &raw mut error) };
-    assert_eq!(status, ADBC_STATUS_OK);
-    unsafe { table.assume_init() }
-}
-
+/// The table is an array of pointers: two to data, and then one to each function.
 #[test]
-fn populates_a_1_1_0_vtable() {
-    let table = vtable_at(ADBC_VERSION_1_1_0);
-    let slots = slots(&table);
-    // Catch a field added to `AdbcDriver` but not to `slots`. All but the first three fields are
-    // slots.
-    assert_eq!(
-        slots.len(),
-        size_of::<AdbcDriver>() / size_of::<*const c_void>() - 3,
-        "every AdbcDriver function field must be listed"
-    );
-    for (name, populated) in slots {
-        assert!(populated, "{name} is missing from the vtable");
+fn the_table_has_the_functions_of_its_version() {
+    let prefix = ADBC_DRIVER_1_0_0_SIZE / size_of::<*const c_void>();
+    let untouched = c"untouched".as_ptr().cast::<c_void>();
+    for (version, filled) in [(ADBC_VERSION_1_0_0, prefix), (ADBC_VERSION_1_1_0, POINTERS)] {
+        let mut table = [untouched; POINTERS];
+        call!(AdbcSpannerInit, version, table.as_mut_ptr().cast()).unwrap();
+        assert_eq!(table[..2], [std::ptr::null(); 2]);
+        for (index, function) in table.iter().enumerate().skip(2) {
+            assert!(!function.is_null(), "function {index}");
+            assert_eq!(*function == untouched, index >= filled, "function {index}");
+        }
+        let table = table.as_mut_ptr().cast::<AdbcDriver>();
+        let release = unsafe { (*table).release }.unwrap();
+        call!(release, table).unwrap();
+        let again = refused(ADBC_STATUS_INVALID_STATE, "driver is already released");
+        assert_eq!(call!(release, table), again);
     }
-}
 
-#[test]
-fn populates_every_slot_a_1_0_0_caller_can_see() {
-    let table = vtable_at(ADBC_VERSION_1_0_0);
-    for (name, populated) in slots(&table).into_iter().take(PREFIX_SLOTS) {
-        assert!(populated, "{name} is missing from the 1.0.0 prefix");
-    }
-    for (name, populated) in slots(&table).into_iter().skip(PREFIX_SLOTS) {
-        assert!(!populated, "{name} was written past the 1.0.0 prefix");
-    }
-}
-
-/// Entry points with the same signature could be transposed in `vtable()` without the compiler
-/// noticing, so drive the database and connection lifecycle and option slots through the table
-/// and check their effects. (`Commit`, `Rollback` and `Cancel` behave identically before `Init`.)
-#[test]
-fn the_vtable_slots_do_what_their_names_say() {
-    use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
-
-    let table = vtable_at(ADBC_VERSION_1_1_0);
-    let name = |value: &str| std::ffi::CString::new(value).unwrap();
-
-    let mut database: abi::AdbcDatabase = zeroed();
-    // New allocates; Init and Release on an unallocated handle would not.
-    assert_eq!(
-        unsafe { table.DatabaseNew.unwrap()(&raw mut database, null()) },
-        ADBC_STATUS_OK
-    );
-    assert!(!database.private_data.is_null());
-
-    // Each typed setter buffers its own variant, so a miswired slot shows up as the wrong
-    // payload. Values need not suit their keys: nothing is validated before `Init`.
-    let uri = name(adbc_core::constants::ADBC_OPTION_URI);
-    let endpoint = name(crate::OPTION_ENDPOINT);
-    let emulator = name(crate::OPTION_EMULATOR);
-    let keyfile = name(crate::OPTION_KEYFILE);
-    let value = name("http://127.0.0.1:1");
-    assert_eq!(
-        unsafe {
-            table.DatabaseSetOption.unwrap()(
-                &raw mut database,
-                endpoint.as_ptr(),
-                value.as_ptr(),
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe { table.DatabaseSetOptionInt.unwrap()(&raw mut database, uri.as_ptr(), 7, null()) },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe {
-            table.DatabaseSetOptionDouble.unwrap()(
-                &raw mut database,
-                emulator.as_ptr(),
-                0.5,
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe {
-            table.DatabaseSetOptionBytes.unwrap()(
-                &raw mut database,
-                keyfile.as_ptr(),
-                b"xy".as_ptr(),
-                2,
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    let object = unsafe { handle::object(&raw mut database) }.unwrap();
-    let buffered = object
-        .lock()
-        .unwrap()
-        .pending(database::KIND)
-        .unwrap()
-        .to_vec();
-    assert_eq!(buffered.len(), 4);
-    assert!(matches!(&buffered[0].1, OptionValue::String(v) if v == "http://127.0.0.1:1"));
-    assert_eq!(buffered[1].0, OptionDatabase::Uri);
-    assert!(matches!(buffered[1].1, OptionValue::Int(7)));
-    assert!(matches!(buffered[2].1, OptionValue::Double(v) if v == 0.5));
-    assert!(matches!(&buffered[3].1, OptionValue::Bytes(v) if v == b"xy"));
-
-    // Release nulls the slot; Init would have left it populated.
-    assert_eq!(
-        unsafe { table.DatabaseRelease.unwrap()(&raw mut database, null()) },
-        ADBC_STATUS_OK
-    );
-    assert!(database.private_data.is_null());
-
-    // The same for the connection.
-    let mut connection: abi::AdbcConnection = zeroed();
-    assert_eq!(
-        unsafe { table.ConnectionNew.unwrap()(&raw mut connection, null()) },
-        ADBC_STATUS_OK
-    );
-    let autocommit = name(adbc_core::constants::ADBC_CONNECTION_OPTION_AUTOCOMMIT);
-    let priority = name(crate::OPTION_REQUEST_PRIORITY);
-    let staleness = name(crate::OPTION_READ_STALENESS);
-    let transaction_tag = name(crate::OPTION_TRANSACTION_TAG);
-    let truth = name("true");
-    assert_eq!(
-        unsafe {
-            table.ConnectionSetOption.unwrap()(
-                &raw mut connection,
-                autocommit.as_ptr(),
-                truth.as_ptr(),
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe {
-            table.ConnectionSetOptionInt.unwrap()(&raw mut connection, priority.as_ptr(), 4, null())
-        },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe {
-            table.ConnectionSetOptionDouble.unwrap()(
-                &raw mut connection,
-                staleness.as_ptr(),
-                1.5,
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        unsafe {
-            table.ConnectionSetOptionBytes.unwrap()(
-                &raw mut connection,
-                transaction_tag.as_ptr(),
-                b"z".as_ptr(),
-                1,
-                null(),
-            )
-        },
-        ADBC_STATUS_OK
-    );
-    let object = unsafe { handle::object(&raw mut connection) }.unwrap();
-    let buffered = object
-        .lock()
-        .unwrap()
-        .pending(connection::KIND)
-        .unwrap()
-        .to_vec();
-    assert_eq!(buffered.len(), 4);
-    assert_eq!(buffered[0].0, OptionConnection::AutoCommit);
-    assert!(matches!(&buffered[0].1, OptionValue::String(v) if v == "true"));
-    assert!(matches!(buffered[1].1, OptionValue::Int(4)));
-    assert!(matches!(buffered[2].1, OptionValue::Double(v) if v == 1.5));
-    assert!(matches!(&buffered[3].1, OptionValue::Bytes(v) if v == b"z"));
-
-    // Before `Init` all four getters report NOT_FOUND, which is as far as they get without a
-    // backend.
-    let mut length = 0_usize;
-    let mut integer = 0_i64;
-    let mut double = 0_f64;
-    for status in [
-        unsafe {
-            table.ConnectionGetOption.unwrap()(
-                &raw mut connection,
-                autocommit.as_ptr(),
-                null(),
-                &raw mut length,
-                null(),
-            )
-        },
-        unsafe {
-            table.ConnectionGetOptionBytes.unwrap()(
-                &raw mut connection,
-                autocommit.as_ptr(),
-                null(),
-                &raw mut length,
-                null(),
-            )
-        },
-        unsafe {
-            table.ConnectionGetOptionInt.unwrap()(
-                &raw mut connection,
-                priority.as_ptr(),
-                &raw mut integer,
-                null(),
-            )
-        },
-        unsafe {
-            table.ConnectionGetOptionDouble.unwrap()(
-                &raw mut connection,
-                priority.as_ptr(),
-                &raw mut double,
-                null(),
-            )
-        },
-    ] {
-        assert_eq!(status, abi::ADBC_STATUS_NOT_FOUND);
-    }
-    assert_eq!(
-        unsafe { table.ConnectionRelease.unwrap()(&raw mut connection, null()) },
-        ADBC_STATUS_OK
-    );
-    assert!(connection.private_data.is_null());
-}
-
-#[test]
-fn rejects_an_unknown_version_as_not_implemented() {
-    let mut table = std::mem::MaybeUninit::<AdbcDriver>::zeroed();
-    let mut error = zeroed_error();
-    let status =
-        unsafe { AdbcSpannerInit(999, table.as_mut_ptr().cast::<c_void>(), &raw mut error) };
-    assert_eq!(status, abi::ADBC_STATUS_NOT_IMPLEMENTED);
-    let message = unsafe { std::ffi::CStr::from_ptr(error.message) }
-        .to_string_lossy()
-        .into_owned();
+    let missing = refused(ADBC_STATUS_INVALID_ARGUMENT, "driver must not be null");
+    assert_eq!(call!(AdbcSpannerInit, ADBC_VERSION_1_1_0, null()), missing);
+    let mut table = [untouched; POINTERS];
+    let (status, message) = call!(AdbcSpannerInit, 999, table.as_mut_ptr().cast()).unwrap_err();
+    // adbc.h tells callers to try an older version then.
+    assert_eq!(status, ADBC_STATUS_NOT_IMPLEMENTED);
     assert!(
-        message.contains("unsupported ADBC version 999"),
+        message.starts_with("unsupported ADBC version 999"),
         "{message}"
     );
-    unsafe { (error.release.unwrap())(&raw mut error) };
+    assert_eq!(table, [untouched; POINTERS]);
 }
 
+/// A handle is null, zeroed as before `New` and after `Release`, or not yet initialized.
 #[test]
-fn rejects_a_null_vtable() {
-    let mut error = zeroed_error();
-    let status = unsafe { AdbcSpannerInit(ADBC_VERSION_1_1_0, null(), &raw mut error) };
-    assert_eq!(status, abi::ADBC_STATUS_INVALID_ARGUMENT);
-    unsafe { (error.release.unwrap())(&raw mut error) };
-}
+fn a_handle_without_its_object_is_refused() {
+    let mut database: AdbcDatabase = zeroed();
+    let mut connection: AdbcConnection = zeroed();
+    let mut statement: AdbcStatement = zeroed();
+    let (d, c, s) = (&raw mut database, &raw mut connection, &raw mut statement);
+    let key = c"spanner.request.tag".as_ptr();
+    let mut length = 0;
+    let len = &raw mut length;
+    let uninitialized = |kind| {
+        let message = format!("{kind} is uninitialized or already released");
+        refused(ADBC_STATUS_INVALID_STATE, &message)
+    };
 
-#[test]
-fn releasing_the_driver_twice_reports_invalid_state() {
-    let mut table = vtable_at(ADBC_VERSION_1_1_0);
-    let mut error = zeroed_error();
-    let release = table.release.unwrap();
-    assert_eq!(unsafe { release(&raw mut table, null()) }, ADBC_STATUS_OK);
-    assert_eq!(
-        unsafe { release(&raw mut table, &raw mut error) },
-        abi::ADBC_STATUS_INVALID_STATE
-    );
-    unsafe { (error.release.unwrap())(&raw mut error) };
+    let missing = refused(ADBC_STATUS_INVALID_ARGUMENT, "connection must not be null");
+    assert_eq!(call!(new_handle::<AdbcConnection>, null()), missing);
+    assert_eq!(call!(release_handle::<AdbcConnection>, null()), missing);
+    assert_eq!(call!(release_handle, c), uninitialized("connection"));
+    for c in [null(), c] {
+        for refusal in [
+            call!(connection_init, c, d),
+            call!(cancel, c),
+            call!(set_option_string, c, key, key),
+            call!(get_option_string, c, key, null(), len),
+            call!(statement_new, c, s),
+        ] {
+            assert_eq!(refusal, uninitialized("connection"));
+        }
+    }
+
+    call!(new_handle, c).unwrap();
+    let message = "connection already holds a driver object; release it before creating another, \
+                   and pass a zero-initialized struct to a first one";
+    let populated = refused(ADBC_STATUS_INVALID_STATE, message);
+    assert_eq!(call!(new_handle, c), populated);
+    assert_eq!(call!(cancel, c), uninitialized("connection"));
+    assert_eq!(call!(statement_new, c, s), uninitialized("connection"));
+    assert_eq!(call!(connection_init, c, d), uninitialized("database"));
+    call!(new_handle, d).unwrap();
+    assert_eq!(call!(connection_init, c, d), uninitialized("database"));
+    let (status, message) = call!(get_option_string, c, key, null(), len).unwrap_err();
+    assert_eq!(status, ADBC_STATUS_NOT_FOUND);
+    assert!(message.contains("tag cannot be read before"), "{message}");
+    call!(release_handle, c).unwrap();
+    call!(release_handle, d).unwrap();
+    assert!(connection.private_data.is_null() && database.private_data.is_null());
 }
 
 /// A server closing a connection killed C and C++ hosts, which leave `SIGPIPE` at its default.

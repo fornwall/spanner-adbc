@@ -1,253 +1,118 @@
 use std::ffi::CString;
 use std::time::{Duration, Instant};
 
+use adbc_core::constants::ADBC_OPTION_URI as URI;
+
 use super::*;
 use crate::ffi::abi::{
     ADBC_STATUS_INVALID_ARGUMENT, ADBC_STATUS_INVALID_STATE, ADBC_STATUS_NOT_FOUND,
-    ADBC_STATUS_NOT_IMPLEMENTED, ADBC_STATUS_OK, ADBC_STATUS_TIMEOUT, AdbcConnection,
+    ADBC_STATUS_NOT_IMPLEMENTED, ADBC_STATUS_TIMEOUT, AdbcConnection,
 };
 use crate::ffi::connection::connection_init;
 use crate::ffi::handle::{new_handle, release_handle};
 use crate::ffi::options::{get_option_string, set_option_int, set_option_string};
-use crate::ffi::test_support::{null, release_error, zeroed, zeroed_error};
+use crate::ffi::test_support::{Refusal, call, zeroed};
+use crate::mock_server::DATABASE_URI;
+use crate::{OPTION_EMULATOR, OPTION_ENDPOINT, OPTION_RPC_TIMEOUT_CONNECT};
 
-/// Nothing here reaches a server, so the database need not exist.
-const DATABASE: &str = "projects/a-project/instances/an-instance/databases/a-database";
+/// Releases the database at the end of its test.
+struct Database(AdbcDatabase);
 
-fn pending() -> AdbcDatabase {
-    let mut database: AdbcDatabase = zeroed();
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { new_handle(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    database
-}
-
-fn set(database: &mut AdbcDatabase, key: &str, value: &str) -> AdbcStatusCode {
-    let key = CString::new(key).unwrap();
-    let value = CString::new(value).unwrap();
-    let mut error = zeroed_error();
-    let status = unsafe {
-        set_option_string(
-            &raw mut *database,
-            key.as_ptr(),
-            value.as_ptr(),
-            &raw mut error,
-        )
-    };
-    release_error(&mut error);
-    status
-}
-
-fn get(database: &mut AdbcDatabase, key: &str) -> std::result::Result<String, AdbcStatusCode> {
-    let key = CString::new(key).unwrap();
-    let mut error = zeroed_error();
-    let mut length = 0_usize;
-    // Ask for the size first.
-    let status = unsafe {
-        get_option_string(
-            &raw mut *database,
-            key.as_ptr(),
-            null(),
-            &raw mut length,
-            &raw mut error,
-        )
-    };
-    if status != ADBC_STATUS_OK {
-        release_error(&mut error);
-        return Err(status);
+impl Drop for Database {
+    fn drop(&mut self) {
+        call!(release_handle, &raw mut self.0).unwrap();
     }
-    let mut buffer = vec![0; length];
-    let status = unsafe {
-        get_option_string(
-            &raw mut *database,
-            key.as_ptr(),
-            buffer.as_mut_ptr(),
-            &raw mut length,
-            &raw mut error,
-        )
-    };
-    release_error(&mut error);
-    if status != ADBC_STATUS_OK {
-        return Err(status);
-    }
-    Ok(unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) }
-        .to_string_lossy()
-        .into_owned())
 }
 
-/// An emulator-mode database pointed at an endpoint nothing listens on. `Init` makes no network
-/// calls; the client is built by the first connection.
-fn initialized() -> AdbcDatabase {
-    let mut database = pending();
-    for (key, value) in [
-        (
-            adbc_core::constants::ADBC_OPTION_URI,
-            &*format!("spanner:///{DATABASE}"),
-        ),
-        (crate::OPTION_ENDPOINT, "http://127.0.0.1:1"),
-        (crate::OPTION_EMULATOR, "true"),
-    ] {
-        assert_eq!(set(&mut database, key, value), ADBC_STATUS_OK);
-    }
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    database
-}
-
-fn release(database: &mut AdbcDatabase) -> AdbcStatusCode {
-    let mut error = zeroed_error();
-    let status = unsafe { release_handle(&raw mut *database, &raw mut error) };
-    release_error(&mut error);
-    status
-}
-
-/// Overwriting a populated handle would leak its object; the refusal leaves it releasable.
-#[test]
-fn a_second_new_on_a_populated_handle_is_refused() {
-    let mut database = pending();
-    let first = database.private_data;
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { new_handle(&raw mut database, &raw mut error) },
-        ADBC_STATUS_INVALID_STATE
-    );
-    release_error(&mut error);
-    assert_eq!(database.private_data, first);
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-#[test]
-fn setting_the_same_option_twice_keeps_the_later_value() {
-    let mut database = pending();
-    assert_eq!(
-        set(
-            &mut database,
-            adbc_core::constants::ADBC_OPTION_URI,
-            "spanner:///projects/p/instances/i/databases/first"
-        ),
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        set(
-            &mut database,
-            adbc_core::constants::ADBC_OPTION_URI,
-            "spanner:///projects/p/instances/i/databases/second"
-        ),
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        set(&mut database, crate::OPTION_EMULATOR, "true"),
-        ADBC_STATUS_OK
-    );
-    // Nothing is readable before `Init`.
-    assert_eq!(
-        get(&mut database, adbc_core::constants::ADBC_OPTION_URI).unwrap_err(),
-        ADBC_STATUS_NOT_FOUND
-    );
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        get(&mut database, adbc_core::constants::ADBC_OPTION_URI).unwrap(),
-        "spanner:///projects/p/instances/i/databases/second"
-    );
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-#[test]
-fn repeated_options_keep_their_order_relative_to_uri_expansion() {
-    let uri = adbc_core::constants::ADBC_OPTION_URI;
-    let endpoint = crate::OPTION_ENDPOINT;
-    for (options, expected) in [
-        (
-            [
-                (endpoint, "http://first:9010"),
-                (uri, "spanner://uri:9010/projects/p/instances/i/databases/d"),
-                (endpoint, "http://last:9010"),
-            ],
-            "http://last:9010",
-        ),
-        (
-            [
-                (
-                    uri,
-                    "spanner://first:9010/projects/p/instances/i/databases/d",
-                ),
-                (endpoint, "http://explicit:9010"),
-                (
-                    uri,
-                    "spanner://last:9010/projects/p/instances/i/databases/d",
-                ),
-            ],
-            "last:9010",
-        ),
-    ] {
-        let mut database = pending();
+impl Database {
+    fn new(options: &[(&str, &str)]) -> Self {
+        let mut database = Self(zeroed());
+        call!(new_handle, &raw mut database.0).unwrap();
         for (key, value) in options {
-            assert_eq!(set(&mut database, key, value), ADBC_STATUS_OK);
+            database.set(key, value);
         }
-        assert_eq!(
-            unsafe { database_init(&raw mut database, null()) },
-            ADBC_STATUS_OK
-        );
-        let found = get(&mut database, endpoint).unwrap();
-        assert_eq!(release(&mut database), ADBC_STATUS_OK);
-        assert_eq!(found, expected);
+        database
+    }
+
+    /// Nothing listens on its endpoint. `Init` makes no network calls.
+    fn initialized() -> Self {
+        let mut database = Self::new(&[
+            (URI, DATABASE_URI),
+            (OPTION_ENDPOINT, "http://127.0.0.1:1"),
+            (OPTION_EMULATOR, "true"),
+        ]);
+        call!(database_init, &raw mut database.0).unwrap();
+        database
+    }
+
+    fn set(&mut self, key: &str, value: &str) {
+        let [key, value] = [key, value].map(|text| CString::new(text).unwrap());
+        call!(
+            set_option_string,
+            &raw mut self.0,
+            key.as_ptr(),
+            value.as_ptr()
+        )
+        .unwrap();
+    }
+
+    fn get(&mut self, key: &str) -> std::result::Result<String, Refusal> {
+        let key = CString::new(key).unwrap();
+        let mut buffer = [0; 128];
+        let mut length = buffer.len();
+        let (value, len) = (buffer.as_mut_ptr(), &raw mut length);
+        call!(get_option_string, &raw mut self.0, key.as_ptr(), value, len)?;
+        let value = unsafe { std::ffi::CStr::from_ptr(value) };
+        Ok(value.to_str().unwrap().to_owned())
     }
 }
 
+/// A URI sets several options, so the order matters.
 #[test]
-fn a_failed_init_keeps_the_buffered_options_for_a_retry() {
-    let mut database = pending();
-    assert_eq!(
-        set(
-            &mut database,
-            adbc_core::constants::ADBC_OPTION_URI,
-            &format!("spanner:///{DATABASE}")
-        ),
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        set(&mut database, crate::OPTION_ENDPOINT, "http://127.0.0.1:1"),
-        ADBC_STATUS_OK
-    );
-    // Buffered now, rejected by `Init`.
-    assert_eq!(
-        set(&mut database, crate::OPTION_EMULATOR, "maybe"),
-        ADBC_STATUS_OK
-    );
-    let mut error = zeroed_error();
-    assert_ne!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    release_error(&mut error);
+fn init_applies_each_option_when_it_was_last_set() {
+    let uri = |endpoint| (URI, DATABASE_URI.replace("///", endpoint));
+    let endpoint = |endpoint: &str| (OPTION_ENDPOINT, endpoint.to_owned());
+    for (options, expected) in [
+        ([endpoint("a"), uri("//b/"), endpoint("c")], "c"),
+        ([uri("//a/"), endpoint("b"), uri("//c/")], "c"),
+    ] {
+        let options = options
+            .each_ref()
+            .map(|(key, value)| (*key, value.as_str()));
+        let mut database = Database::new(&options);
+        let (status, message) = database.get(OPTION_ENDPOINT).unwrap_err();
+        assert_eq!(status, ADBC_STATUS_NOT_FOUND);
+        assert!(message.ends_with("initialize it first"), "{message}");
+        call!(database_init, &raw mut database.0).unwrap();
+        assert_eq!(database.get(OPTION_ENDPOINT).unwrap(), expected);
+    }
+}
 
-    assert_eq!(
-        set(&mut database, crate::OPTION_EMULATOR, "true"),
-        ADBC_STATUS_OK
-    );
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        get(&mut database, adbc_core::constants::ADBC_OPTION_URI).unwrap(),
-        format!("spanner:///{DATABASE}")
-    );
-    assert_eq!(
-        get(&mut database, crate::OPTION_ENDPOINT).unwrap(),
-        "http://127.0.0.1:1"
-    );
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
+/// adbc.h prefers `SetOption` to refuse an unknown key, but only the initialized database knows
+/// what it accepts.
+#[test]
+fn a_failed_init_names_the_option_and_can_be_repeated() {
+    let init = |database: &mut Database| call!(database_init, &raw mut database.0);
+    let mut database = Database::new(&[(URI, DATABASE_URI), (OPTION_ENDPOINT, "a")]);
+    let emulator = CString::new(OPTION_EMULATOR).unwrap();
+    call!(set_option_int, &raw mut database.0, emulator.as_ptr(), 1).unwrap();
+    let (status, message) = init(&mut database).unwrap_err();
+    assert_eq!(status, ADBC_STATUS_INVALID_ARGUMENT);
+    assert!(message.contains(OPTION_EMULATOR), "{message}");
+    assert!(message.ends_with("got the integer 1"), "{message}");
+
+    database.set(OPTION_EMULATOR, "true");
+    init(&mut database).unwrap();
+    assert_eq!(database.get(OPTION_ENDPOINT).unwrap(), "a");
+    let again = Err((
+        ADBC_STATUS_INVALID_STATE,
+        "database is already initialized".into(),
+    ));
+    assert_eq!(init(&mut database), again);
+
+    let (status, message) = init(&mut Database::new(&[("spanner.endpoin", "a")])).unwrap_err();
+    assert_eq!(status, ADBC_STATUS_NOT_IMPLEMENTED);
+    assert!(message.ends_with("spanner.endpoin"), "{message}");
 }
 
 /// Calls that waited for a failed connect share its error. If each tried again, the last would
@@ -255,31 +120,25 @@ fn a_failed_init_keeps_the_buffered_options_for_a_retry() {
 #[test]
 fn connections_waiting_for_a_failed_connect_fail_with_it() {
     crate::mock_server::assert_no_emulator_host();
-    let mut database = initialized();
-    let address = (&raw mut database) as usize;
-    let connect = || {
+    let mut database = Database::initialized();
+    let connect = |database: usize| {
         let mut connection: AdbcConnection = zeroed();
-        unsafe {
-            assert_eq!(new_handle(&raw mut connection, null()), ADBC_STATUS_OK);
-            assert_eq!(
-                connection_init(&raw mut connection, address as *mut AdbcDatabase, null()),
-                ADBC_STATUS_TIMEOUT
-            );
-            assert_eq!(release_handle(&raw mut connection, null()), ADBC_STATUS_OK);
-        }
+        let handle = &raw mut connection;
+        call!(new_handle, handle).unwrap();
+        let connected = call!(connection_init, handle, database as *mut AdbcDatabase);
+        assert_eq!(connected.unwrap_err().0, ADBC_STATUS_TIMEOUT);
+        call!(release_handle, handle).unwrap();
     };
     // Both threads must make their call within the timeout, however slow the machine is.
     let mut timeout = Duration::from_millis(125);
     loop {
         let seconds = timeout.as_secs_f64().to_string();
-        assert_eq!(
-            set(&mut database, crate::OPTION_RPC_TIMEOUT_CONNECT, &seconds),
-            ADBC_STATUS_OK
-        );
+        database.set(OPTION_RPC_TIMEOUT_CONNECT, &seconds);
+        let address = (&raw mut database.0) as usize;
         let start = Instant::now();
         std::thread::scope(|scope| {
-            scope.spawn(connect);
-            scope.spawn(connect);
+            scope.spawn(|| connect(address));
+            scope.spawn(|| connect(address));
         });
         if start.elapsed() < 2 * timeout {
             break;
@@ -288,19 +147,8 @@ fn connections_waiting_for_a_failed_connect_fail_with_it() {
         timeout *= 2;
     }
     let start = Instant::now();
-    connect();
+    connect((&raw mut database.0) as usize);
     assert!(start.elapsed() >= timeout, "a later call must try again");
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-#[test]
-fn a_panic_while_creating_a_database_does_not_stop_later_ones() {
-    let panicked = std::panic::catch_unwind(|| {
-        let _driver = shared_driver().unwrap();
-        panic!("while creating a database");
-    });
-    assert!(panicked.is_err());
-    assert_eq!(release(&mut initialized()), ADBC_STATUS_OK);
 }
 
 /// docs/adbc.md tells callers to create a new database in a forked child. That hung if another
@@ -316,22 +164,20 @@ fn a_forked_child_creates_databases_on_one_new_runtime() {
         for _ in 0..4 {
             scope.spawn(|| {
                 while !done.load(Ordering::Relaxed) {
-                    release(&mut initialized());
+                    drop(Database::initialized());
                 }
             });
         }
-        let inherited = shared_driver().unwrap().runtime;
         let failure = (0..10)
             .map(|_| unsafe {
                 let child = libc::fork();
                 if child == 0 {
                     // Ends a child that hangs.
                     libc::alarm(60);
-                    let created = release(&mut initialized()) == ADBC_STATUS_OK;
+                    drop(Database::initialized());
                     let [first, second] = [(); 2].map(|()| shared_driver().unwrap().runtime);
-                    let shared = Arc::ptr_eq(&first, &second);
-                    let new = !Arc::ptr_eq(&first, &inherited);
-                    libc::_exit(if created && shared && new { 0 } else { 1 });
+                    let new = !first.forked() && Arc::ptr_eq(&first, &second);
+                    libc::_exit(if new { 0 } else { 1 });
                 }
                 let mut status = -1;
                 libc::waitpid(child, &raw mut status, 0);
@@ -342,126 +188,4 @@ fn a_forked_child_creates_databases_on_one_new_runtime() {
         failure
     });
     assert_eq!(failure, None);
-}
-
-#[test]
-fn initializing_twice_is_an_invalid_state() {
-    let mut database = initialized();
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_INVALID_STATE
-    );
-    release_error(&mut error);
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-#[test]
-fn a_released_handle_rejects_every_call_including_a_second_release() {
-    let mut database = initialized();
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-    assert!(database.private_data.is_null());
-    assert_eq!(release(&mut database), ADBC_STATUS_INVALID_STATE);
-    assert_eq!(
-        set(&mut database, crate::OPTION_ENDPOINT, "http://127.0.0.1:2"),
-        ADBC_STATUS_INVALID_STATE
-    );
-    assert_eq!(
-        get(&mut database, crate::OPTION_ENDPOINT).unwrap_err(),
-        ADBC_STATUS_INVALID_STATE
-    );
-}
-
-#[test]
-fn null_handles_and_keys_are_rejected() {
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { new_handle::<AdbcDatabase>(null(), &raw mut error) },
-        ADBC_STATUS_INVALID_ARGUMENT
-    );
-    release_error(&mut error);
-
-    let mut database = pending();
-    let value = CString::new("x").unwrap();
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { set_option_string(&raw mut database, null(), value.as_ptr(), &raw mut error) },
-        ADBC_STATUS_INVALID_ARGUMENT
-    );
-    release_error(&mut error);
-
-    // Rejected before the handle is consulted.
-    let key = CString::new(adbc_core::constants::ADBC_OPTION_URI).unwrap();
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { set_option_string(&raw mut database, key.as_ptr(), null(), &raw mut error) },
-        ADBC_STATUS_INVALID_ARGUMENT
-    );
-    release_error(&mut error);
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-/// Pre-`Init` sets are unvalidated; the live database checks the value type when `Init` replays
-/// the buffer.
-#[test]
-fn a_typed_set_is_validated_by_the_live_database() {
-    let mut database = pending();
-    let key = CString::new(adbc_core::constants::ADBC_OPTION_URI).unwrap();
-    assert_eq!(
-        unsafe { set_option_int(&raw mut database, key.as_ptr(), 1, null()) },
-        ADBC_STATUS_OK
-    );
-
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_INVALID_ARGUMENT
-    );
-    release_error(&mut error);
-
-    assert_eq!(
-        set(
-            &mut database,
-            adbc_core::constants::ADBC_OPTION_URI,
-            &format!("spanner:///{DATABASE}")
-        ),
-        ADBC_STATUS_OK
-    );
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_OK
-    );
-    release_error(&mut error);
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
-}
-
-/// adbc.h prefers `SetOption` to reject an unknown key immediately with `NOT_IMPLEMENTED`. Here
-/// the database's setter is the only validator (`adbc.uri` expands into several keys), so a typo
-/// is buffered and reported by `Init`, which names the key.
-#[test]
-fn a_typo_before_init_is_reported_when_init_replays_it() {
-    let mut database = pending();
-    assert_eq!(
-        set(&mut database, "spanner.endpoin", "http://127.0.0.1:1"),
-        ADBC_STATUS_OK
-    );
-    assert_eq!(
-        set(
-            &mut database,
-            adbc_core::constants::ADBC_OPTION_URI,
-            &format!("spanner:///{DATABASE}")
-        ),
-        ADBC_STATUS_OK
-    );
-    let mut error = zeroed_error();
-    assert_eq!(
-        unsafe { database_init(&raw mut database, &raw mut error) },
-        ADBC_STATUS_NOT_IMPLEMENTED
-    );
-    let message = crate::ffi::test_support::error_message(&error)
-        .expect("the refusal must name the offending key");
-    release_error(&mut error);
-    assert!(message.contains("spanner.endpoin"), "{message}");
-    assert_eq!(release(&mut database), ADBC_STATUS_OK);
 }

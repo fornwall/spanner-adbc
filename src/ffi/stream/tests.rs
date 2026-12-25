@@ -1,50 +1,74 @@
 use std::ffi::CStr;
 use std::sync::Arc;
 
-use adbc_core::error::Error;
+use adbc_core::error::Status;
 use arrow_array::ffi_stream::RecordBatchStreamReader;
-use arrow_array::{ArrayRef, Int64Array, RecordBatch, RecordBatchIterator};
+use arrow_array::{Int64Array, RecordBatch, RecordBatchIterator};
 use arrow_schema::SchemaRef;
 
+use super::super::abi::ADBC_STATUS_CANCELLED;
+use super::super::error::{error_get_detail, error_get_detail_count};
 use super::*;
-use crate::ffi::test_support::null;
+use crate::ffi::test_support::{PanicOnDrop, error_message, null};
 
-struct PanickingReader;
-
-impl Iterator for PanickingReader {
-    type Item = Result<RecordBatch, ArrowError>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        panic!("next contains a NUL: \0")
-    }
+fn batch() -> RecordBatch {
+    let values = Arc::new(Int64Array::from(vec![7])) as _;
+    RecordBatch::try_from_iter([("value", values)]).unwrap()
 }
 
-impl RecordBatchReader for PanickingReader {
-    fn schema(&self) -> SchemaRef {
-        Arc::new(Schema::empty())
-    }
+fn stream(result: Result<RecordBatch, ArrowError>) -> FFI_ArrowArrayStream {
+    export_reader(Box::new(RecordBatchIterator::new(
+        [result],
+        batch().schema(),
+    )))
+}
+
+fn external(message: &str, status: Status) -> ArrowError {
+    ArrowError::ExternalError(Box::new(err(message, status)))
+}
+
+/// The error that `get_last_error` describes, if there is one.
+fn last_error(stream: &mut FFI_ArrowArrayStream) -> Option<String> {
+    let message = unsafe { stream.get_last_error().unwrap()(stream) };
+    (!message.is_null()).then(|| {
+        unsafe { CStr::from_ptr(message) }
+            .to_str()
+            .unwrap()
+            .to_owned()
+    })
+}
+
+/// The errno that `get_next` returns, and the error behind it.
+fn read(stream: &mut FFI_ArrowArrayStream) -> (c_int, Option<String>) {
+    let mut array = FFI_ArrowArray::empty();
+    let errno = unsafe { stream.get_next().unwrap()(stream, &raw mut array) };
+    (errno, last_error(stream))
+}
+
+/// The status and error from `AdbcErrorFromArrayStream`, or `None` if it writes and returns none.
+fn structured(stream: *mut FFI_ArrowArrayStream) -> Option<(AdbcStatusCode, *const AdbcError)> {
+    const UNTOUCHED: AdbcStatusCode = 0xEE;
+    let mut status = UNTOUCHED;
+    let error = unsafe { error_from_array_stream(stream, &raw mut status) };
+    assert_eq!(error.is_null(), status == UNTOUCHED);
+    (!error.is_null()).then_some((status, error))
 }
 
 #[test]
-fn exports_an_ordinary_reader() {
-    let batch =
-        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![7])) as ArrayRef)])
-            .unwrap();
-    let schema = batch.schema();
-    let mut stream = export_reader(Box::new(RecordBatchIterator::new(
-        std::iter::once(Ok(batch.clone())),
-        schema,
-    )));
+fn a_stream_yields_its_batches() {
+    let mut stream = stream(Ok(batch()));
     let mut reader = unsafe { RecordBatchStreamReader::from_raw(&raw mut stream) }.unwrap();
-    assert_eq!(reader.next().unwrap().unwrap(), batch);
+    assert_eq!(reader.next().unwrap().unwrap(), batch());
     assert!(reader.next().is_none());
 }
 
-/// The C++ suite's `SqlQueryCancel` requires `get_next` to return `ECANCELED` after a cancel.
+/// The C++ suite's `SqlQueryCancel` requires `ECANCELED` after a cancel.
 #[test]
-fn exports_adbc_statuses_as_errno() {
-    for (status, expected) in [
-        (Status::Ok, EIO),
+fn a_failed_read_returns_the_errno_of_its_status() {
+    let nested = ArrowError::ExternalError(Box::new(external("failed", Status::Cancelled)));
+    let plain = ArrowError::NotYetImplemented("failed".into());
+    let mut cases = vec![(nested, ECANCELED), (plain, ENOSYS)];
+    for (status, errno) in [
         (Status::Unknown, EIO),
         (Status::NotImplemented, ENOTSUP),
         (Status::NotFound, ENOENT),
@@ -60,370 +84,152 @@ fn exports_adbc_statuses_as_errno() {
         (Status::Unauthenticated, EACCES),
         (Status::Unauthorized, EACCES),
     ] {
-        let error = Error::with_message_and_status("ADBC stream failure", status);
-        let mut stream = error_stream(ArrowError::ExternalError(Box::new(error)));
-        let mut out = FFI_ArrowArray::empty();
-        assert_eq!(
-            unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-            expected,
-            "{status:?}"
+        cases.push((external("failed", status), errno));
+    }
+    for (error, errno) in cases {
+        let expected = Some(error.to_string());
+        assert_eq!(read(&mut stream(Err(error))), (errno, expected));
+    }
+}
+
+/// The error belongs to the stream, so a host may read it between callbacks. Only Miri can see one
+/// that they invalidate. The C++ driver manager writes `private_driver` into it.
+#[test]
+fn a_failed_read_leaves_a_structured_error_until_the_next_one() {
+    let mut error = err("the query was cancelled", Status::Cancelled);
+    // Shaped like the details `error::from_spanner` forwards.
+    error.details = Some(vec![("google.rpc.retryinfo".into(), b"{}".to_vec())]);
+    let mut stream = stream(Err(ArrowError::ExternalError(Box::new(error))));
+    assert_eq!(read(&mut stream).0, ECANCELED);
+
+    let (_, exported) = structured(&raw mut stream).unwrap();
+    let vtable = std::ptr::without_provenance(0x5eed);
+    unsafe { (*exported.cast_mut()).private_driver = vtable };
+    let mut schema = FFI_ArrowSchema::empty();
+    let errno = unsafe { stream.get_schema().unwrap()(&raw mut stream, &raw mut schema) };
+    assert_eq!(errno, 0);
+    assert!(last_error(&mut stream).is_some());
+    for _ in 0..2 {
+        // Without the prefix that Arrow gives the message in `get_last_error`.
+        let message = error_message(unsafe { &*exported });
+        assert_eq!(message.unwrap(), "the query was cancelled");
+        assert_eq!(unsafe { error_get_detail_count(exported) }, 1);
+        let detail = unsafe { error_get_detail(exported, 0) };
+        let key = unsafe { CStr::from_ptr(detail.key) };
+        assert_eq!(key, c"google.rpc.retryinfo");
+        assert_eq!(unsafe { (*exported).private_driver }, vtable);
+        let again = structured(&raw mut stream);
+        assert_eq!(again, Some((ADBC_STATUS_CANCELLED, exported)));
+    }
+    assert_eq!(
+        unsafe { error_from_array_stream(&raw mut stream, null()) },
+        exported
+    );
+
+    assert_eq!(read(&mut stream), (0, None));
+    assert_eq!(
+        structured(&raw mut stream),
+        Some((ADBC_STATUS_OK, exported))
+    );
+    assert_eq!(error_message(unsafe { &*exported }), None);
+}
+
+#[test]
+fn a_foreign_stream_has_no_structured_error() {
+    unsafe extern "C" fn release(_: *mut FFI_ArrowArrayStream) {}
+
+    assert_eq!(structured(null()), None);
+    let mut data = 0_u8;
+    let ours = stream(Ok(batch()));
+    // This driver's callback without its data, which its other callbacks tolerate too.
+    for (release, data) in [
+        (Some(release as _), (&raw mut data).cast()),
+        (ours.release(), null()),
+    ] {
+        let mut foreign =
+            unsafe { FFI_ArrowArrayStream::new_unchecked(None, None, None, release, data) };
+        assert_eq!(structured(&raw mut foreign), None);
+    }
+}
+
+/// A host may break the rules by calling saved callbacks after the release.
+#[test]
+fn a_released_stream_refuses_all_calls() {
+    let mut released = stream(Ok(batch()));
+    let get_next = released.get_next().unwrap();
+    let get_schema = released.get_schema().unwrap();
+    let get_last_error = released.get_last_error().unwrap();
+    let release = released.release().unwrap();
+    // Without an output, a call fails.
+    for errno in unsafe {
+        [
+            get_schema(&raw mut released, null()),
+            get_next(&raw mut released, null()),
+        ]
+    } {
+        assert_eq!(errno, EINVAL);
+        assert!(
+            last_error(&mut released)
+                .unwrap()
+                .ends_with("must not be null")
         );
-        let message = unsafe { CStr::from_ptr(stream.get_last_error().unwrap()(&raw mut stream)) }
-            .to_str()
-            .unwrap();
-        assert!(message.contains("ADBC stream failure"), "{message}");
     }
 
-    // Found even when nested in another external error.
-    let error = Error::with_message_and_status("cancelled", Status::Cancelled);
-    let error = ArrowError::ExternalError(Box::new(ArrowError::ExternalError(Box::new(error))));
-    let mut stream = error_stream(error);
-    let mut out = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        ECANCELED
-    );
-
-    // A plain Arrow error keeps Arrow's errno mapping.
-    let mut stream = error_stream(ArrowError::NotYetImplemented("not supported".into()));
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        ENOSYS
-    );
-    let message = unsafe { CStr::from_ptr(stream.get_last_error().unwrap()(&raw mut stream)) }
-        .to_str()
-        .unwrap();
-    assert!(message.contains("not supported"), "{message}");
+    unsafe { release(&raw mut released) };
+    assert!(released.release().is_none() && released.private_data().is_null());
+    let (mut array, mut schema) = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+    for stream in [&raw mut released, null()] {
+        unsafe {
+            assert_eq!(get_next(stream, &raw mut array), EINVAL);
+            assert_eq!(get_schema(stream, &raw mut schema), EINVAL);
+            assert!(get_last_error(stream).is_null());
+            release(stream);
+        }
+        assert_eq!(structured(stream), None);
+    }
 }
 
-fn error_stream(error: ArrowError) -> FFI_ArrowArrayStream {
-    export_reader(Box::new(RecordBatchIterator::new(
-        std::iter::once(Err(error)),
-        Arc::new(Schema::empty()),
-    )))
-}
-
+/// Unwinding out of a callback would abort the process.
 #[test]
-fn error_from_array_stream_exposes_the_pending_error() {
-    use super::super::abi::ADBC_STATUS_CANCELLED;
-    use super::super::error::{error_get_detail, error_get_detail_count};
-
-    let mut error = Error::with_message_and_status("stream blew up", Status::Cancelled);
-    // Shaped like the details `error::from_spanner` forwards.
-    error.details = Some(vec![(
-        "google.rpc.retryinfo".to_string(),
-        br#"{"retryDelay":"1s"}"#.to_vec(),
-    )]);
-    let mut stream = error_stream(ArrowError::ExternalError(Box::new(error)));
-    let mut out = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        ECANCELED
-    );
-
-    let mut status: AdbcStatusCode = 0xEE;
-    let exported = unsafe { error_from_array_stream(&raw mut stream, &raw mut status) };
-    assert!(!exported.is_null());
-    assert_eq!(status, ADBC_STATUS_CANCELLED);
-    // The driver's message, without the Arrow prefix `get_last_error` shows.
-    let message = unsafe { CStr::from_ptr((*exported).message) }
-        .to_str()
-        .unwrap();
-    assert_eq!(message, "stream blew up");
-    assert_eq!(unsafe { error_get_detail_count(exported) }, 1);
-    let detail = unsafe { error_get_detail(exported, 0) };
-    assert_eq!(
-        unsafe { CStr::from_ptr(detail.key) }.to_str().unwrap(),
-        "google.rpc.retryinfo"
-    );
-    assert_eq!(
-        unsafe { std::slice::from_raw_parts(detail.value, detail.value_length) },
-        br#"{"retryDelay":"1s"}"#
-    );
-
-    // Exporting again must not leak; a null status is not written.
-    let exported = unsafe { error_from_array_stream(&raw mut stream, null()) };
-    assert!(!exported.is_null());
-    assert_eq!(unsafe { error_get_detail_count(exported) }, 1);
-
-    // A released stream is no longer recognized.
-    unsafe { stream.release().unwrap()(&raw mut stream) };
-    let mut status: AdbcStatusCode = 0xEE;
-    assert!(unsafe { error_from_array_stream(&raw mut stream, &raw mut status) }.is_null());
-    assert_eq!(
-        status, 0xEE,
-        "status must stay untouched for unrecognized streams"
-    );
-}
-
-#[test]
-fn error_from_array_stream_reports_ok_when_nothing_failed() {
-    use super::super::abi::ADBC_STATUS_OK;
-
-    let mut stream = export_reader(Box::new(RecordBatchIterator::new(
-        std::iter::empty(),
-        Arc::new(Schema::empty()),
-    )));
-    let mut status: AdbcStatusCode = 0xEE;
-    let exported = unsafe { error_from_array_stream(&raw mut stream, &raw mut status) };
-    assert!(!exported.is_null());
-    assert_eq!(status, ADBC_STATUS_OK);
-    assert!(unsafe { (*exported).message.is_null() });
-    unsafe { stream.release().unwrap()(&raw mut stream) };
-}
-
-#[test]
-fn error_from_array_stream_rejects_foreign_and_null_streams() {
-    unsafe extern "C" fn foreign_release(_stream: *mut FFI_ArrowArrayStream) {}
-
-    let mut status: AdbcStatusCode = 0xEE;
-    assert!(unsafe { error_from_array_stream(null(), &raw mut status) }.is_null());
-
-    // Another library's stream.
-    let mut foreign = unsafe {
-        FFI_ArrowArrayStream::new_unchecked(
-            None,
-            None,
-            None,
-            Some(foreign_release),
-            (&raw mut status).cast::<c_void>(),
-        )
-    };
-    assert!(unsafe { error_from_array_stream(&raw mut foreign, &raw mut status) }.is_null());
-    assert_eq!(
-        status, 0xEE,
-        "status must stay untouched for unrecognized streams"
-    );
-
-    // Our callback without our state, which the other callbacks tolerate too.
-    let owner = error_stream(ArrowError::MemoryError("no room".to_owned()));
-    let mut stateless =
-        unsafe { FFI_ArrowArrayStream::new_unchecked(None, None, None, owner.release(), null()) };
-    assert!(unsafe { error_from_array_stream(&raw mut stateless, &raw mut status) }.is_null());
-    assert_eq!(status, 0xEE);
-}
-
-/// The stream owns the returned error, so a host may keep reading it between callbacks. Only Miri
-/// can observe a callback invalidating it.
-#[test]
-fn an_exported_error_stays_readable_across_later_callbacks() {
-    let mut stream = error_stream(ArrowError::MemoryError("no room".to_owned()));
-    let mut array = FFI_ArrowArray::empty();
-    unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut array) };
-    let exported = unsafe { error_from_array_stream(&raw mut stream, null()) };
-
-    let mut schema = FFI_ArrowSchema::empty();
-    unsafe { stream.get_schema().unwrap()(&raw mut stream, &raw mut schema) };
-    assert!(!unsafe { (*exported).message }.is_null());
-}
-
-#[test]
-fn contains_reader_panics_in_get_next() {
-    let mut stream = export_reader(Box::new(PanickingReader));
-    let mut out = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        EINVAL
-    );
-    let message = unsafe { CStr::from_ptr(stream.get_last_error().unwrap()(&raw mut stream)) }
-        .to_str()
-        .unwrap();
-    assert!(message.contains("next contains a NUL: ?"), "{message}");
-
-    // A reader that panicked is not entered again.
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        EINVAL
-    );
-}
-
-/// The C++ driver manager writes `private_driver` into the returned error, so a later call must
-/// keep it.
-#[test]
-fn a_stream_error_keeps_the_private_driver_the_manager_wrote() {
-    let vtable = 0x5eed_usize as *const super::super::abi::AdbcDriver;
-    let mut stream = error_stream(ArrowError::MemoryError("no room".to_owned()));
-    let mut out = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) },
-        ENOMEM
-    );
-
-    let exported = unsafe { error_from_array_stream(&raw mut stream, null()) };
-    unsafe { (*exported.cast_mut()).private_driver = vtable };
-    let exported = unsafe { error_from_array_stream(&raw mut stream, null()) };
-    assert_eq!(unsafe { (*exported).private_driver }, vtable);
-    unsafe { stream.release().unwrap()(&raw mut stream) };
-}
-
-/// A nonconforming host may release a stream twice or call saved callbacks after release.
-#[test]
-fn a_released_stream_survives_a_second_release_and_stale_callbacks() {
-    let batch =
-        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![1])) as ArrayRef)])
-            .unwrap();
-    let schema = batch.schema();
-    let mut stream = export_reader(Box::new(RecordBatchIterator::new(
-        std::iter::once(Ok(batch)),
-        schema,
-    )));
-    let (get_next, get_schema, get_last_error, release) = (
-        stream.get_next().unwrap(),
-        stream.get_schema().unwrap(),
-        stream.get_last_error().unwrap(),
-        stream.release().unwrap(),
-    );
-
-    unsafe { release(&raw mut stream) };
-    assert!(stream.private_data().is_null());
-    assert!(stream.get_next().is_none());
-    assert!(stream.get_schema().is_none());
-    assert!(stream.release().is_none());
-
-    // A second release is a no-op.
-    unsafe { release(&raw mut stream) };
-    assert!(stream.private_data().is_null());
-
-    // Saved callbacks report EINVAL or no error.
-    let mut array = FFI_ArrowArray::empty();
-    let mut out_schema = FFI_ArrowSchema::empty();
-    assert_eq!(unsafe { get_next(&raw mut stream, &raw mut array) }, EINVAL);
-    assert_eq!(
-        unsafe { get_schema(&raw mut stream, &raw mut out_schema) },
-        EINVAL
-    );
-    assert!(unsafe { get_last_error(&raw mut stream) }.is_null());
-    // Likewise for a null stream.
-    assert_eq!(unsafe { get_next(null(), &raw mut array) }, EINVAL);
-    assert_eq!(unsafe { get_schema(null(), &raw mut out_schema) }, EINVAL);
-    assert!(unsafe { get_last_error(null()) }.is_null());
-    unsafe { release(null()) };
-}
-
-/// After a successful read, neither `get_last_error` nor `AdbcErrorFromArrayStream` reports the
-/// earlier failure.
-#[test]
-fn a_successful_read_clears_the_previous_failure() {
-    use super::super::abi::ADBC_STATUS_OK;
-
-    let batch =
-        RecordBatch::try_from_iter([("value", Arc::new(Int64Array::from(vec![7])) as ArrayRef)])
-            .unwrap();
-    let schema = batch.schema();
-    let mut stream = export_reader(Box::new(RecordBatchIterator::new(
-        std::iter::once(Ok(batch)),
-        schema,
-    )));
-
-    // Fail with a null output.
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, null()) },
-        EINVAL
-    );
-    assert!(!unsafe { stream.get_last_error().unwrap()(&raw mut stream) }.is_null());
-
-    let mut array = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut array) },
-        0
-    );
-    assert!(unsafe { stream.get_last_error().unwrap()(&raw mut stream) }.is_null());
-
-    let mut status: AdbcStatusCode = 0xEE;
-    let exported = unsafe { error_from_array_stream(&raw mut stream, &raw mut status) };
-    assert_eq!(status, ADBC_STATUS_OK);
-    assert!(unsafe { (*exported).message.is_null() });
-
-    unsafe { array.release().unwrap()(&raw mut array) };
-    unsafe { stream.release().unwrap()(&raw mut stream) };
-}
-
-/// `get_schema` may be called at any time and consumes nothing, so it must not clear a read
-/// failure the caller has yet to report.
-#[test]
-fn reading_the_schema_after_a_failed_read_keeps_the_failure() {
-    use super::super::abi::ADBC_STATUS_CANCELLED;
-
-    let error = Error::with_message_and_status("the query was cancelled", Status::Cancelled);
-    let mut stream = error_stream(ArrowError::ExternalError(Box::new(error)));
-
-    let mut array = FFI_ArrowArray::empty();
-    assert_eq!(
-        unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut array) },
-        ECANCELED
-    );
-
-    let mut schema = FFI_ArrowSchema::empty();
-    assert_eq!(
-        unsafe { stream.get_schema().unwrap()(&raw mut stream, &raw mut schema) },
-        0,
-        "the schema is still readable after a failed read"
-    );
-
-    let pending = unsafe { stream.get_last_error().unwrap()(&raw mut stream) };
-    assert!(
-        !pending.is_null(),
-        "the read failure was cleared by get_schema"
-    );
-    let message = unsafe { CStr::from_ptr(pending) }.to_str().unwrap();
-    assert!(message.contains("the query was cancelled"), "{message}");
-
-    let mut status: AdbcStatusCode = 0xEE;
-    let exported = unsafe { error_from_array_stream(&raw mut stream, &raw mut status) };
-    assert_eq!(
-        status, ADBC_STATUS_CANCELLED,
-        "the read failure was reported as ADBC_STATUS_OK"
-    );
-    assert!(!unsafe { (*exported).message.is_null() });
-
-    unsafe { stream.release().unwrap()(&raw mut stream) };
-}
-
-#[test]
-fn contains_panicking_payloads_in_callbacks_and_release() {
-    use crate::ffi::test_support::PanicOnDrop;
-
-    struct Reader;
-
+fn a_panicking_reader_fails_the_stream() {
+    struct Reader(fn());
     impl Iterator for Reader {
         type Item = Result<RecordBatch, ArrowError>;
-
         fn next(&mut self) -> Option<Self::Item> {
-            std::panic::panic_any(PanicOnDrop)
+            self.0();
+            None
         }
     }
-
     impl RecordBatchReader for Reader {
         fn schema(&self) -> SchemaRef {
-            std::panic::panic_any(PanicOnDrop)
+            self.0();
+            batch().schema()
         }
     }
-
     impl Drop for Reader {
         fn drop(&mut self) {
-            std::panic::panic_any(PanicOnDrop)
+            self.0();
         }
     }
-
-    for schema_callback in [false, true] {
-        let mut stream = export_reader(Box::new(Reader));
-        let code = if schema_callback {
-            let mut out = FFI_ArrowSchema::empty();
-            unsafe { stream.get_schema().unwrap()(&raw mut stream, &raw mut out) }
-        } else {
-            let mut out = FFI_ArrowArray::empty();
-            unsafe { stream.get_next().unwrap()(&raw mut stream, &raw mut out) }
-        };
-        assert_eq!(code, EINVAL);
-        let message = unsafe { CStr::from_ptr(stream.get_last_error().unwrap()(&raw mut stream)) }
-            .to_str()
-            .unwrap();
-        assert!(message.contains("unknown panic payload"), "{message}");
-        let mut status = ADBC_STATUS_OK;
-        assert!(!unsafe { error_from_array_stream(&raw mut stream, &raw mut status) }.is_null());
+    let panics: [(fn(), _); 2] = [
+        (|| panic!("a NUL: \0"), "a NUL: ?"),
+        (
+            || std::panic::panic_any(PanicOnDrop),
+            "unknown panic payload",
+        ),
+    ];
+    for (panic, message) in panics {
+        let expected = format!("Uncaught panic in the Spanner Arrow stream: {message}");
+        let mut stream = export_reader(Box::new(Reader(panic)));
+        assert_eq!(read(&mut stream), (EINVAL, Some(expected.clone())));
+        let (status, _) = structured(&raw mut stream).unwrap();
         assert_eq!(status, AdbcStatusCode::from(Status::Internal));
-        unsafe { stream.release().unwrap()(&raw mut stream) };
-        assert!(stream.release().is_none());
-        assert!(stream.private_data().is_null());
+        // The reader isn't called again, which would replace the error.
+        assert_eq!(read(&mut stream), (EINVAL, Some(expected.clone())));
+
+        let mut stream = export_reader(Box::new(Reader(panic)));
+        let mut schema = FFI_ArrowSchema::empty();
+        let errno = unsafe { stream.get_schema().unwrap()(&raw mut stream, &raw mut schema) };
+        assert_eq!((errno, last_error(&mut stream)), (EINVAL, Some(expected)));
     }
 }

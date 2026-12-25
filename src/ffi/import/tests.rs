@@ -1,301 +1,129 @@
-use std::ffi::{c_char, c_int};
+use std::collections::VecDeque;
+use std::ffi::{CString, c_char};
 
 use adbc_core::error::Status;
 use arrow_array::ffi::to_ffi;
-use arrow_array::{ArrayRef, Int64Array, RecordBatchIterator};
+use arrow_array::{
+    BinaryViewArray, FixedSizeListArray, Int64Array, LargeListArray, ListArray, NullArray,
+    make_array,
+};
+use arrow_buffer::{NullBuffer, OffsetBuffer};
+use arrow_schema::Field;
+use libc::EIO;
 
 use super::*;
 use crate::ffi::test_support::null;
 
-#[test]
-fn imported_batches_preserve_rows_and_buffers_after_inputs_are_released() {
-    use arrow_schema::Field;
-
-    for fields in [vec![], vec![Field::new("value", DataType::Int64, true)]] {
-        let columns = if fields.is_empty() {
-            vec![]
-        } else {
-            vec![Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef]
-        };
-        let expected = RecordBatch::try_new_with_options(
-            Arc::new(Schema::new(fields)),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(3)),
-        )
-        .unwrap();
-        let (mut values, mut schema) =
-            to_ffi(&StructArray::from(expected.clone()).to_data()).unwrap();
-        let batch = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap();
-        assert!(values.release().is_none());
-        assert!(schema.release().is_none());
-        drop(values);
-        drop(schema);
-        assert_eq!(batch, expected);
-        assert_eq!(batch.num_rows(), 3);
-    }
+/// A stream that sends what it is given, or fails with an error code.
+#[derive(Default)]
+struct Producer {
+    schema: Option<std::result::Result<FFI_ArrowSchema, c_int>>,
+    /// Ends once this is empty.
+    arrays: VecDeque<std::result::Result<FFI_ArrowArray, c_int>>,
+    error: Option<CString>,
 }
 
-#[test]
-fn imported_batches_reject_non_structs_and_top_level_null_rows() {
-    use arrow_schema::Field;
-
-    for (data, expected) in [
-        (
-            Int64Array::from(vec![1]).to_data(),
-            "must be a struct array",
-        ),
-        (
-            StructArray::new_null(vec![Field::new("value", DataType::Int64, true)].into(), 1)
-                .to_data(),
-            "top-level null rows",
-        ),
-    ] {
-        let (mut values, mut schema) = to_ffi(&data).unwrap();
-        let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
-        assert_eq!(failure.status, Status::InvalidArguments);
-        assert!(failure.message.contains(expected), "{failure}");
-        assert!(values.release().is_none());
-        assert!(schema.release().is_none());
-    }
-}
-
-type GetSchema = unsafe extern "C" fn(*mut FFI_ArrowArrayStream, *mut FFI_ArrowSchema) -> c_int;
-type GetNext = unsafe extern "C" fn(*mut FFI_ArrowArrayStream, *mut FFI_ArrowArray) -> c_int;
-type GetLastError = unsafe extern "C" fn(*mut FFI_ArrowArrayStream) -> *const c_char;
-
-/// Rebuild `stream` with the given callbacks swapped in, keeping its private data and release.
-fn replace_callbacks(
-    stream: FFI_ArrowArrayStream,
-    get_schema: Option<GetSchema>,
-    get_next: Option<GetNext>,
-    get_last_error: Option<GetLastError>,
-) -> FFI_ArrowArrayStream {
-    // The rebuilt stream takes over the private data.
-    let stream = std::mem::ManuallyDrop::new(stream);
-    // SAFETY: the replacements only ignore or write their outputs; the retained release still
-    // matches the retained private data.
-    unsafe {
-        FFI_ArrowArrayStream::new_unchecked(
-            get_schema.or(stream.get_schema()),
-            get_next.or(stream.get_next()),
-            get_last_error.or(stream.get_last_error()),
-            stream.release(),
-            stream.private_data(),
-        )
-    }
-}
-
-#[test]
-fn bound_stream_schema_failures_preserve_diagnostics_and_release_ownership() {
-    unsafe extern "C" fn failed_schema(
-        _: *mut FFI_ArrowArrayStream,
-        _: *mut FFI_ArrowSchema,
-    ) -> std::ffi::c_int {
-        libc::EIO
-    }
-    unsafe extern "C" fn description(_: *mut FFI_ArrowArrayStream) -> *const c_char {
-        c"producer schema unavailable".as_ptr()
-    }
-    unsafe extern "C" fn no_description(_: *mut FFI_ArrowArrayStream) -> *const c_char {
-        null()
-    }
-    unsafe extern "C" fn released_schema(
-        _: *mut FFI_ArrowArrayStream,
-        _: *mut FFI_ArrowSchema,
-    ) -> std::ffi::c_int {
-        0
-    }
-
-    for (get_schema, get_last_error, expected) in [
-        (
-            failed_schema as unsafe extern "C" fn(_, _) -> _,
-            description as unsafe extern "C" fn(_) -> _,
-            "producer schema unavailable",
-        ),
-        (failed_schema, no_description, "no error description"),
-        (released_schema, no_description, "released schema"),
-    ] {
-        let lifetime = Arc::new(());
-        let retained = lifetime.clone();
-        let schema = Arc::new(Schema::empty());
-        let batch = RecordBatch::new_empty(schema.clone());
-        let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-            std::iter::once_with(move || {
-                drop(retained);
-                Ok(batch)
-            }),
-            schema,
-        )));
-        let mut stream = replace_callbacks(stream, Some(get_schema), None, Some(get_last_error));
-        assert_eq!(Arc::strong_count(&lifetime), 2);
-        let failure = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap_err();
-        assert_eq!(failure.status, Status::InvalidArguments);
-        assert!(failure.message.contains(expected), "{}", failure.message);
-        if expected != "released schema" {
-            assert!(failure.message.contains(&libc::EIO.to_string()));
+impl Producer {
+    fn into_stream(self) -> FFI_ArrowArrayStream {
+        unsafe fn producer<'a>(stream: *mut FFI_ArrowArrayStream) -> &'a mut Producer {
+            unsafe { &mut *(*stream).private_data().cast() }
         }
-        assert!(stream.release().is_none());
-        assert_eq!(Arc::strong_count(&lifetime), 1);
-    }
-}
-
-#[test]
-fn imported_stream_batches_preserve_schema_rows_and_buffers_after_release() {
-    use arrow_array::{RecordBatchOptions, RecordBatchReader};
-    use arrow_schema::{DataType, Field};
-
-    for fields in [vec![], vec![Field::new("value", DataType::Int64, true)]] {
-        let schema = Arc::new(
-            Schema::new(fields).with_metadata(std::collections::HashMap::from([(
-                "source".to_owned(),
-                "caller".to_owned(),
-            )])),
-        );
-        let columns = if schema.fields().is_empty() {
-            vec![]
-        } else {
-            vec![Arc::new(Int64Array::from(vec![Some(1), None, Some(3)])) as ArrayRef]
-        };
-        let batch = RecordBatch::try_new_with_options(
-            schema.clone(),
-            columns,
-            &RecordBatchOptions::new().with_row_count(Some(3)),
-        )
-        .unwrap();
-        let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-            [
-                Ok(RecordBatch::new_empty(schema.clone())),
-                Ok(batch.clone()),
-            ],
-            schema.clone(),
-        )));
-        let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
-        assert!(stream.release().is_none());
-        assert_eq!(reader.schema(), schema);
-        assert_eq!(reader.next().unwrap().unwrap().num_rows(), 0);
-        let found = reader.next().unwrap().unwrap();
-        assert_eq!(found, batch);
-        drop(batch);
-        assert!(reader.next().is_none());
-        assert!(reader.next().is_none());
-        drop(reader);
-        assert_eq!(found.num_rows(), 3);
-        assert_eq!(found.schema(), schema);
-        if !found.columns().is_empty() {
-            let values = found
-                .column(0)
-                .as_any()
-                .downcast_ref::<Int64Array>()
-                .unwrap();
-            assert_eq!(values, &Int64Array::from(vec![Some(1), None, Some(3)]));
+        unsafe fn send<T>(item: std::result::Result<T, c_int>, out: *mut T) -> c_int {
+            match item {
+                Ok(item) => unsafe { out.write(item) },
+                Err(code) => return code,
+            }
+            0
+        }
+        unsafe extern "C" fn get_schema(
+            stream: *mut FFI_ArrowArrayStream,
+            out: *mut FFI_ArrowSchema,
+        ) -> c_int {
+            unsafe { send(producer(stream).schema.take().unwrap(), out) }
+        }
+        unsafe extern "C" fn get_next(
+            stream: *mut FFI_ArrowArrayStream,
+            out: *mut FFI_ArrowArray,
+        ) -> c_int {
+            let next = unsafe { producer(stream) }.arrays.pop_front();
+            unsafe { send(next.unwrap_or(Ok(FFI_ArrowArray::empty())), out) }
+        }
+        unsafe extern "C" fn get_last_error(stream: *mut FFI_ArrowArrayStream) -> *const c_char {
+            let error = &unsafe { producer(stream) }.error;
+            error
+                .as_ref()
+                .map_or(null(), |error| error.as_ptr().cast_mut())
+        }
+        unsafe extern "C" fn release(stream: *mut FFI_ArrowArrayStream) {
+            unsafe {
+                drop(Box::<Producer>::from_raw((*stream).private_data().cast()));
+                stream.write(FFI_ArrowArrayStream::empty());
+            }
+        }
+        let data = Box::into_raw(Box::new(self));
+        unsafe {
+            FFI_ArrowArrayStream::new_unchecked(
+                Some(get_schema),
+                Some(get_next),
+                Some(get_last_error),
+                Some(release),
+                data.cast(),
+            )
         }
     }
 }
 
-#[test]
-fn imported_streams_reject_null_rows_and_mismatched_column_counts() {
-    use arrow_schema::{DataType, Field};
+/// Binds `data`, which need not have the type that the caller declares, as a batch and as the
+/// second one of a stream. The driver takes over both inputs, whether it accepts them or not.
+fn import(data: &ArrayData, declared: &DataType) -> [std::result::Result<RecordBatch, String>; 2] {
+    let schema = || FFI_ArrowSchema::try_from(declared).unwrap();
+    let array = |data| to_ffi(data).unwrap().0;
+    let (mut values, mut values_schema) = (array(data), schema());
+    let batch = unsafe { import_batch(&raw mut values, &raw mut values_schema) };
+    assert!(values.release().is_none() && values_schema.release().is_none());
+    let batch = batch.map_err(|error| {
+        assert_eq!(error.status, Status::InvalidArguments);
+        error.message
+    });
 
-    unsafe extern "C" fn null_row(
-        _: *mut FFI_ArrowArrayStream,
-        out: *mut FFI_ArrowArray,
-    ) -> std::ffi::c_int {
-        let array =
-            StructArray::new_null(vec![Field::new("value", DataType::Int64, true)].into(), 1);
-        let (array, _) = to_ffi(&array.to_data()).unwrap();
-        unsafe { std::ptr::write(out, array) };
-        0
-    }
-
-    for (fields, expected) in [
-        (vec![], "returned 1 columns, but its schema declares 0"),
-        (
-            vec![Field::new("value", DataType::Int64, true)],
-            "top-level null rows",
-        ),
-    ] {
-        let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-            std::iter::empty(),
-            Arc::new(Schema::new(fields)),
-        )));
-        let mut stream = replace_callbacks(stream, None, Some(null_row), None);
-        let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
-        let failure = reader.next().unwrap().unwrap_err();
-        assert!(failure.to_string().contains(expected), "{failure}");
-        assert!(reader.next().is_none());
-    }
-}
-
-/// A struct with one non-UTF-8 value, long enough to be stored out of line from its view.
-fn out_of_line_non_utf8_struct() -> arrow_data::ArrayData {
-    use arrow_array::BinaryViewArray;
-    use arrow_schema::{DataType, Field};
-
-    let values = BinaryViewArray::from_iter_values([[0xff_u8; 16].as_slice()]);
-    StructArray::new(
-        vec![Field::new("payload", DataType::BinaryView, false)].into(),
-        vec![Arc::new(values) as ArrayRef],
-        None,
-    )
-    .to_data()
-}
-
-/// Arrow's C importer skips validation, while safe accessors such as `StringViewArray::value`
-/// assume valid data, so a malformed import would be undefined behavior downstream.
-///
-/// An out-of-bounds view cannot be built through a safe API, so this sends `BinaryView` data
-/// under a `Utf8View` schema instead: the layouts are identical and only the UTF-8 invariant is
-/// broken.
-#[test]
-fn imported_arrays_are_validated_and_name_the_column_that_fails() {
-    use arrow_schema::{DataType, Field};
-
-    unsafe extern "C" fn non_utf8_view(
-        _: *mut FFI_ArrowArrayStream,
-        out: *mut FFI_ArrowArray,
-    ) -> std::ffi::c_int {
-        let (array, _) = to_ffi(&out_of_line_non_utf8_struct()).unwrap();
-        unsafe { std::ptr::write(out, array) };
-        0
-    }
-
-    let declared = vec![Field::new("payload", DataType::Utf8View, false)];
-    let (mut values, _) = to_ffi(&out_of_line_non_utf8_struct()).unwrap();
-    let mut schema = FFI_ArrowSchema::try_from(&DataType::Struct(declared.clone().into())).unwrap();
-    let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
-    assert_eq!(failure.status, Status::InvalidArguments);
-    assert!(
-        failure.message.contains(r#"column "payload" is invalid"#),
-        "{failure}"
-    );
-    assert!(failure.message.contains("non-UTF-8"), "{failure}");
-    assert!(values.release().is_none());
-    assert!(schema.release().is_none());
-
-    let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-        std::iter::empty(),
-        Arc::new(Schema::new(declared)),
-    )));
-    let mut stream = replace_callbacks(stream, None, Some(non_utf8_view), None);
+    let empty = ArrayData::new_empty(declared);
+    let producer = Producer {
+        schema: Some(Ok(schema())),
+        arrays: [Ok(array(&empty)), Ok(array(data))].into(),
+        error: None,
+    };
+    let mut stream = producer.into_stream();
     let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
-    let failure = reader.next().unwrap().unwrap_err().to_string();
-    assert!(
-        failure.contains(r#"column "payload" is invalid"#),
-        "{failure}"
-    );
-    assert!(failure.contains("non-UTF-8"), "{failure}");
+    assert!(stream.release().is_none());
+    assert_eq!(reader.next().unwrap().unwrap().num_rows(), 0);
+    let next = reader.next().unwrap().map_err(|error| error.to_string());
     assert!(reader.next().is_none());
+    [batch, next]
+}
+
+fn fields(types: &[DataType]) -> Fields {
+    let field = |data_type: &DataType| Field::new("c", data_type.clone(), true);
+    types.iter().map(field).collect()
+}
+
+fn structs(rows: usize, columns: Vec<ArrayData>) -> ArrayData {
+    let types: Vec<_> = columns
+        .iter()
+        .map(|column| column.data_type().clone())
+        .collect();
+    let builder = ArrayData::builder(DataType::Struct(fields(&types))).len(rows);
+    unsafe { builder.child_data(columns).build_unchecked() }
+}
+
+fn ints() -> ArrayData {
+    Int64Array::from(vec![Some(1), None, Some(3)]).into_data()
 }
 
 /// Polars exports Null arrays with one buffer, a null validity bitmap, and other producers export
 /// them with none. A struct without fields has the first layout, so this sends some where the
 /// schema declares Null. One that is declared as a struct stays one.
 #[test]
-fn null_arrays_are_imported_with_and_without_a_validity_buffer() {
-    use arrow_array::{FixedSizeListArray, LargeListArray, ListArray, NullArray, make_array};
-    use arrow_buffer::{NullBuffer, OffsetBuffer};
-    use arrow_schema::Field;
-
+fn bound_data_keeps_its_rows() {
     fn one_buffer(len: usize) -> ArrayData {
         StructArray::new_empty_fields(len, None).into_data()
     }
@@ -306,15 +134,16 @@ fn null_arrays_are_imported_with_and_without_a_validity_buffer() {
     fn columns(nulls: fn(usize) -> ArrayData) -> Vec<ArrayData> {
         let item = Arc::new(Field::new_list_field(nulls(0).data_type().clone(), true));
         let values = make_array(nulls(3));
+        let offsets = [0, 1, 2];
         let list = ListArray::new(
             item.clone(),
-            OffsetBuffer::from_lengths([0, 1, 2]),
+            OffsetBuffer::from_lengths(offsets),
             values.clone(),
             None,
         );
         let large_list = LargeListArray::new(
             item.clone(),
-            OffsetBuffer::from_lengths([0, 1, 2]),
+            OffsetBuffer::from_lengths(offsets),
             values.clone(),
             None,
         );
@@ -326,116 +155,186 @@ fn null_arrays_are_imported_with_and_without_a_validity_buffer() {
             FixedSizeListArray::new(item, 1, values, None).into_data(),
         ]
     }
-    fn batch(nulls: fn(usize) -> ArrayData) -> ArrayData {
-        let columns = [columns(nulls), columns(no_buffers), vec![one_buffer(3)]].concat();
-        let fields = columns
-            .iter()
-            .map(|column| Field::new("column", column.data_type().clone(), true))
-            .collect();
-        ArrayData::builder(DataType::Struct(fields))
-            .len(3)
-            .child_data(columns)
-            .build()
-            .unwrap()
-    }
-    unsafe extern "C" fn next_batch(
-        _: *mut FFI_ArrowArrayStream,
-        out: *mut FFI_ArrowArray,
-    ) -> c_int {
-        let (array, _) = to_ffi(&batch(one_buffer)).unwrap();
-        unsafe { std::ptr::write(out, array) };
-        0
-    }
-
-    let expected = RecordBatch::from(StructArray::from(batch(no_buffers)));
-    let (mut values, _) = to_ffi(&batch(one_buffer)).unwrap();
+    let polars = structs(
+        3,
+        [
+            columns(one_buffer),
+            columns(no_buffers),
+            vec![one_buffer(3)],
+        ]
+        .concat(),
+    );
+    let nulls = structs(
+        3,
+        [
+            columns(no_buffers),
+            columns(no_buffers),
+            vec![one_buffer(3)],
+        ]
+        .concat(),
+    );
+    let (values, _) = to_ffi(&polars).unwrap();
     assert_eq!([0, 5].map(|i| values.child(i).num_buffers()), [1, 0]);
     assert_eq!([1, 6].map(|i| values.child(i).offset()), [2, 2]);
-    let mut schema = FFI_ArrowSchema::try_from(expected.schema().as_ref()).unwrap();
-    let found = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap();
-    assert_eq!(found, expected);
-
-    let stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-        std::iter::empty(),
-        expected.schema(),
-    )));
-    let mut stream = replace_callbacks(stream, None, Some(next_batch), None);
-    let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
-    assert_eq!(reader.next().unwrap().unwrap(), expected);
-
-    // Any other buffer is still refused, because arrow-rs may read it.
-    let bitmap = StructArray::new_empty_fields(3, Some(NullBuffer::new_null(3)));
-    let sent = StructArray::from(vec![(
-        Arc::new(Field::new("column", bitmap.data_type().clone(), true)),
-        Arc::new(bitmap) as ArrayRef,
-    )]);
-    let declared = DataType::Struct(vec![Field::new("column", DataType::Null, true)].into());
-    let (mut values, _) = to_ffi(&sent.into_data()).unwrap();
-    let mut schema = FFI_ArrowSchema::try_from(&declared).unwrap();
-    let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
-    assert!(failure.message.contains("expect buffer"), "{failure}");
+    for (data, expected) in [
+        (structs(3, vec![]), structs(3, vec![])),
+        (structs(3, vec![ints()]), structs(3, vec![ints()])),
+        (polars, nulls),
+    ] {
+        let declared = expected.data_type().clone();
+        let batch = RecordBatch::from(StructArray::from(expected));
+        assert_eq!(import(&data, &declared), [Ok(batch.clone()), Ok(batch)]);
+    }
 }
 
-/// Arrow's importer asserts that a struct's children match its fields, at every nesting level.
-/// The top-level count is checked before import, but a nested mismatch reaches the importer.
+/// Arrow imports data without validating it, and then asserts that a struct has the declared
+/// fields, at any depth. A panic would make the statement unusable.
 #[test]
-fn a_nested_column_that_disagrees_with_the_bound_schema_is_an_error_not_a_panic() {
-    use arrow_array::RecordBatchReader;
-    use arrow_schema::{DataType, Field, Fields};
-
-    let x = Field::new("x", DataType::Int64, false);
-    let y = Field::new("y", DataType::Int64, false);
-    let declared = Arc::new(Schema::new(vec![Field::new(
-        "a",
-        DataType::Struct(Fields::from(vec![x.clone()])),
-        false,
-    )]));
-    let wider = StructArray::new(
-        Fields::from(vec![x, y]),
-        vec![
-            Arc::new(Int64Array::from(vec![1])) as ArrayRef,
-            Arc::new(Int64Array::from(vec![2])) as ArrayRef,
-        ],
-        None,
-    );
-    let actual = Arc::new(Schema::new(vec![Field::new(
-        "a",
-        wider.data_type().clone(),
-        false,
-    )]));
-    let batch = RecordBatch::try_new(actual, vec![Arc::new(wider) as ArrayRef]).unwrap();
-    // `RecordBatchIterator` does not check its batches against the schema it reports.
-    let mut stream = FFI_ArrowArrayStream::new(Box::new(RecordBatchIterator::new(
-        [Ok(batch)],
-        declared.clone(),
-    )));
-    let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
-    assert_eq!(reader.schema(), declared);
-    let failure = reader.next().unwrap().unwrap_err().to_string();
-    assert!(failure.contains("invalid Arrow array"), "{failure}");
-    assert!(reader.next().is_none());
-}
-
-/// A fixed-size list whose value count overflows a `usize` must fail the import without a panic
-/// reaching `with_state`, where it would poison the statement.
-#[test]
-fn a_fixed_size_list_whose_value_count_overflows_is_an_error() {
-    use arrow_schema::Field;
-
-    let rows = 1 << 40;
+fn malformed_data_is_refused() {
+    let binary = BinaryViewArray::from_iter_values([[0xff_u8; 16]]).into_data();
+    let pair = structs(3, vec![ints(), ints()]);
+    let bitmap = StructArray::new_empty_fields(3, Some(NullBuffer::new_null(3))).into_data();
+    let null_row = StructArray::new_null(fields(&[DataType::Int64]), 1).into_data();
     let item = Arc::new(Field::new_list_field(DataType::Int64, true));
-    let list_type = DataType::FixedSizeList(item, i32::MAX);
-    let builder = ArrayData::builder(list_type.clone())
-        .len(rows)
-        .child_data(vec![Int64Array::from(vec![1]).to_data()]);
-    let list = unsafe { builder.build_unchecked() };
-    let fields = vec![Field::new("list", list_type, true)];
-    let builder = ArrayData::builder(DataType::Struct(fields.into()))
-        .len(rows)
-        .child_data(vec![list]);
-    let (mut values, mut schema) = to_ffi(&unsafe { builder.build_unchecked() }).unwrap();
+    let huge_type = DataType::FixedSizeList(item, i32::MAX);
+    let huge = ArrayData::builder(huge_type.clone()).len(1 << 40);
+    let huge = unsafe { huge.child_data(vec![ints()]).build_unchecked() };
+    let one = DataType::Struct(fields(&[DataType::Int64]));
+    for (data, declared, problems) in [
+        (null_row, DataType::Int64, ["top-level null rows"; 2]),
+        // The layout of the declared type is the same.
+        (
+            structs(1, vec![binary]),
+            DataType::Utf8View,
+            [r#"column "c" is invalid: "#; 2],
+        ),
+        (
+            pair.clone(),
+            DataType::Int64,
+            [
+                "invalid Arrow array",
+                "returned 2 columns, but its schema declares 1",
+            ],
+        ),
+        (structs(3, vec![pair]), one, ["invalid Arrow array"; 2]),
+        (
+            structs(1 << 40, vec![huge]),
+            huge_type,
+            ["nteger overflow"; 2],
+        ),
+        // Arrow may read a bitmap that is there.
+        (
+            structs(3, vec![bitmap]),
+            DataType::Null,
+            ["expect buffer"; 2],
+        ),
+    ] {
+        let declared = DataType::Struct(fields(&[declared]));
+        for (result, problem) in std::iter::zip(import(&data, &declared), problems) {
+            let message = result.unwrap_err();
+            assert!(message.contains(problem), "{message}");
+        }
+    }
 
-    let failure = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
-    let message = failure.message.to_lowercase();
-    assert!(message.contains("integer overflow"), "{failure}");
+    let (mut values, mut schema) = to_ffi(&ints()).unwrap();
+    let error = unsafe { import_batch(&raw mut values, &raw mut schema) }.unwrap_err();
+    assert!(
+        error.message.ends_with("must be a struct array, not Int64"),
+        "{error}"
+    );
+}
+
+/// Inputs without the callbacks that the driver needs stay with the caller.
+#[test]
+fn a_released_or_incomplete_input_is_refused() {
+    let batch = |values: *mut _, schema: *mut _| unsafe { import_batch(values, schema) }.map(drop);
+    let (mut values, mut schema) = to_ffi(&structs(3, vec![])).unwrap();
+    let (values, schema) = (&raw mut values, &raw mut schema);
+    let mut released = (FFI_ArrowArray::empty(), FFI_ArrowSchema::empty());
+    let mut results = vec![
+        (batch(null(), schema), "values must not be null"),
+        (batch(values, null()), "schema must not be null"),
+        (
+            batch(&raw mut released.0, schema),
+            "values has already been released",
+        ),
+        (
+            batch(values, &raw mut released.1),
+            "schema has already been released",
+        ),
+    ];
+    batch(values, schema).unwrap();
+
+    let stream = |stream: *mut _| unsafe { BoundStreamReader::from_raw(stream) }.map(drop);
+    results.push((stream(null()), "stream must not be null"));
+    let mut empty = FFI_ArrowArrayStream::empty();
+    results.push((stream(&raw mut empty), "stream has already been released"));
+    for (missing, problem) in [
+        "stream is missing its get_schema callback",
+        "stream is missing its get_next callback",
+        "stream is missing its get_last_error callback",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let complete = std::mem::ManuallyDrop::new(Producer::default().into_stream());
+        let mut incomplete = unsafe {
+            FFI_ArrowArrayStream::new_unchecked(
+                complete.get_schema().filter(|_| missing != 0),
+                complete.get_next().filter(|_| missing != 1),
+                complete.get_last_error().filter(|_| missing != 2),
+                complete.release(),
+                complete.private_data(),
+            )
+        };
+        results.push((stream(&raw mut incomplete), problem));
+        assert!(incomplete.release().is_some());
+    }
+    for (result, problem) in results {
+        let error = result.unwrap_err();
+        assert_eq!(
+            (error.status, &*error.message),
+            (Status::InvalidArguments, problem)
+        );
+    }
+}
+
+#[test]
+fn a_failing_stream_reports_the_producers_error() {
+    let schema = Schema::empty();
+    let schema = || FFI_ArrowSchema::try_from(&schema).unwrap();
+    let failed = |callback, detail| {
+        format!("bound Arrow C stream {callback} failed with error code {EIO}: {detail}")
+    };
+    for (error, detail) in [
+        (Some(c"disk full"), "disk full"),
+        (None, "producer supplied no error description"),
+    ] {
+        let producer = |schema| Producer {
+            schema: Some(schema),
+            arrays: [Err(EIO)].into(),
+            error: error.map(CString::from),
+        };
+        for (schema, message) in [
+            (Err(EIO), failed("get_schema", detail)),
+            (
+                Ok(FFI_ArrowSchema::empty()),
+                "bound stream get_schema returned a released schema".to_owned(),
+            ),
+        ] {
+            let mut stream = producer(schema).into_stream();
+            let error = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap_err();
+            assert_eq!(
+                (error.status, error.message),
+                (Status::InvalidArguments, message)
+            );
+            assert!(stream.release().is_none());
+        }
+
+        let mut stream = producer(Ok(schema())).into_stream();
+        let mut reader = unsafe { BoundStreamReader::from_raw(&raw mut stream) }.unwrap();
+        let error = reader.next().unwrap().unwrap_err().to_string();
+        assert!(error.ends_with(&failed("get_next", detail)), "{error}");
+        assert!(reader.next().is_none());
+    }
 }

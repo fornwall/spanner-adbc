@@ -1,116 +1,137 @@
-//! Tests that load the exported entry point through `adbc_driver_manager`, as a host would.
-//!
-//! They stop at the database, since `AdbcConnectionInit` opens a session with a real RPC.
-//! Connection and statement round trips run against a backend in `tests/integration.rs` and
-//! `tests/ffi_lifecycle.rs`.
+//! The driver as a host sees it: through `adbc_driver_manager`, which has its own transcription of
+//! the C header, and with a mock server behind it.
 
 use std::ffi::{c_int, c_void};
+use std::sync::mpsc::channel;
 
 use adbc_core::error::Status;
-use adbc_core::options::{AdbcVersion, OptionDatabase};
-use adbc_core::{Database, Driver, Optionable};
-use adbc_driver_manager::ManagedDriver;
+use adbc_core::options::{AdbcVersion, ObjectDepth, OptionConnection, OptionDatabase, OptionValue};
+use adbc_core::schemas::{GET_STATISTIC_NAMES_SCHEMA, GET_TABLE_TYPES_SCHEMA};
+use adbc_core::{Connection, Database, Driver, Optionable, Statement};
+use adbc_driver_manager::{ManagedConnection, ManagedDriver};
+use prost_types::Value;
 
 use super::abi::{AdbcError, AdbcStatusCode};
+use crate::mock_server::{DATABASE_URI, MockServer, Script, assert_no_emulator_host, sent, serve};
+use crate::{OPTION_EMULATOR, OPTION_ENDPOINT, OPTION_RPC_TIMEOUT_QUERY};
 
-fn load_driver() -> ManagedDriver {
+fn connect(server: &MockServer) -> ManagedConnection {
+    assert_no_emulator_host();
     // `load_static` wants `adbc_ffi`'s init function type. Ours differs only in the error
     // pointer's type, and both error structs have the same `#[repr(C)]` layout.
     type OurInit = unsafe extern "C" fn(c_int, *mut c_void, *mut AdbcError) -> AdbcStatusCode;
     let ours: OurInit = super::AdbcSpannerInit;
     let init: adbc_ffi::FFI_AdbcDriverInitFunc = unsafe { std::mem::transmute(ours) };
-    ManagedDriver::load_static(&init, AdbcVersion::V110).unwrap()
+    let mut driver = ManagedDriver::load_static(&init, AdbcVersion::V110).unwrap();
+    let database = driver.new_database_with_opts([
+        (OptionDatabase::Uri, DATABASE_URI.into()),
+        (OPTION_ENDPOINT.into(), server.endpoint.as_str().into()),
+        (OPTION_EMULATOR.into(), "true".into()),
+    ]);
+    database.unwrap().new_connection().unwrap()
 }
 
-/// An emulator-mode database pointed at an endpoint nothing listens on. `AdbcDatabaseInit` makes
-/// no network calls, so no backend or credentials are needed.
-fn anonymous_database() -> impl Database {
-    load_driver()
-        .new_database_with_opts([
-            (
-                OptionDatabase::Uri,
-                "spanner:///projects/a-project/instances/an-instance/databases/a-database".into(),
-            ),
-            (
-                OptionDatabase::Other(crate::OPTION_ENDPOINT.to_owned()),
-                "http://127.0.0.1:1".into(),
-            ),
-            (
-                OptionDatabase::Other(crate::OPTION_EMULATOR.to_owned()),
-                "true".into(),
-            ),
-        ])
-        .unwrap()
-}
-
+/// The compiler only notices a function in the wrong slot, or an argument in the wrong place, if
+/// their types differ.
 #[test]
-fn exported_driver_database_options_round_trip() {
-    let mut database = anonymous_database();
-    assert_eq!(
-        database
-            .get_option_string(OptionDatabase::Other(crate::OPTION_ENDPOINT.to_owned()))
-            .unwrap(),
-        "http://127.0.0.1:1"
-    );
+fn functions_and_arguments_of_the_same_type_are_not_swapped() {
+    let server = serve(Script::default());
+    let mut connection = connect(&server);
+    let types = connection.get_table_types().unwrap();
+    assert_eq!(types.schema(), *GET_TABLE_TYPES_SCHEMA);
+    let names = connection.get_statistic_names().unwrap();
+    assert_eq!(names.schema(), *GET_STATISTIC_NAMES_SCHEMA);
 
-    // Set after `Init`.
-    database
-        .set_option(
-            OptionDatabase::Other(crate::OPTION_ENDPOINT.to_owned()),
-            "http://127.0.0.1:2".into(),
-        )
-        .unwrap();
-    assert_eq!(
-        database
-            .get_option_string(OptionDatabase::Other(crate::OPTION_ENDPOINT.to_owned()))
-            .unwrap(),
-        "http://127.0.0.1:2"
-    );
-}
-
-#[test]
-fn exported_driver_reports_unknown_options_with_a_message() {
-    let mut driver = load_driver();
-    let database = driver.new_database_with_opts([(
-        OptionDatabase::Uri,
-        "spanner:///projects/a-project/instances/an-instance/databases/a-database".into(),
-    )]);
-    let database = database.unwrap();
-    let error = database
-        .get_option_string(OptionDatabase::Other("spanner.nope".into()))
-        .unwrap_err();
-    assert!(!error.message.is_empty(), "the message must survive export");
-}
-
-/// Options are stored as strings: `get_option_bytes` returns the bytes, while the int and double
-/// getters parse them and report `InvalidArguments` for a non-number.
-#[test]
-fn exported_driver_option_getters_reinterpret_the_stored_string() {
-    let database = anonymous_database();
-    let endpoint = OptionDatabase::Other(crate::OPTION_ENDPOINT.to_owned());
-
-    assert_eq!(
-        database.get_option_bytes(endpoint.clone()).unwrap(),
-        b"http://127.0.0.1:1".to_vec()
-    );
-    for (label, error) in [
-        (
-            "string option through get_option_int",
-            database.get_option_int(endpoint.clone()).unwrap_err(),
-        ),
-        (
-            "string option through get_option_double",
-            database.get_option_double(endpoint.clone()).unwrap_err(),
-        ),
-    ] {
-        assert_eq!(error.status, Status::InvalidArguments, "{label}");
-        assert!(!error.message.is_empty(), "{label}");
+    let (all, types) = (ObjectDepth::All, Some(vec!["VIEW"]));
+    let (d, s, t) = (Some("d"), Some("s"), Some("t"));
+    let objects = connection.get_objects(all, d, s, t, types, Some("c"));
+    assert_eq!(objects.unwrap().next().unwrap().unwrap().num_rows(), 1);
+    connection.get_table_schema(d, s, "t").unwrap();
+    // The server sends no statistics, which the driver finds out last.
+    assert!(connection.get_statistics(d, s, t, true).is_err());
+    for query in server.queries.take() {
+        for (name, value) in query.params.unwrap_or_default().fields {
+            let expected = match name.as_str() {
+                "types" => vec![Value::from("VIEW")].into(),
+                name => name[..1].into(),
+            };
+            assert_eq!(value, expected, "{name} in {}", query.sql);
+        }
     }
 
-    // adbc.h's documented failure for a key with no value.
-    let unset = OptionDatabase::Other(crate::OPTION_KEYFILE.to_owned());
-    assert_eq!(
-        database.get_option_string(unset).unwrap_err().status,
-        Status::NotFound
-    );
+    let mut statement = connection.new_statement().unwrap();
+    let unprepared = statement.prepare().unwrap_err();
+    assert_eq!(unprepared.status, Status::InvalidState);
+    statement.set_sql_query("SELECT @p").unwrap();
+    statement.prepare().unwrap();
+    let parameters = statement.get_parameter_schema().unwrap();
+    assert_eq!(parameters.field(0).name(), "p");
+    let results = statement.execute_schema().unwrap();
+    assert_eq!(results.field(0).name(), "c");
+
+    let autocommit = OptionConnection::AutoCommit;
+    connection.set_option(autocommit, "false".into()).unwrap();
+    statement.set_sql_query("DELETE FROM t WHERE TRUE").unwrap();
+    server.queries.take();
+    statement.execute_update().unwrap();
+    connection.rollback().unwrap();
+    connection.commit().unwrap();
+    assert!(server.is_idle());
+    statement.execute_update().unwrap();
+    connection.commit().unwrap();
+    server.commits.one();
+}
+
+#[test]
+fn options_have_four_types() {
+    let server = serve(Script::default());
+    let mut statement = connect(&server).new_statement().unwrap();
+    let key = || OPTION_RPC_TIMEOUT_QUERY.into();
+    for (value, stored) in [("1".into(), 1), (2.into(), 2), (3.0.into(), 3)] {
+        statement.set_option(key(), value).unwrap();
+        let text = stored.to_string();
+        assert_eq!(statement.get_option_string(key()).unwrap(), text);
+        assert_eq!(statement.get_option_bytes(key()).unwrap(), text.as_bytes());
+        assert_eq!(statement.get_option_int(key()).unwrap(), stored);
+        assert_eq!(statement.get_option_double(key()).unwrap(), stored as f64);
+    }
+    let bytes = OptionValue::Bytes(b"four".into());
+    let error = statement.set_option(key(), bytes).unwrap_err();
+    assert_eq!(error.status, Status::InvalidArguments);
+    assert!(error.message.contains("bytes"), "{error}");
+}
+
+/// The server holds its answers back, so only a cancel can end the calls.
+#[test]
+fn a_cancel_ends_the_waiting_call_of_a_statement_and_of_a_connection() {
+    let (arrived, held) = channel();
+    let server = serve(Script {
+        query: Box::new(move |_, _| {
+            let (answer, response) = sent([]);
+            arrived.send(answer).unwrap();
+            Ok(response)
+        }),
+        ..Default::default()
+    });
+    let mut connection = connect(&server);
+    let mut statement = connection.new_statement().unwrap();
+    statement.set_sql_query("SELECT 1").unwrap();
+    let handles = [
+        statement.get_cancel_handle(),
+        connection.get_cancel_handle(),
+    ];
+    std::thread::scope(|scope| {
+        let answers = scope.spawn(move || {
+            handles.map(|handle| {
+                let answer = held.recv().unwrap();
+                handle.try_cancel().unwrap();
+                answer
+            })
+        });
+        let query = statement.execute_update();
+        assert_eq!(query.unwrap_err().status, Status::Cancelled);
+        let lookup = connection.get_table_schema(None, None, "t");
+        assert_eq!(lookup.unwrap_err().status, Status::Cancelled);
+        answers.join().unwrap();
+    });
 }
