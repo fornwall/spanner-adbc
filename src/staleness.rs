@@ -12,7 +12,7 @@ use google_cloud_spanner::transaction::{
     MultiUseReadOnlyTransaction, SingleUseReadOnlyTransaction, TimestampBound,
 };
 use google_cloud_wkt::Timestamp;
-use tokio::sync::Mutex;
+use tokio::sync::OnceCell;
 
 use crate::error::{err, from_spanner, invalid_argument};
 use crate::options::RawParsed;
@@ -46,8 +46,8 @@ pub(crate) async fn multi_use(
     .map_err(from_spanner)
 }
 
-/// The read timestamp of a snapshot, or `None` until its first query has it from Spanner.
-pub(crate) type SharedTimestamp = Arc<Mutex<Option<Timestamp>>>;
+/// The read timestamp of a snapshot, set once its first query has it from Spanner.
+pub(crate) type SharedTimestamp = Arc<OnceCell<Timestamp>>;
 
 /// Runs several queries on one snapshot.
 ///
@@ -65,24 +65,24 @@ impl Snapshot {
     /// Run `statement` on the snapshot. Other queries wait while the first one begins it. If that
     /// one fails or is cancelled, the next one begins it instead.
     pub(crate) async fn execute_query(&self, statement: SpannerSql) -> Result<ResultSet> {
-        let mut shared = self.read_timestamp.lock().await;
-        if let Some(read_timestamp) = *shared {
-            drop(shared);
-            let bound = TimestampBound::read_timestamp(read_timestamp);
-            return single_use(&self.client, Some(bound))
-                .execute_query(statement)
-                .await
-                .map_err(from_spanner);
+        let mut first = None;
+        let begin = async || {
+            let transaction = multi_use(&self.client, self.bound.clone()).await?;
+            let result_set = transaction.execute_query(statement.clone()).await;
+            first = Some(result_set.map_err(from_spanner)?);
+            // Without one, every query would silently begin a snapshot of its own.
+            let missing = || err("Spanner returned no read timestamp", Status::Internal);
+            transaction.read_timestamp().ok_or_else(missing)
+        };
+        let read_timestamp = *self.read_timestamp.get_or_try_init(begin).await?;
+        if let Some(result_set) = first {
+            return Ok(result_set);
         }
-        let transaction = multi_use(&self.client, self.bound.clone()).await?;
-        let result_set = transaction
+        let bound = TimestampBound::read_timestamp(read_timestamp);
+        single_use(&self.client, Some(bound))
             .execute_query(statement)
             .await
-            .map_err(from_spanner)?;
-        // Without one, every query would silently begin a snapshot of its own.
-        let missing = || err("Spanner returned no read timestamp", Status::Internal);
-        *shared = Some(transaction.read_timestamp().ok_or_else(missing)?);
-        Ok(result_set)
+            .map_err(from_spanner)
     }
 }
 

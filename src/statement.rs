@@ -23,7 +23,7 @@ use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model::PartitionOptions;
 use google_cloud_spanner::model::execute_sql_request::QueryMode;
 use google_cloud_spanner::statement::{Statement as SpannerSql, StatementBuilder};
-use google_cloud_spanner::transaction::ReadWriteTransaction;
+use google_cloud_spanner::transaction::{ReadWriteTransaction, TimestampBound};
 
 use crate::bind;
 use crate::connection::{SharedTxn, TxnKind, lock_txn, runner_builder};
@@ -156,11 +156,18 @@ impl SpannerStatement {
         (!self.bound.is_empty()).then(|| self.bound.iter().map(RecordBatch::num_rows).sum())
     }
 
+    /// The bound to plan a query at, which is where it would read: schemas are versioned like data.
+    fn plan_bound(&self) -> Option<TimestampBound> {
+        match lock_txn(&self.txn).begun_snapshot() {
+            Some(read_timestamp) => Some(TimestampBound::read_timestamp(read_timestamp)),
+            None => self.config.read_staleness.timestamp_bound(),
+        }
+    }
+
     /// Return the result schema of `sql` from a `QueryMode::Plan` probe, which scans no rows.
     /// Binds the first bound parameter row so `@param` references resolve.
     fn plan_query_schema(&self, sql: &str) -> Result<SchemaRef> {
-        // The schema is versioned too, so probe at the same staleness as the data read.
-        let read_bound = self.config.read_staleness.timestamp_bound();
+        let read_bound = self.plan_bound();
         let precision = self.config.timestamp_precision;
         let statement = self.build_query_statement(sql, true)?;
         let probe = || query_single_use(&self.client, read_bound, statement, precision);
@@ -440,8 +447,7 @@ impl SpannerStatement {
             .read_sql_builder(sql)
             .set_query_mode(QueryMode::Plan)
             .build();
-        // Plan against the schema version the query will read, as `plan_query_schema` does.
-        let read_bound = self.config.read_staleness.timestamp_bound();
+        let read_bound = self.plan_bound();
         self.block_on_query(async || {
             let result_set = crate::staleness::single_use(&self.client, read_bound)
                 .execute_query(plan_statement)

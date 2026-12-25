@@ -906,7 +906,12 @@ fn read_staleness_reaches_every_read() {
         set_autocommit(&mut connection, false);
         fetch(&mut select);
         fetch(&mut select);
-        assert_eq!(shared_bound(server.queries.take()), shared, "{staleness}");
+        // Planning reads the schema at the snapshot.
+        select.execute_schema().unwrap();
+        bound.get_parameter_schema().unwrap();
+        let queries = server.queries.take();
+        assert_eq!(queries.len(), 4);
+        assert_eq!(shared_bound(queries), shared, "{staleness}");
         set_autocommit(&mut connection, true);
 
         select.execute_partitions().unwrap();

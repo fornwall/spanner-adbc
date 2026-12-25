@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use adbc_core::error::Result;
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement as SpannerSql;
+use google_cloud_wkt::Timestamp;
 
 use crate::error::invalid_state;
 use crate::staleness::SharedTimestamp;
@@ -68,9 +69,9 @@ impl ManualTxn {
             ManualTxn::Unset => None,
             // `get_mut` fails while a query is starting. If every query so far has failed, there is
             // no timestamp and the kind is still open.
-            ManualTxn::Read(shared) => Arc::get_mut(shared)
-                .is_none_or(|read_timestamp| read_timestamp.get_mut().is_some())
-                .then_some(TxnKind::Read),
+            ManualTxn::Read(shared) => {
+                (shared.initialized() || Arc::get_mut(shared).is_none()).then_some(TxnKind::Read)
+            }
             ManualTxn::Dml(_) => Some(TxnKind::Dml),
         }
     }
@@ -134,6 +135,14 @@ impl TxnState {
         let shared = SharedTimestamp::default();
         self.txn = ManualTxn::Read(shared.clone());
         Ok(Some(shared))
+    }
+
+    /// The read timestamp of a manual transaction's snapshot, if a query has begun it.
+    pub(crate) fn begun_snapshot(&self) -> Option<Timestamp> {
+        match &self.txn {
+            ManualTxn::Read(shared) => shared.get().copied(),
+            _ => None,
+        }
     }
 
     /// Buffer DML and bulk-ingest mutations, which count as DML, for the next commit.
