@@ -621,7 +621,7 @@ fn ingest_create_modes_and_the_implicit_hidden_key() {
         .unwrap();
     assert_eq!(created_schema.fields(), label_rows().schema().fields());
     let (objects_columns, objects_constraints) =
-        table_columns_and_constraints(connection, "AdbcCreate");
+        table_columns_and_constraints(connection, "AdbcCreate", None);
     assert_eq!(objects_columns, ["Id", "Label"]);
     // Neither the implicit key nor the checks Spanner keeps for the non-nullable ingested
     // fields are listed.
@@ -1244,6 +1244,36 @@ fn get_objects_reports_column_defaults_generation_and_identity() {
         [0, 1, 1]
     );
     drop_tables(connection, &["AdbcColumnKinds"]);
+}
+
+/// `get_objects` leaves out hidden columns and the constraints on them, even those that a column
+/// filter excludes. A foreign key that references a hidden column is not a constraint on it.
+#[test]
+fn get_objects_omits_constraints_on_hidden_columns() {
+    let Some(mut fx) = fixture() else { return };
+    let connection = &mut fx.connection;
+
+    run(
+        connection,
+        "DROP TABLE IF EXISTS GoHiddenChild; \
+         DROP TABLE IF EXISTS GoHiddenParent; \
+         CREATE TABLE GoHiddenParent (Id INT64, Token INT64 HIDDEN) PRIMARY KEY (Token); \
+         CREATE TABLE GoHiddenChild (Id INT64, ParentToken INT64, Shadow INT64 HIDDEN, \
+         CONSTRAINT CK_ReadsHidden CHECK (Id != Shadow), \
+         CONSTRAINT FK_ToHidden FOREIGN KEY (ParentToken) REFERENCES GoHiddenParent (Token), \
+         CONSTRAINT FK_FromHidden FOREIGN KEY (Shadow) REFERENCES GoHiddenChild (Id)) \
+         PRIMARY KEY (Id)",
+    );
+    let (columns, constraints) = table_columns_and_constraints(connection, "GoHiddenParent", None);
+    assert_eq!(columns, ["Id"]);
+    assert!(constraints.is_empty(), "{constraints:?}");
+    for (filter, expected) in [(None, vec!["Id", "ParentToken"]), (Some("Id"), vec!["Id"])] {
+        let (columns, constraints) =
+            table_columns_and_constraints(connection, "GoHiddenChild", filter);
+        assert_eq!(columns, expected);
+        assert_eq!(constraints, ["FK_ToHidden", "PK_GoHiddenChild"]);
+    }
+    drop_tables(connection, &["GoHiddenChild", "GoHiddenParent"]);
 }
 
 /// `get_objects` depth and filter handling. Levels below the requested depth are NULL; a filter
@@ -2758,15 +2788,16 @@ fn assert_fields(fields: &Fields, expected: &[(&str, DataType)]) {
     assert_eq!(actual, expected);
 }
 
-/// Column and constraint names that `get_objects` reports for `table`.
+/// Column and constraint names that `get_objects` reports for `table` with a column filter.
 #[track_caller]
 fn table_columns_and_constraints(
     connection: &mut SpannerConnection,
     table: &str,
+    column: Option<&str>,
 ) -> (Vec<String>, Vec<String>) {
     let batches = drain(
         connection
-            .get_objects(ObjectDepth::All, None, Some(""), Some(table), None, None)
+            .get_objects(ObjectDepth::All, None, Some(""), Some(table), None, column)
             .unwrap(),
     );
     let schemas = list_structs(batches[0].column(1));

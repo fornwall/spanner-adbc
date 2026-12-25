@@ -95,6 +95,7 @@ fn sample() -> (RecordBatch, (RecordBatch, RecordBatch)) {
             "ORDINAL_POSITION",
             Arc::new(Int64Array::from(vec![1, 2, 3, 1, 2])),
         ),
+        ("IS_HIDDEN", Arc::new(BooleanArray::from(vec![false; 5]))),
     ])
     .unwrap();
     // In the query's ORDER BY order. `CK_Users` reads no column.

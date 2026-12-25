@@ -38,6 +38,7 @@ struct Column<'a> {
     generated: bool,
     /// An identity column, which Spanner fills from a sequence.
     identity: bool,
+    hidden: bool,
 }
 
 /// A column that a foreign key references.
@@ -99,17 +100,15 @@ const TABLES_SQL: &str = "SELECT s.SCHEMA_NAME, t.TABLE_NAME, t.TABLE_TYPE \
       AND (ARRAY_LENGTH(@types) = 0 OR t.TABLE_TYPE IN UNNEST(@types)) \
      WHERE s.SCHEMA_NAME LIKE @schema ORDER BY s.SCHEMA_NAME, t.TABLE_NAME";
 
-/// Keeps only the columns `SELECT *` returns, so `get_objects` agrees with `get_table_schema`.
-/// Spanner hides the implicit `rowid` key that bulk ingest creates for tables without a primary
-/// key (see [`bind::create_table_sql`](crate::bind::create_table_sql)).
-///
+/// The column filter lets hidden columns through, since `assemble` needs their names.
 /// `IS_HIDDEN` is documented as the `STRING` `"TRUE"`/`"FALSE"`, but the emulator types it as a
 /// `BOOL`; the `CAST` accepts both.
 const COLUMNS_SQL: &str = "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, IS_NULLABLE, \
-     SPANNER_TYPE, COLUMN_DEFAULT, IS_GENERATED, IS_IDENTITY, ORDINAL_POSITION \
+     SPANNER_TYPE, COLUMN_DEFAULT, IS_GENERATED, IS_IDENTITY, ORDINAL_POSITION, \
+     CAST(IS_HIDDEN AS BOOL) AS IS_HIDDEN \
      FROM INFORMATION_SCHEMA.COLUMNS \
-     WHERE NOT CAST(IS_HIDDEN AS BOOL) \
-       AND TABLE_SCHEMA LIKE @schema AND TABLE_NAME LIKE @table AND COLUMN_NAME LIKE @column \
+     WHERE TABLE_SCHEMA LIKE @schema AND TABLE_NAME LIKE @table \
+       AND (COLUMN_NAME LIKE @column OR CAST(IS_HIDDEN AS BOOL)) \
      ORDER BY TABLE_SCHEMA, TABLE_NAME, ORDINAL_POSITION";
 
 /// One row per constraint column, with the column a foreign key column references.
@@ -119,12 +118,7 @@ const COLUMNS_SQL: &str = "SELECT TABLE_SCHEMA, TABLE_NAME, COLUMN_NAME, IS_NULL
 ///
 /// Keeps the constraint types the ADBC spec defines, which leaves out placement keys. Drops the
 /// check Spanner lists for each NOT NULL column, which `xdbc_nullable` already reports; DDL can't
-/// use its `CK_IS_NOT_NULL_` prefix. Also drops constraints on hidden columns, so no constraint
-/// names a column `get_objects` omits.
-///
-/// A table without a primary key gets a `PK_<table>` primary key on its hidden `rowid`.
-/// `CONSTRAINT_COLUMN_USAGE` names that column, and for a foreign key the referenced columns,
-/// which are never hidden.
+/// use its `CK_IS_NOT_NULL_` prefix.
 const CONSTRAINTS_SQL: &str = "SELECT tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, \
      tc.CONSTRAINT_TYPE, COALESCE(k.COLUMN_NAME, ck.COLUMN_NAME) AS COLUMN_NAME, \
      rk.TABLE_SCHEMA AS REF_SCHEMA, rk.TABLE_NAME AS REF_TABLE, rk.COLUMN_NAME AS REF_COLUMN \
@@ -142,14 +136,6 @@ const CONSTRAINTS_SQL: &str = "SELECT tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRA
       AND rk.ORDINAL_POSITION = k.POSITION_IN_UNIQUE_CONSTRAINT \
      WHERE tc.CONSTRAINT_TYPE IN ('CHECK', 'FOREIGN KEY', 'PRIMARY KEY', 'UNIQUE') \
        AND NOT STARTS_WITH(tc.CONSTRAINT_NAME, 'CK_IS_NOT_NULL_') \
-       AND NOT EXISTS ( \
-         SELECT 1 FROM INFORMATION_SCHEMA.CONSTRAINT_COLUMN_USAGE AS cu \
-         JOIN INFORMATION_SCHEMA.COLUMNS AS c \
-           ON c.TABLE_SCHEMA = cu.TABLE_SCHEMA AND c.TABLE_NAME = cu.TABLE_NAME \
-          AND c.COLUMN_NAME = cu.COLUMN_NAME \
-         WHERE cu.CONSTRAINT_SCHEMA = tc.CONSTRAINT_SCHEMA \
-           AND cu.CONSTRAINT_NAME = tc.CONSTRAINT_NAME \
-           AND CAST(c.IS_HIDDEN AS BOOL)) \
        AND tc.TABLE_SCHEMA LIKE @schema AND tc.TABLE_NAME LIKE @table \
      ORDER BY tc.TABLE_SCHEMA, tc.TABLE_NAME, tc.CONSTRAINT_NAME, k.ORDINAL_POSITION, \
        ck.COLUMN_NAME";
@@ -224,6 +210,7 @@ fn assemble<'a>(
             identity,
         ] = str_cols(column_rows)?;
         let ordinal = column::<Int64Array>(column_rows, 8)?;
+        let hidden = column::<BooleanArray>(column_rows, 9)?;
         for r in 0..column_rows.num_rows() {
             columns
                 .entry((schema.value(r), table.value(r)))
@@ -236,6 +223,7 @@ fn assemble<'a>(
                     default: default.is_valid(r).then(|| default.value(r)),
                     generated: generated.value(r) == "ALWAYS",
                     identity: identity.value(r) == "YES",
+                    hidden: hidden.value(r),
                 });
         }
 
@@ -286,11 +274,19 @@ fn assemble<'a>(
     let [schema, name, table_type] = str_cols(tables)?;
     let mut table = |r: usize| {
         let key = (schema.value(r), name.value(r));
+        let mut columns = columns.remove(&key).unwrap_or_default();
+        let mut constraints = constraints.remove(&key).unwrap_or_default();
+        // Report the columns `SELECT *` returns, as `get_table_schema` does, and no constraint on
+        // another one, such as the implicit key of a table created without one (see
+        // `bind::create_table_sql`). Not in SQL, where Spanner may scan `COLUMNS` once per
+        // constraint to find the hidden ones.
+        let hidden: Vec<Column> = columns.extract_if(.., |c| c.hidden).collect();
+        constraints.retain(|c| !hidden.iter().any(|h| c.columns.contains(&h.name)));
         Table {
             name: key.1,
             table_type: table_type.value(r),
-            columns: columns.remove(&key).unwrap_or_default(),
-            constraints: constraints.remove(&key).unwrap_or_default(),
+            columns,
+            constraints,
         }
     };
     let rows: Vec<usize> = (0..tables.num_rows()).collect();

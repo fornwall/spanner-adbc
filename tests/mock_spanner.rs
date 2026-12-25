@@ -2538,7 +2538,7 @@ fn get_statistics_shares_one_read_only_transaction() {
 fn get_objects_sends_only_the_queries_it_needs() {
     // One response fits every query, which each read their leading columns.
     let mut fields = vec![("c", v1::TypeCode::String); 8];
-    fields.push(("c", v1::TypeCode::Int64));
+    fields.extend([("c", v1::TypeCode::Int64), ("c", v1::TypeCode::Bool)]);
     for (depth, table, expected) in [
         (ObjectDepth::Schemas, None, 1),
         (ObjectDepth::Tables, Some("t"), 1),
@@ -2547,6 +2547,9 @@ fn get_objects_sends_only_the_queries_it_needs() {
     ] {
         let mut values = vec![string_value("1"); 9];
         values[1] = table.map_or_default(string_value);
+        values.push(prost_types::Value {
+            kind: Some(prost_types::value::Kind::BoolValue(false)),
+        });
         let mut result = v1::PartialResultSet {
             metadata: Some(result_metadata(&fields)),
             values,
