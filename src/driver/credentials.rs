@@ -342,27 +342,21 @@ fn delegate_resource_name(delegate: &str) -> String {
 
 /// Credentials for a fixed bearer token, which the pinned auth crate has no builder for.
 #[derive(Debug)]
-struct StaticTokenCredentials {
-    headers: HeaderMap,
-    /// Constant, since the token never changes.
-    entity_tag: EntityTag,
-}
+struct StaticTokenCredentials(HeaderMap);
 
 impl CredentialsProvider for StaticTokenCredentials {
+    /// Always sends the headers, since the client never asks whether they changed.
     async fn headers(
         &self,
-        extensions: Extensions,
+        _: Extensions,
     ) -> std::result::Result<
         CacheableResource<HeaderMap>,
         google_cloud_auth::errors::CredentialsError,
     > {
-        match extensions.get::<EntityTag>() {
-            Some(tag) if self.entity_tag.eq(tag) => Ok(CacheableResource::NotModified),
-            _ => Ok(CacheableResource::New {
-                data: self.headers.clone(),
-                entity_tag: self.entity_tag.clone(),
-            }),
-        }
+        Ok(CacheableResource::New {
+            entity_tag: EntityTag::new(),
+            data: self.0.clone(),
+        })
     }
 
     async fn universe_domain(&self) -> Option<String> {
@@ -393,10 +387,7 @@ fn build_static_token_credentials(token: &str, quota_project: Option<&str>) -> R
         })?;
         headers.insert(HeaderName::from_static(QUOTA_PROJECT_HEADER), project);
     }
-    Ok(Credentials::from(StaticTokenCredentials {
-        headers,
-        entity_tag: EntityTag::new(),
-    }))
+    Ok(Credentials::from(StaticTokenCredentials(headers)))
 }
 
 #[cfg(test)]

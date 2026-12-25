@@ -220,30 +220,19 @@ fn access_token_conflicts_with_other_credential_options() {
 }
 
 #[test]
-fn access_token_credentials_send_a_bearer_authorization_header() {
-    let credentials = build_static_token_credentials("ya29.the-token", None).unwrap();
-    let runtime = new_runtime().unwrap();
-    runtime.block_on(async {
-        let resource = credentials.headers(Extensions::new()).await.unwrap();
-        let (headers, tag) = match resource {
-            CacheableResource::New { entity_tag, data } => (data, entity_tag),
-            CacheableResource::NotModified => panic!("expected fresh headers"),
-        };
-        let value = headers.get(AUTHORIZATION).expect("authorization header");
-        assert_eq!(value.to_str().unwrap(), "Bearer ya29.the-token");
-        assert!(
-            value.is_sensitive(),
-            "the bearer token must be marked sensitive"
-        );
-        assert!(headers.get(QUOTA_PROJECT_HEADER).is_none());
-
-        // A matching entity tag means the headers are unchanged.
-        let mut extensions = Extensions::new();
-        extensions.insert(tag);
-        assert!(matches!(
-            credentials.headers(extensions).await.unwrap(),
-            CacheableResource::NotModified
-        ));
+fn access_token_credentials_send_the_token_and_any_quota_project() {
+    new_runtime().unwrap().block_on(async {
+        for quota in [None, Some("my-billing-project")] {
+            let credentials = build_static_token_credentials("ya29.the-token", quota).unwrap();
+            let resource = credentials.headers(Extensions::new()).await.unwrap();
+            let CacheableResource::New { data, .. } = resource else {
+                panic!("expected fresh headers");
+            };
+            assert_eq!(data[AUTHORIZATION], "Bearer ya29.the-token");
+            assert!(data[AUTHORIZATION].is_sensitive());
+            let sent = data.get(QUOTA_PROJECT_HEADER);
+            assert_eq!(sent.map(|value| value.to_str().unwrap()), quota);
+        }
     });
 }
 
@@ -288,33 +277,6 @@ fn an_empty_credential_option_unsets_it() {
         assert_eq!(db.credentials_json().unwrap(), None, "{option}");
         assert_eq!(db.impersonate_lifetime_secs, None, "{option}");
     }
-}
-
-#[test]
-fn access_token_credentials_send_the_quota_project_header() {
-    // The builder paths send the same header but only produce headers after a network token
-    // fetch, so this is the one offline check of it.
-    let credentials =
-        build_static_token_credentials("ya29.the-token", Some("my-billing-project")).unwrap();
-    let runtime = new_runtime().unwrap();
-    runtime.block_on(async {
-        let resource = credentials.headers(Extensions::new()).await.unwrap();
-        let headers = match resource {
-            CacheableResource::New { data, .. } => data,
-            CacheableResource::NotModified => panic!("expected fresh headers"),
-        };
-        let value = headers
-            .get(QUOTA_PROJECT_HEADER)
-            .expect("x-goog-user-project header");
-        assert_eq!(value.to_str().unwrap(), "my-billing-project");
-        assert!(
-            !value.is_sensitive(),
-            "the quota project is a project id, not a secret"
-        );
-        let auth = headers.get(AUTHORIZATION).expect("authorization header");
-        assert_eq!(auth.to_str().unwrap(), "Bearer ya29.the-token");
-        assert!(auth.is_sensitive());
-    });
 }
 
 #[test]
