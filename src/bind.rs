@@ -352,10 +352,19 @@ fn cell_value(target: Target<'_>, column: &dyn Array, row: usize) -> Result<Valu
 
 /// Encode a list cell's elements, consuming them; `ToValue` would deep-copy them.
 fn list_value(target: Target<'_>, elements: &dyn Array) -> Result<Value> {
-    (0..elements.len())
-        .map(|i| cell_value(target, elements, i))
-        .collect::<Result<Vec<Value>>>()
-        .map(Value::from)
+    // Embeddings are long enough for the dispatch on every element to show.
+    if let Some(floats) = elements.as_primitive_opt::<Float32Type>() {
+        let values: Vec<Value> = floats.iter().map(|v| v.map(f64::from).into()).collect();
+        return Ok(values.into());
+    }
+    if let Some(floats) = elements.as_primitive_opt::<Float64Type>() {
+        return Ok(floats.iter().map(Value::from).collect::<Vec<_>>().into());
+    }
+    let mut values = Vec::with_capacity(elements.len());
+    for i in 0..elements.len() {
+        values.push(cell_value(target, elements, i)?);
+    }
+    Ok(values.into())
 }
 
 /// The values stored in a timestamp column.

@@ -538,6 +538,19 @@ fn lists_bind_as_arrays_of_their_element_type() {
     );
     assert_eq!(param(&nulls, 0), (Value::from(vec![Value::null()]), None));
     assert_eq!(param(&nulls, 1), (Value::from(Vec::<Value>::new()), None));
+    // Float elements have a path of their own, which must encode them as a column's cells.
+    let floats = [Some(0.5), None, Some(f32::NAN), Some(f32::NEG_INFINITY)];
+    let doubles = floats.map(|v| v.map(f64::from));
+    for elements in [
+        Arc::new(Float32Array::from(floats.to_vec())) as ArrayRef,
+        Arc::new(Float64Array::from(doubles.to_vec())),
+    ] {
+        let cells: Vec<Value> = (0..elements.len())
+            .map(|row| param(elements.as_ref(), row).0)
+            .collect();
+        let list = list_value(Target::Parameter("p"), elements.as_ref()).unwrap();
+        assert_eq!(list, Value::from(cells));
+    }
 }
 
 #[test]
