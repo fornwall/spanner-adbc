@@ -4,7 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::channel;
 use std::time::Duration;
 
-use super::super::abi::{ADBC_STATUS_INTERNAL, ADBC_STATUS_INVALID_STATE, ADBC_STATUS_NOT_FOUND};
+use super::super::abi::{ADBC_STATUS_INTERNAL, ADBC_STATUS_NOT_FOUND};
 use super::*;
 use crate::ffi::test_support::{Refusal, call, checked, null};
 
@@ -163,6 +163,8 @@ fn calls_racing_a_release_find_a_live_object_or_none() {
 #[cfg(unix)]
 #[test]
 fn a_forked_child_ignores_what_the_parents_threads_hold() {
+    use super::super::abi::ADBC_STATUS_INVALID_STATE;
+
     /// Fails a child that drops its copy of the parent's state.
     struct State(u32);
     impl Drop for State {
