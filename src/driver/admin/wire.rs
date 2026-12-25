@@ -1,5 +1,5 @@
 //! Wire types for the DDL subset of google.spanner.admin.database.v1 and google.longrunning.
-//! Unused operation metadata is skipped. Shared with the integration fixture transport.
+//! Unused operation fields are skipped. Shared with the integration fixture transport.
 
 use prost::Message;
 
@@ -9,8 +9,6 @@ pub(crate) struct WireUpdateDatabaseDdl {
     pub(crate) database: String,
     #[prost(string, repeated, tag = "2")]
     pub(crate) statements: Vec<String>,
-    #[prost(string, tag = "3")]
-    pub(crate) operation_id: String,
     #[prost(bytes = "vec", tag = "4")]
     pub(crate) proto_descriptors: Vec<u8>,
 }
@@ -27,16 +25,9 @@ pub(crate) struct WireOperation {
     pub(crate) name: String,
     #[prost(bool, tag = "3")]
     pub(crate) done: bool,
-    #[prost(oneof = "OperationResult", tags = "4, 5")]
-    pub(crate) result: Option<OperationResult>,
-}
-
-#[derive(Clone, prost::Oneof)]
-pub(crate) enum OperationResult {
-    #[prost(message, tag = "4")]
-    Error(WireStatus),
-    #[prost(message, tag = "5")]
-    Response(prost_types::Any),
+    /// Without an error, a schema change that is done succeeded; its response is empty.
+    #[prost(message, optional, tag = "4")]
+    pub(crate) error: Option<WireStatus>,
 }
 
 #[derive(Clone, Message)]

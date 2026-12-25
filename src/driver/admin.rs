@@ -1,85 +1,169 @@
-//! gRPC DDL transport for Cloud Spanner, the emulator and Omni.
+//! Schema changes over gRPC, for Cloud Spanner, the emulator and Omni.
 //!
-//! Reuse the SDK's authenticated transport and LRO poller. Only the two RPCs needed by DDL
-//! are adapted; remove this module when the pinned admin client supports gRPC directly.
+//! The SDK's admin client only speaks REST, which Omni doesn't serve, so the two RPCs that DDL
+//! needs are called here on the SDK's authenticated gRPC transport.
 
-use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use google_cloud_gax::exponential_backoff::ExponentialBackoffBuilder;
+use google_cloud_auth::credentials::Credentials;
 use google_cloud_gax::options::RequestOptions;
-use google_cloud_gax::options::internal::set_default_idempotency;
-use google_cloud_gax::polling_error_policy::PollingErrorPolicy;
-use google_cloud_gax::polling_state::PollingState;
-use google_cloud_gax::response::{Parts, Response};
-use google_cloud_gax::retry_policy::RetryPolicy;
+use google_cloud_gax::retry_policy::{NeverRetry, RetryPolicy};
 use google_cloud_gax::retry_result::RetryResult;
 use google_cloud_gax::retry_state::RetryState;
 use google_cloud_gax::{Result, error::Error};
 use google_cloud_gax_internal::grpc::{Client, status::any_from_prost, tonic};
 use google_cloud_gax_internal::options::ClientConfig;
-use google_cloud_longrunning::model::{GetOperationRequest, Operation};
 use google_cloud_spanner::retry_policy::SpannerRetryPolicy;
-use google_cloud_spanner_admin_database_v1::{
-    client::DatabaseAdmin, model::UpdateDatabaseDdlRequest,
-};
-use google_cloud_wkt::{Any, Empty};
 use prost::Message;
+use tokio::sync::OnceCell;
+
+use crate::error::{from_builder, from_spanner, from_status_parts};
 
 mod wire;
-use wire::{OperationResult, WireGetOperation, WireOperation, WireUpdateDatabaseDdl};
+use wire::{WireGetOperation, WireOperation, WireUpdateDatabaseDdl};
+
+/// The first wait before a poll. Later ones grow by a fifth, up to [`MAX_POLL_INTERVAL`].
+///
+/// Callers block on every schema change, but polls count towards the admin API's quota, which is 5
+/// requests per second for each project and user.
+const FIRST_POLL_INTERVAL: Duration = Duration::from_millis(500);
+const MAX_POLL_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Generous for a quick read. A silent network never fails a poll, so without a deadline it would
+/// stall the wait for good.
+const POLL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How long a schema change may be waited on through failing polls, as in the .NET client.
 const FAILING_POLLS_LIMIT: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Generous for a quick read. A poll held up by a silent network never reaches the error policy,
-/// so without a deadline it would stall polling for good.
-pub(crate) const POLL_TIMEOUT: Duration = Duration::from_secs(30);
-
-pub(crate) async fn database_admin(
-    mut config: ClientConfig,
+/// The admin API of a database's endpoint. The first schema change opens its channel, so that
+/// workloads without DDL never do.
+#[derive(Debug)]
+pub(crate) struct DatabaseAdmin {
+    config: ClientConfig,
+    client: OnceCell<Client>,
+    /// [`POLL_TIMEOUT`], shorter in tests.
     poll_timeout: Duration,
-) -> google_cloud_gax::client_builder::Result<DatabaseAdmin> {
-    // Cloud schema changes take seconds to minutes and callers block on each one. The default
-    // poll interval doubles up to a minute, which can nearly double the wait.
-    let polling = ExponentialBackoffBuilder::new()
-        .with_initial_delay(Duration::from_millis(250))
-        .with_maximum_delay(Duration::from_secs(2))
-        .with_scaling(1.5)
-        .clamp();
-    config.polling_backoff_policy = Some(Arc::new(polling));
-    config.polling_error_policy = Some(Arc::new(PollThroughFaults));
-    let client = Client::new(config, "https://spanner.googleapis.com").await?;
-    Ok(DatabaseAdmin::from_stub(DdlTransport {
-        client,
-        poll_timeout,
-    }))
 }
 
-/// Keep polling through whatever the data plane retries. Each poll is a single attempt, and the
-/// default policy gives up on a lost connection, which says nothing about the running operation.
-///
-/// The limit is applied here because `with_time_limit` also stops polls that succeed. The polling
-/// state keeps no failure history, so past the limit a single failed poll ends the wait.
-#[derive(Debug)]
-struct PollThroughFaults;
+impl DatabaseAdmin {
+    pub(super) fn new(endpoint: Option<String>, credentials: Credentials) -> Self {
+        let mut config = ClientConfig::default();
+        config.endpoint = endpoint;
+        config.cred = Some(credentials);
+        Self {
+            config,
+            client: OnceCell::new(),
+            poll_timeout: POLL_TIMEOUT,
+        }
+    }
 
-impl PollingErrorPolicy for PollThroughFaults {
-    fn on_error(&self, state: &PollingState, error: Error) -> RetryResult {
-        if refused_by_proxy(&error) {
-            return RetryResult::Permanent(error);
-        }
-        let result = if error.is_timeout() {
-            RetryResult::Continue(error)
-        } else {
-            SpannerRetryPolicy::new().on_error(&RetryState::new(true), error)
-        };
-        match result {
-            RetryResult::Continue(error) if state.start.elapsed() >= FAILING_POLLS_LIMIT => {
-                RetryResult::Exhausted(error)
+    /// Submit `statements` as one schema change of `database` and wait until it ends. Only polls
+    /// are retried, since a failed submission may have started the change.
+    pub(crate) async fn update_ddl(
+        &self,
+        database: &str,
+        statements: Vec<String>,
+    ) -> adbc_core::error::Result<()> {
+        let connect = || Client::new(self.config.clone(), "https://spanner.googleapis.com");
+        let client = self
+            .client
+            .get_or_try_init(connect)
+            .await
+            .map_err(from_builder)?;
+        let submission = call(
+            client,
+            "/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl",
+            WireUpdateDatabaseDdl {
+                database: database.to_owned(),
+                statements,
+                ..Default::default()
+            },
+            ("database", database),
+            RequestOptions::default(),
+        );
+        let mut operation = submission.await.map_err(from_spanner)?;
+
+        let submitted = Instant::now();
+        let name = std::mem::take(&mut operation.name);
+        let mut interval = FIRST_POLL_INTERVAL;
+        while !operation.done {
+            tokio::time::sleep(interval).await;
+            interval = interval.mul_f64(1.2).min(MAX_POLL_INTERVAL);
+            match self.poll(client, &name).await {
+                Ok(polled) => operation = polled,
+                Err(error) => poll_again(error, submitted.elapsed()).map_err(from_spanner)?,
             }
-            result => result,
         }
+        let Some(status) = operation.error else {
+            return Ok(());
+        };
+        let details: Vec<_> = status
+            .details
+            .into_iter()
+            .filter_map(any_from_prost)
+            .collect();
+        Err(from_status_parts(status.code, &status.message, &details))
+    }
+
+    async fn poll(&self, client: &Client, name: &str) -> Result<WireOperation> {
+        let mut once = RequestOptions::default();
+        once.set_retry_policy(NeverRetry);
+        let poll = call(
+            client,
+            "/google.longrunning.Operations/GetOperation",
+            WireGetOperation {
+                name: name.to_owned(),
+            },
+            ("name", name),
+            once,
+        );
+        // An `attempt_timeout` only starts once the channel has a connection, so it wouldn't cover
+        // a stalled reconnect.
+        tokio::time::timeout(self.poll_timeout, poll)
+            .await
+            .unwrap_or_else(|elapsed| Err(Error::timeout(elapsed)))
+    }
+}
+
+/// Call the RPC at `path`, routed by the named request field.
+async fn call<T: Message + Clone + 'static>(
+    client: &Client,
+    path: &'static str,
+    request: T,
+    routing: (&'static str, &str),
+    options: RequestOptions,
+) -> Result<WireOperation> {
+    let response = client
+        .execute::<T, WireOperation>(
+            tonic::Extensions::new(),
+            http::uri::PathAndQuery::from_static(path),
+            request,
+            options,
+            concat!("spanner-adbc/", env!("CARGO_PKG_VERSION")),
+            &google_cloud_gax_internal::routing_parameter::format(&[Some(routing)]),
+        )
+        .await?;
+    Ok(response.into_inner())
+}
+
+/// Return the error of a failed poll if it should end the wait, `waited` after the submission.
+///
+/// A poll that failed for a reason the data plane retries, such as a lost connection, says nothing
+/// about the running operation.
+fn poll_again(error: Error, waited: Duration) -> Result<()> {
+    let result = if error.is_timeout() {
+        RetryResult::Continue(error)
+    } else if refused_by_proxy(&error) {
+        RetryResult::Permanent(error)
+    } else {
+        SpannerRetryPolicy::new().on_error(&RetryState::new(true), error)
+    };
+    match result {
+        RetryResult::Continue(_) if waited < FAILING_POLLS_LIMIT => Ok(()),
+        RetryResult::Continue(error)
+        | RetryResult::Permanent(error)
+        | RetryResult::Exhausted(error) => Err(error),
     }
 }
 
@@ -95,124 +179,6 @@ fn refused_by_proxy(error: &Error) -> bool {
                 Code::Unauthenticated | Code::PermissionDenied | Code::Unimplemented
             )
         })
-}
-
-#[derive(Debug)]
-struct DdlTransport {
-    client: Client,
-    poll_timeout: Duration,
-}
-
-impl DdlTransport {
-    async fn call<T: Message + Clone + 'static>(
-        &self,
-        path: &'static str,
-        request: T,
-        options: RequestOptions,
-        request_params: &str,
-    ) -> Result<Response<Operation>> {
-        let response = self
-            .client
-            .execute::<T, WireOperation>(
-                tonic::Extensions::new(),
-                http::uri::PathAndQuery::from_static(path),
-                request,
-                options,
-                concat!("spanner-adbc/", env!("CARGO_PKG_VERSION")),
-                request_params,
-            )
-            .await?;
-        let (metadata, body, _) = response.into_parts();
-        Ok(Response::from_parts(
-            Parts::new().set_headers(metadata.into_headers()),
-            body.into_operation()?,
-        ))
-    }
-}
-
-impl google_cloud_spanner_admin_database_v1::stub::DatabaseAdmin for DdlTransport {
-    async fn update_database_ddl(
-        &self,
-        request: UpdateDatabaseDdlRequest,
-        options: RequestOptions,
-    ) -> Result<Response<Operation>> {
-        let routing = google_cloud_gax_internal::routing_parameter::format(&[Some((
-            "database",
-            request.database.as_str(),
-        ))]);
-        self.call(
-            "/google.spanner.admin.database.v1.DatabaseAdmin/UpdateDatabaseDdl",
-            WireUpdateDatabaseDdl {
-                database: request.database,
-                statements: request.statements,
-                operation_id: request.operation_id,
-                proto_descriptors: request.proto_descriptors.to_vec(),
-            },
-            set_default_idempotency(options, false),
-            &routing,
-        )
-        .await
-    }
-
-    async fn get_operation(
-        &self,
-        request: GetOperationRequest,
-        options: RequestOptions,
-    ) -> Result<Response<Operation>> {
-        let routing = google_cloud_gax_internal::routing_parameter::format(&[Some((
-            "name",
-            request.name.as_str(),
-        ))]);
-        let poll = self.call(
-            "/google.longrunning.Operations/GetOperation",
-            WireGetOperation { name: request.name },
-            set_default_idempotency(options, true),
-            &routing,
-        );
-        // An `attempt_timeout` only starts once the channel has a connection, so it wouldn't cover
-        // a stalled reconnect.
-        tokio::time::timeout(self.poll_timeout, poll)
-            .await
-            .unwrap_or_else(|elapsed| Err(Error::timeout(elapsed)))
-    }
-
-    fn get_polling_error_policy(
-        &self,
-        options: &RequestOptions,
-    ) -> Arc<dyn google_cloud_gax::polling_error_policy::PollingErrorPolicy> {
-        self.client.get_polling_error_policy(options)
-    }
-
-    fn get_polling_backoff_policy(
-        &self,
-        options: &RequestOptions,
-    ) -> Arc<dyn google_cloud_gax::polling_backoff_policy::PollingBackoffPolicy> {
-        self.client.get_polling_backoff_policy(options)
-    }
-}
-
-impl WireOperation {
-    fn into_operation(self) -> Result<Operation> {
-        let operation = Operation::new().set_name(self.name).set_done(self.done);
-        Ok(match self.result {
-            Some(OperationResult::Error(status)) => operation.set_error(
-                google_cloud_rpc::model::Status::new()
-                    .set_code(status.code)
-                    .set_message(status.message)
-                    .set_details(status.details.into_iter().filter_map(any_from_prost)),
-            ),
-            Some(OperationResult::Response(response)) => {
-                if response.type_url != "type.googleapis.com/google.protobuf.Empty" {
-                    return Err(Error::deser(
-                        "unexpected response type in Spanner DDL operation",
-                    ));
-                }
-                <()>::decode(response.value.as_slice()).map_err(Error::deser)?;
-                operation.set_response(Any::from_msg(&Empty::default()).map_err(Error::deser)?)
-            }
-            None => operation,
-        })
-    }
 }
 
 #[cfg(test)]

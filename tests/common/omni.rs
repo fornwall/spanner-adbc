@@ -5,7 +5,7 @@ use tonic::transport::Channel;
 
 #[path = "../../src/driver/admin/wire.rs"]
 mod wire;
-use wire::{OperationResult, WireGetOperation, WireOperation, WireUpdateDatabaseDdl};
+use wire::{WireGetOperation, WireOperation, WireUpdateDatabaseDdl};
 
 async fn call<T: Message + Default + Send + Sync + 'static>(
     channel: Channel,
@@ -46,7 +46,6 @@ pub(crate) async fn update_ddl(
                 database,
                 statements,
                 proto_descriptors,
-                operation_id: String::new(),
             },
         )
         .await?;
@@ -61,12 +60,12 @@ pub(crate) async fn update_ddl(
             )
             .await?;
         }
-        match operation.result {
-            Some(OperationResult::Error(error)) => Err(tonic::Status::new(
+        match operation.error {
+            Some(error) => Err(tonic::Status::new(
                 tonic::Code::from_i32(error.code),
                 error.message,
             )),
-            _ => Ok(()),
+            None => Ok(()),
         }
     })
     .await

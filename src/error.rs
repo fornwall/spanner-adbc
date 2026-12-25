@@ -163,8 +163,8 @@ pub(crate) fn from_credentials(credentials: &google_cloud_gax::error::Credential
     err(message, Status::Unauthenticated)
 }
 
-/// Build an ADBC error from a `google.rpc.Status` embedded in a `BatchWriteResponse`, matching
-/// [`from_spanner`] so bulk-ingest error handling is the same for both ingest paths.
+/// Build an ADBC error from a `google.rpc.Status` inside a response, such as a
+/// `BatchWriteResponse` or a failed schema change, as [`from_spanner`] would.
 pub(crate) fn from_status_parts(code: i32, message: &str, details: &[Any]) -> Error {
     let decoded: Vec<StatusDetails> = details.iter().map(StatusDetails::from).collect();
     service_error(code, message, &decoded)

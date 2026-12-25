@@ -19,7 +19,6 @@ use adbc_core::options::{IngestMode, OptionStatement, OptionValue};
 use adbc_core::{CancelHandle, Optionable, PartitionedResult, Statement};
 use arrow_array::{RecordBatch, RecordBatchIterator, RecordBatchReader};
 use arrow_schema::{ArrowError, DataType, Field, Schema, SchemaRef};
-use google_cloud_lro::Poller as _;
 use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model::PartitionOptions;
 use google_cloud_spanner::model::execute_sql_request::QueryMode;
@@ -286,20 +285,7 @@ impl SpannerStatement {
                 "cannot execute DDL: the connection is read-only",
             ));
         }
-        self.block_on_update(async {
-            // Built once per client stack to avoid repeating endpoint and credential setup; a
-            // failed build is not cached.
-            let admin = self.admin.client().await?;
-            admin
-                .update_database_ddl()
-                .set_database(self.database.clone())
-                .set_statements(statements)
-                .poller()
-                .until_done()
-                .await
-                .map_err(from_spanner)?;
-            Ok(())
-        })
+        self.block_on_update(self.admin.update_ddl(&self.database, statements))
     }
 
     fn sql(&self) -> Result<&str> {

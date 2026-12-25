@@ -12,9 +12,7 @@ use adbc_core::constants::{ADBC_OPTION_PASSWORD, ADBC_OPTION_URI, ADBC_OPTION_US
 use adbc_core::error::{Error, Result, Status};
 use adbc_core::options::{OptionConnection, OptionDatabase, OptionValue};
 use adbc_core::{Database, Driver, Optionable};
-use google_cloud_auth::credentials::Credentials;
-use google_cloud_gax::client_builder::internal::ClientConfig;
-use google_cloud_spanner::client::{DatabaseAdmin, DatabaseClient, Spanner, SpannerBuilderExt};
+use google_cloud_spanner::client::{DatabaseClient, Spanner, SpannerBuilderExt};
 use google_cloud_spanner::omni::InstanceType;
 
 use crate::connection::SpannerConnection;
@@ -35,7 +33,6 @@ use crate::{
 };
 use std::sync::{Arc, Mutex, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
-use tokio::sync::OnceCell;
 
 /// The [`OPTION_RPC_TIMEOUT_CONNECT`] default. A healthy connect takes well under a second; this
 /// leaves room for a slow first token fetch and several retries of a transient failure.
@@ -236,9 +233,6 @@ impl SpannerDatabase {
             if let Some(endpoint) = endpoint.clone() {
                 builder = builder.with_endpoint(endpoint);
             }
-            let mut admin_config = ClientConfig::default();
-            admin_config.endpoint = endpoint;
-            admin_config.cred = Some(credentials);
             let spanner = builder.build().await.map_err(from_builder)?;
             let client = spanner
                 .database_client(database.clone())
@@ -248,10 +242,7 @@ impl SpannerDatabase {
             Ok(Connected {
                 client,
                 database,
-                admin: Arc::new(DatabaseAdminState {
-                    client: OnceCell::new(),
-                    config: admin_config,
-                }),
+                admin: Arc::new(admin::DatabaseAdmin::new(endpoint, credentials)),
             })
         };
         // The client retries session creation without limit while the endpoint is unreachable,
@@ -482,35 +473,9 @@ pub(crate) struct Connected {
     pub(crate) admin: SharedDatabaseAdmin,
 }
 
-/// The [`DatabaseAdmin`] client for DDL, built on the first DDL statement so that workloads
-/// without DDL never open an admin connection. It lives in [`Connected`], so it is rebuilt along
-/// with the data client when database options change.
-pub(crate) type SharedDatabaseAdmin = Arc<DatabaseAdminState>;
-
-pub(crate) struct DatabaseAdminState {
-    client: OnceCell<DatabaseAdmin>,
-    config: ClientConfig<Credentials>,
-}
-
-impl std::fmt::Debug for DatabaseAdminState {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("DatabaseAdminState")
-            .field("initialized", &self.client.initialized())
-            .finish()
-    }
-}
-
-impl DatabaseAdminState {
-    pub(crate) async fn client(&self) -> Result<&DatabaseAdmin> {
-        self.client
-            .get_or_try_init(|| async {
-                admin::database_admin(self.config.clone(), admin::POLL_TIMEOUT)
-                    .await
-                    .map_err(from_builder)
-            })
-            .await
-    }
-}
+/// Runs DDL. It lives in [`Connected`], so it is rebuilt along with the data client when database
+/// options change.
+pub(crate) type SharedDatabaseAdmin = Arc<admin::DatabaseAdmin>;
 
 impl Optionable for SpannerDatabase {
     type Option = OptionDatabase;
