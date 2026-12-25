@@ -1525,6 +1525,23 @@ fn a_deadline_ends_an_unanswered_call() {
     configure(&mut statement, &[(OPTION_RPC_TIMEOUT_QUERY, "0.1")]);
     assert_timed_out(execute_error(&mut statement), OPTION_RPC_TIMEOUT_QUERY);
 
+    // Spanner refuses the ingest, but doesn't say whether its table exists.
+    let refusal = || tonic::Status::invalid_argument("mock refusal");
+    let server = serve(Script {
+        query: Box::new(
+            move |_, request| match request.sql.contains("INFORMATION_SCHEMA") {
+                true => Ok(silent_after([])),
+                false => Err(refusal()),
+            },
+        ),
+        commit: Box::new(move |_, _| Err(refusal())),
+        ..Default::default()
+    });
+    let mut statement = append(&mut server.connect(), numbered(1));
+    configure(&mut statement, &[(OPTION_RPC_TIMEOUT_UPDATE, "0.1")]);
+    let error = execute_error(&mut statement);
+    assert_eq!(error.status, Status::InvalidArguments, "{error}");
+
     // The driver opens its admin connection for the first DDL.
     proxy.set(Fault::Silent);
     let mut statement = prepare(&mut connection, "DROP TABLE t");

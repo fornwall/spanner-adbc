@@ -53,7 +53,7 @@ impl SpannerStatement {
         let lookup = table_columns_query(&self.config, db_schema, name);
         let precision = TimestampPrecision::default();
         let found =
-            self.block_on_query(|| query_single_use(&self.client, None, lookup, precision))?;
+            self.block_on_update(|| query_single_use(&self.client, None, lookup, precision))?;
         Ok(found.num_rows() > 0)
     }
 
