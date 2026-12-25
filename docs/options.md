@@ -19,8 +19,9 @@ Rules for values:
   Seconds can be fractional unless the table says otherwise.
 - `""` resets a `spanner.*` option to its default, except `spanner.emulator` and
   `spanner.instance_type`. On a statement that is the default below, not the connection's value.
-- Invalid values return `InvalidArguments`. Unknown options, and options set at the wrong level,
-  return `NotImplemented`.
+- Invalid values return `InvalidArguments`. Values that ADBC defines but Spanner can't support, such
+  as another catalog, return `NotImplemented`, as do unknown options and options set at the wrong
+  level.
 - Getting an option that isn't set returns its default or `NotFound`.
 
 ## Database options
