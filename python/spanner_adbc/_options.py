@@ -103,43 +103,6 @@ class StatementOptions(enum.StrEnum):
     ROWS_PER_BATCH = "spanner.rows_per_batch"
     #: ``"true"`` runs ``execute_partitions`` partitions on Data Boost.
     DATA_BOOST = "spanner.data_boost"
-    #: Per-statement override of :attr:`ConnectionOptions.READ_STALENESS`.
-    READ_STALENESS = "spanner.read.staleness"
-    #: Per-statement override of :attr:`ConnectionOptions.MAX_TIMESTAMP_PRECISION`.
-    MAX_TIMESTAMP_PRECISION = "spanner.max_timestamp_precision"
-    #: Per-statement override of :attr:`ConnectionOptions.REQUEST_PRIORITY`.
-    REQUEST_PRIORITY = "spanner.request.priority"
-    #: Per-statement override of :attr:`ConnectionOptions.REQUEST_TAG`.
-    REQUEST_TAG = "spanner.request.tag"
-    #: Per-statement override of :attr:`ConnectionOptions.DIRECTED_READ`.
-    DIRECTED_READ = "spanner.directed_read"
-    #: Per-statement override of :attr:`ConnectionOptions.MAX_COMMIT_DELAY`.
-    MAX_COMMIT_DELAY = "spanner.commit.max_delay"
-    #: Per-statement override of :attr:`ConnectionOptions.COMMIT_STATS`.
-    COMMIT_STATS = "spanner.commit_stats"
-    #: Per-statement override of
-    #: :attr:`ConnectionOptions.EXCLUDE_TXN_FROM_CHANGE_STREAMS`.
-    EXCLUDE_TXN_FROM_CHANGE_STREAMS = "spanner.transaction.exclude_from_change_streams"
-    #: Per-statement override of :attr:`ConnectionOptions.QUERY_OPTIMIZER_VERSION`.
-    QUERY_OPTIMIZER_VERSION = "spanner.query.optimizer_version"
-    #: Per-statement override of :attr:`ConnectionOptions.QUERY_OPTIMIZER_STATISTICS_PACKAGE`.
-    QUERY_OPTIMIZER_STATISTICS_PACKAGE = "spanner.query.optimizer_statistics_package"
-    #: Per-statement override of :attr:`ConnectionOptions.RPC_TIMEOUT_QUERY`.
-    RPC_TIMEOUT_QUERY = "spanner.rpc.timeout_seconds.query"
-    #: Per-statement override of :attr:`ConnectionOptions.RPC_TIMEOUT_UPDATE`.
-    RPC_TIMEOUT_UPDATE = "spanner.rpc.timeout_seconds.update"
-    #: Per-statement override of :attr:`ConnectionOptions.RPC_TIMEOUT_FETCH`.
-    RPC_TIMEOUT_FETCH = "spanner.rpc.timeout_seconds.fetch"
-    #: Per-statement override of :attr:`ConnectionOptions.RETRY_MAX_ATTEMPTS`.
-    RETRY_MAX_ATTEMPTS = "spanner.retry.max_attempts"
-    #: Per-statement override of :attr:`ConnectionOptions.RETRY_MAX_ELAPSED_SECONDS`.
-    RETRY_MAX_ELAPSED_SECONDS = "spanner.retry.max_elapsed_seconds"
-    #: Per-statement override of :attr:`ConnectionOptions.RETRY_BACKOFF_INITIAL_SECONDS`.
-    RETRY_BACKOFF_INITIAL_SECONDS = "spanner.retry.backoff.initial_seconds"
-    #: Per-statement override of :attr:`ConnectionOptions.RETRY_BACKOFF_MAX_SECONDS`.
-    RETRY_BACKOFF_MAX_SECONDS = "spanner.retry.backoff.max_seconds"
-    #: Per-statement override of :attr:`ConnectionOptions.RETRY_BACKOFF_MULTIPLIER`.
-    RETRY_BACKOFF_MULTIPLIER = "spanner.retry.backoff.multiplier"
     #: How bound Arrow columns pair with ``@name`` parameters (``"true"`` = by name).
     BIND_BY_NAME = "adbc.statement.bind_by_name"
     #: ``"true"`` sends autocommit bulk ingest through the non-atomic BatchWrite
@@ -148,3 +111,23 @@ class StatementOptions(enum.StrEnum):
     #: ``"true"`` partitions an idempotent ``UPDATE`` or ``DELETE`` across
     #: independent commits. Non-atomic; ``rowcount`` is a lower bound.
     DML_PARTITIONED = "spanner.dml.partitioned"
+
+    # Overrides of the connection option with the same name.
+    READ_STALENESS = "spanner.read.staleness"
+    MAX_TIMESTAMP_PRECISION = "spanner.max_timestamp_precision"
+    REQUEST_PRIORITY = "spanner.request.priority"
+    REQUEST_TAG = "spanner.request.tag"
+    DIRECTED_READ = "spanner.directed_read"
+    MAX_COMMIT_DELAY = "spanner.commit.max_delay"
+    COMMIT_STATS = "spanner.commit_stats"
+    EXCLUDE_TXN_FROM_CHANGE_STREAMS = "spanner.transaction.exclude_from_change_streams"
+    QUERY_OPTIMIZER_VERSION = "spanner.query.optimizer_version"
+    QUERY_OPTIMIZER_STATISTICS_PACKAGE = "spanner.query.optimizer_statistics_package"
+    RPC_TIMEOUT_QUERY = "spanner.rpc.timeout_seconds.query"
+    RPC_TIMEOUT_UPDATE = "spanner.rpc.timeout_seconds.update"
+    RPC_TIMEOUT_FETCH = "spanner.rpc.timeout_seconds.fetch"
+    RETRY_MAX_ATTEMPTS = "spanner.retry.max_attempts"
+    RETRY_MAX_ELAPSED_SECONDS = "spanner.retry.max_elapsed_seconds"
+    RETRY_BACKOFF_INITIAL_SECONDS = "spanner.retry.backoff.initial_seconds"
+    RETRY_BACKOFF_MAX_SECONDS = "spanner.retry.backoff.max_seconds"
+    RETRY_BACKOFF_MULTIPLIER = "spanner.retry.backoff.multiplier"

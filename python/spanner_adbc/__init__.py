@@ -6,7 +6,6 @@ To load by name through ``adbc_driver_manager`` (``driver="spanner"``), register
 the library with ``python -m spanner_adbc.manifest install``.
 """
 
-import functools
 import pathlib
 import sys
 from collections.abc import Mapping
@@ -60,7 +59,6 @@ def _db_kwargs(
     return options
 
 
-@functools.cache
 def _driver_path() -> str:
     """Absolute path to the shared library bundled in this wheel."""
     here = pathlib.Path(__file__).resolve().parent

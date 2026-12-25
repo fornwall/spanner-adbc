@@ -1,25 +1,14 @@
 """Package a prebuilt driver as an ABI-independent, platform-specific wheel."""
 
+import shutil
 from pathlib import Path
 
 from setuptools import setup
 from setuptools.command.bdist_wheel import bdist_wheel
-from setuptools.command.build_py import build_py
 from setuptools.dist import Distribution
 from setuptools.errors import SetupError
 
 LIBRARIES = ("libspanner_adbc.so", "libspanner_adbc.dylib", "spanner_adbc.dll")
-
-
-class BuildPy(build_py):
-    """Copy the staged library even when reusing a build directory."""
-
-    def build_package_data(self):
-        if not self.dry_run:
-            for library in (Path(self.build_lib) / "spanner_adbc").glob("*"):
-                if library.suffix in (".so", ".dylib", ".dll"):
-                    library.unlink()
-        super().build_package_data()
 
 
 class BinaryDistribution(Distribution):
@@ -47,7 +36,10 @@ class WheelPy3None(bdist_wheel):
                 "python/spanner_adbc/. "
                 f"Found: {', '.join(libraries) or 'none'}."
             )
+        # A reused build directory can hold the library of an earlier build.
+        build_lib = Path(self.get_finalized_command("build_py").build_lib)
+        shutil.rmtree(build_lib / "spanner_adbc", ignore_errors=True)
         super().run()
 
 
-setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": WheelPy3None, "build_py": BuildPy})
+setup(distclass=BinaryDistribution, cmdclass={"bdist_wheel": WheelPy3None})

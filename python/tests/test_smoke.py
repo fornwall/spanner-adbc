@@ -28,11 +28,7 @@ def test_dbapi_module_follows_pep_249():
 @pytest.fixture
 def driver_directory(tmp_path, monkeypatch):
     monkeypatch.setattr(spanner_adbc, "__file__", str(tmp_path / "__init__.py"))
-    spanner_adbc._driver_path.cache_clear()
-    try:
-        yield tmp_path
-    finally:
-        spanner_adbc._driver_path.cache_clear()
+    return tmp_path
 
 
 @pytest.mark.parametrize(

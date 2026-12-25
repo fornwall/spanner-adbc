@@ -6,8 +6,6 @@ upgrading or moving the Python environment::
     python -m spanner_adbc.manifest install  # or: spanner-adbc-install-manifest
 """
 
-from __future__ import annotations
-
 import argparse
 import json
 import os
@@ -159,5 +157,5 @@ def main(argv: Sequence[str] | None = None) -> int:
     return 0
 
 
-if __name__ == "__main__":  # pragma: no cover - exercised via the console script
+if __name__ == "__main__":
     raise SystemExit(main())
