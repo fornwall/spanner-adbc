@@ -29,8 +29,9 @@ because the Google Cloud client can't keep a read/write transaction open between
 - Row counts are unknown: `None` in Rust, -1 in C and Python.
 - Errors such as a duplicate key come from `commit()`.
 - All buffered DML runs before all ingested rows, whatever order they were issued in.
-- Everything must fit in one commit, which Spanner [limits](https://docs.cloud.google.com/spanner/quotas)
-  to 80,000 mutations, including index entries, and 100 MiB. Use autocommit for large loads.
+- Everything must fit in one commit of 100 MiB. Spanner also
+  [limits](https://docs.cloud.google.com/spanner/quotas) the ingested rows, and each DML statement,
+  to 80,000 mutations, including index entries. Use autocommit for large loads.
 - `THEN RETURN` and partitioned DML need autocommit.
 
 Turning autocommit back on commits pending work, and statements on other threads wait for that
