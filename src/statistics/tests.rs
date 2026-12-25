@@ -95,14 +95,16 @@ fn build_reports_each_statistic_exactly_and_never_as_approximate() {
 
 /// `plan[i]` names the statistic at result column `i`.
 #[test]
-fn build_table_query_pairs_each_aggregate_with_its_plan_entry() {
+fn build_table_queries_pairs_each_aggregate_with_its_plan_entry() {
     let columns = vec![
         ("Id", true),
         // Not groupable, like an ARRAY column: no COUNT(DISTINCT).
         ("Tags", false),
         ("Name", true),
     ];
-    let (sql, plan) = build_table_query("", "Users", &columns).unwrap();
+    let [(sql, plan)] = &build_table_queries("", "Users", &columns).unwrap()[..] else {
+        panic!("one query is enough")
+    };
     assert_eq!(
         sql,
         "SELECT COUNT(*), COUNTIF(`Id` IS NULL), COUNT(DISTINCT `Id`), \
@@ -110,8 +112,8 @@ fn build_table_query_pairs_each_aggregate_with_its_plan_entry() {
          FROM `Users`"
     );
     assert_eq!(
-        plan,
-        vec![
+        *plan,
+        [
             (None, ADBC_STATISTIC_ROW_COUNT_KEY),
             (Some("Id".to_string()), ADBC_STATISTIC_NULL_COUNT_KEY),
             (Some("Id".to_string()), ADBC_STATISTIC_DISTINCT_COUNT_KEY),
@@ -122,13 +124,37 @@ fn build_table_query_pairs_each_aggregate_with_its_plan_entry() {
     );
 
     // A non-empty schema qualifies the table; a table with no columns is just the row count.
-    let (sql, plan) = build_table_query("app", "Users", &[]).unwrap();
-    assert_eq!(sql, "SELECT COUNT(*) FROM `app`.`Users`");
-    assert_eq!(plan, vec![(None, ADBC_STATISTIC_ROW_COUNT_KEY)]);
+    assert_eq!(
+        build_table_queries("app", "Users", &[]).unwrap(),
+        [(
+            "SELECT COUNT(*) FROM `app`.`Users`".to_string(),
+            vec![(None, ADBC_STATISTIC_ROW_COUNT_KEY)]
+        )]
+    );
+}
+
+/// The most columns a table can have need more functions than a query may use.
+#[test]
+fn a_wide_table_gets_several_queries() {
+    let names: Vec<String> = (0..1_024).map(|i| format!("c{i}")).collect();
+    let columns: Vec<_> = names.iter().map(|name| (name.as_str(), true)).collect();
+    let queries = build_table_queries("", "Wide", &columns).unwrap();
+    assert_eq!(queries.len(), 17);
+    for (sql, plan) in &queries {
+        assert!(plan.len() <= AGGREGATES_PER_QUERY);
+        assert_eq!(sql.matches("COUNT").count(), plan.len());
+    }
+    let plan = queries.iter().flat_map(|(_, plan)| plan);
+    let null_counts = plan.filter(|(_, key)| *key == ADBC_STATISTIC_NULL_COUNT_KEY);
+    assert!(
+        null_counts
+            .map(|(column, _)| column.as_ref().unwrap())
+            .eq(&names)
+    );
 }
 
 #[test]
-fn prepare_tables_groups_discovery_rows_by_table() {
+fn prepare_queries_groups_discovery_rows_by_table() {
     let strings = |values: Vec<Option<&str>>| Arc::new(StringArray::from(values)) as ArrayRef;
     // `Empty` has no visible columns, so its row has NULL columns.
     let discovery = RecordBatch::try_from_iter([
@@ -145,7 +171,7 @@ fn prepare_tables_groups_discovery_rows_by_table() {
     ])
     .unwrap();
 
-    let prepared = prepare_tables(&discovery).unwrap();
+    let prepared = prepare_queries(&discovery).unwrap();
     let tables: Vec<_> = prepared
         .iter()
         .map(|p| (p.table.as_str(), p.sql.as_str()))
@@ -168,7 +194,9 @@ fn prepare_tables_groups_discovery_rows_by_table() {
 #[test]
 fn parse_table_statistics_reads_each_plan_entry_at_its_own_aggregate() {
     let columns = vec![("Id", true), ("Tags", false)];
-    let (_, plan) = build_table_query("", "Users", &columns).unwrap();
+    let (_, plan) = build_table_queries("", "Users", &columns)
+        .unwrap()
+        .remove(0);
     // COUNT(*), COUNTIF(Id IS NULL), COUNT(DISTINCT Id), COUNTIF(Tags IS NULL).
     let counts = [100i64, 7, 93, 11];
     let batch = RecordBatch::try_from_iter(counts.iter().enumerate().map(|(i, c)| {
@@ -279,6 +307,7 @@ fn groupable_types() {
         "TOKENLIST",
         "INTERVAL",
         "PROTO<examples.spanner.music.SingerInfo>",
+        "`examples.spanner.music.SingerInfo`",
     ] {
         assert!(!is_groupable(t), "{t} should not be groupable");
     }

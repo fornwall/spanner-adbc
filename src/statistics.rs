@@ -1,7 +1,7 @@
 //! Exact row, null and distinct counts for
 //! [`Connection::get_statistics`](adbc_core::Connection::get_statistics), one aggregate scan per
-//! table. Min/max values are omitted because the statistic union cannot represent every Spanner
-//! type.
+//! table, or several if it is wide. Min/max values are omitted because the statistic union cannot
+//! represent every Spanner type.
 
 use std::sync::Arc;
 
@@ -26,6 +26,10 @@ const INT64_BRANCH: i8 = 0;
 
 /// Bound concurrent aggregate scans to limit load on Spanner.
 pub(crate) const STATISTICS_SCAN_CONCURRENCY: usize = 8;
+
+/// Spanner allows 1,000 functions per query, and planning takes a time that grows with the square of
+/// their number: over a minute on Omni for 1,200 aggregates, but a second for this many.
+const AGGREGATES_PER_QUERY: usize = 128;
 
 /// One computed statistic for a table (or one of its columns).
 pub(crate) struct Statistic {
@@ -77,7 +81,7 @@ pub(crate) fn collect_statistics(
         .block_on_query(runtime, cancel, async move || {
             // Discovery and aggregate scans share one snapshot, including for stale reads.
             let txn = crate::staleness::multi_use(client, bound).await?;
-            let prepared = prepare_tables(&query_txn(&txn, discovery).await?)?;
+            let prepared = prepare_queries(&query_txn(&txn, discovery).await?)?;
             // `buffered` keeps input order.
             let batches: Vec<RecordBatch> = stream::iter(
                 prepared
@@ -90,7 +94,7 @@ pub(crate) fn collect_statistics(
             Ok::<_, Error>((prepared, batches))
         })?;
 
-    // Discovery orders by schema, so each schema's tables are adjacent.
+    // Discovery orders by schema, so each schema's queries are adjacent.
     let mut schemas: Vec<SchemaStatistics> = Vec::new();
     for (p, batch) in prepared.into_iter().zip(batches) {
         let stats = parse_table_statistics(&batch, &p.table, p.plan)?;
@@ -105,75 +109,79 @@ pub(crate) fn collect_statistics(
     Ok(schemas)
 }
 
-/// Build the aggregate query of each discovered base table.
-fn prepare_tables(discovery: &RecordBatch) -> Result<Vec<PreparedTable>> {
+/// Build the aggregate queries of all discovered base tables.
+fn prepare_queries(discovery: &RecordBatch) -> Result<Vec<PreparedQuery>> {
     let [schema, table, column, spanner_type] = str_cols(discovery)?;
     let name = |r: usize| (schema.value(r), table.value(r));
     let rows: Vec<usize> = (0..discovery.num_rows()).collect();
+    let mut queries = Vec::new();
     // Each table's rows are adjacent: discovery orders by schema and table.
-    rows.chunk_by(|&a, &b| name(a) == name(b))
-        .map(|rows| {
-            let (schema, table) = name(rows[0]);
-            let columns: Vec<(&str, bool)> = rows
-                .iter()
-                .filter(|&&r| column.is_valid(r))
-                .map(|&r| (column.value(r), is_groupable(spanner_type.value(r))))
-                .collect();
-            let (sql, plan) = build_table_query(schema, table, &columns)?;
-            Ok(PreparedTable {
+    for rows in rows.chunk_by(|&a, &b| name(a) == name(b)) {
+        let (schema, table) = name(rows[0]);
+        let columns: Vec<(&str, bool)> = rows
+            .iter()
+            .filter(|&&r| column.is_valid(r))
+            .map(|&r| (column.value(r), is_groupable(spanner_type.value(r))))
+            .collect();
+        for (sql, plan) in build_table_queries(schema, table, &columns)? {
+            queries.push(PreparedQuery {
                 schema: schema.to_string(),
                 table: table.to_string(),
                 sql,
                 plan,
-            })
-        })
-        .collect()
+            });
+        }
+    }
+    Ok(queries)
 }
 
 /// The (column, statistic key) of each result column, with no column for a table-level statistic.
 type Plan = Vec<(Option<String>, i16)>;
 
-/// A per-table aggregate statistics query, prepared but not yet run.
-struct PreparedTable {
+/// An aggregate query over one table, prepared but not yet run.
+struct PreparedQuery {
     schema: String,
     table: String,
-    /// The single-scan aggregate `SELECT`.
     sql: String,
     plan: Plan,
 }
 
-/// Build the single-scan aggregate query for one table and its [`Plan`]: `COUNT(*)` plus per-column
-/// `COUNTIF(... IS NULL)` and (for groupable columns) `COUNT(DISTINCT ...)`.
-fn build_table_query(
+/// Build the aggregate queries of one table, each with its [`Plan`]: `COUNT(*)`, and per column
+/// `COUNTIF(... IS NULL)` and (if groupable) `COUNT(DISTINCT ...)`.
+fn build_table_queries(
     schema: &str,
     table: &str,
     columns: &[(&str, bool)],
-) -> Result<(String, Plan)> {
+) -> Result<Vec<(String, Plan)>> {
     use adbc_core::constants::{
         ADBC_STATISTIC_DISTINCT_COUNT_KEY, ADBC_STATISTIC_NULL_COUNT_KEY,
         ADBC_STATISTIC_ROW_COUNT_KEY,
     };
 
-    let mut exprs = vec!["COUNT(*)".to_string()];
-    let mut plan: Plan = vec![(None, ADBC_STATISTIC_ROW_COUNT_KEY)];
+    let mut aggregates = vec![("COUNT(*)".to_string(), (None, ADBC_STATISTIC_ROW_COUNT_KEY))];
     for &(name, groupable) in columns {
         let quoted = quote_ident(name)?;
-        exprs.push(format!("COUNTIF({quoted} IS NULL)"));
-        plan.push((Some(name.to_string()), ADBC_STATISTIC_NULL_COUNT_KEY));
+        let mut add = |sql, key| aggregates.push((sql, (Some(name.to_string()), key)));
+        add(
+            format!("COUNTIF({quoted} IS NULL)"),
+            ADBC_STATISTIC_NULL_COUNT_KEY,
+        );
         if groupable {
-            exprs.push(format!("COUNT(DISTINCT {quoted})"));
-            plan.push((Some(name.to_string()), ADBC_STATISTIC_DISTINCT_COUNT_KEY));
+            add(
+                format!("COUNT(DISTINCT {quoted})"),
+                ADBC_STATISTIC_DISTINCT_COUNT_KEY,
+            );
         }
     }
-    let sql = format!(
-        "SELECT {} FROM {}",
-        exprs.join(", "),
-        qualified_table(Some(schema), table)?
-    );
-    Ok((sql, plan))
+    let table = qualified_table(Some(schema), table)?;
+    let queries = aggregates.chunks(AGGREGATES_PER_QUERY).map(|chunk| {
+        let (exprs, plan): (Vec<_>, Plan) = chunk.iter().cloned().unzip();
+        (format!("SELECT {} FROM {table}", exprs.join(", ")), plan)
+    });
+    Ok(queries.collect())
 }
 
-/// Extract the statistics in `plan` from a table's single-row aggregate result.
+/// Extract the statistics in `plan` from the single row that an aggregate query returns.
 fn parse_table_statistics(batch: &RecordBatch, table: &str, plan: Plan) -> Result<Vec<Statistic>> {
     if batch.num_rows() != 1 || batch.num_columns() != plan.len() {
         return Err(err(
@@ -207,6 +215,8 @@ fn is_groupable(t: &str) -> bool {
     !(t.starts_with("ARRAY")
         || t.starts_with("STRUCT")
         || t.starts_with("PROTO")
+        // The emulator gives PROTO and ENUM types alike as a name in backticks.
+        || t.starts_with('`')
         || t == "JSON"
         || t == "TOKENLIST"
         || t == "INTERVAL")
