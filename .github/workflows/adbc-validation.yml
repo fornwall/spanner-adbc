@@ -32,15 +32,12 @@ jobs:
           - name: plain
             sanitize: ""
             rust-sanitize: ""
-            toolchain: stable
           - name: asan-ubsan
             sanitize: address,undefined
             rust-sanitize: ""
-            toolchain: stable
           - name: rust-asan
             sanitize: address
             rust-sanitize: address
-            toolchain: nightly
 
     env:
       ADBC_VALIDATION_SANITIZE: ${{ matrix.sanitize }}
@@ -50,17 +47,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Rust toolchain (stable)
-        if: matrix.toolchain == 'stable'
+      - name: Install Rust toolchain
         uses: ./.github/actions/setup-rust
-
-      - name: Install Rust toolchain (nightly, for the -Zsanitizer=address cdylib)
-        # rust-src lets -Zbuild-std instrument the standard library.
-        if: matrix.toolchain == 'nightly'
-        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly branch, 2026-12-10
         with:
-          toolchain: nightly
-          components: rust-src
+          # Lets -Zbuild-std instrument the standard library.
+          components: ${{ matrix.rust-sanitize && 'rust-src' }}
 
       # Mixing GCC's libasan with Rust's compiler-rt ASan aborts at startup.
       - name: Install clang (compiler-rt ASan, to match the instrumented cdylib)

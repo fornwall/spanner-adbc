@@ -4,10 +4,9 @@ Runs Apache Arrow ADBC's C++ validation suite against the shared library, loaded
 driver manager.
 
 [`run-adbc-validation.sh`](../scripts/run-adbc-validation.sh) builds the driver and the suite and
-runs it. The script's header lists its modes. It needs Rust, Bash 4+, C and C++20 compilers, CMake
-3.20+, git and Python 3. It uses the same [backends](../docs/testing.md#backends) as the
-integration tests, and starts an emulator if none is set. A Cloud Spanner database must already
-exist.
+runs it. The script's header lists its modes. It needs Rust, C and C++20 compilers, CMake 3.20+ and
+git. It uses the same [backends](../docs/testing.md#backends) as the integration tests, and starts
+an emulator if none is set. A Cloud Spanner database must already exist.
 
 [CMakeLists.txt](CMakeLists.txt) pins arrow-adbc with `ARROW_ADBC_TAG`. Keep it on the release of
 the `adbc_*` crates in `Cargo.toml`.
@@ -25,8 +24,8 @@ passes or no longer exists.
 These cases skip because of quirks, and nothing reports when they could pass, so review them when
 the driver's capabilities change:
 
-- `Transactions` expects DDL to roll back and a transaction to see its own writes.
-  `SpannerConnectionTest` tests the driver's behavior instead.
+- `Transactions` expects DDL to roll back and a transaction to see its own writes. The driver's own
+  behavior is tested in [`tests/integration.rs`](../tests/integration.rs).
 - `SqlIngestPrimaryKey` expects ordered generated keys.
 - `SqlIngestTemporary*` needs temporary tables.
 
@@ -38,7 +37,7 @@ the driver's capabilities change:
 | `asan-ubsan` | `ADBC_VALIDATION_SANITIZE=address,undefined` | C and C++ |
 | `rust-asan` | `ADBC_VALIDATION_SANITIZE=address ADBC_VALIDATION_RUST_SANITIZE=address` | Rust and C++ |
 
-`rust-asan` needs nightly Rust with `rust-src`, clang and clang++. It fails unless ASan reports a
+`rust-asan` needs the `rust-src` component, clang and clang++. It fails unless ASan reports a
 deliberate overflow in Rust code, in the [canary](asan_canary.cc). The TLS library's C and assembly
 code isn't instrumented. Leak detection is off in every mode, because the driver's runtime lives as
 long as the process.

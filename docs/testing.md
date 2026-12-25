@@ -41,8 +41,8 @@ on 9010. To run emulators in parallel, start the containers yourself and set
 
 ### Omni
 
-`scripts/with-omni.sh` needs Docker and GNU `timeout`. It starts Omni, creates the database the
-tests use, runs a command and removes the container. `SPANNER_OMNI_IMAGE` selects another
+`scripts/with-omni.sh` needs Docker. It starts Omni, creates the database the tests use, runs a
+command and removes the container. `SPANNER_OMNI_IMAGE` selects another
 [release](https://docs.cloud.google.com/spanner-omni/download).
 
 To use your own deployment, create `projects/default/instances/default/databases/adbc-test` in it

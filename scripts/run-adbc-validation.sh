@@ -1,239 +1,85 @@
 #!/usr/bin/env bash
+# Run Apache Arrow's ADBC C++ validation suite against the driver, on the configured backend or a
+# new emulator. See adbc-validation/README.md.
 #
-# Build the driver and the Arrow ADBC C++ validation suite (adbc-validation/),
-# then run the suite against the driver through the ADBC driver manager.
-# Without a configured target, rerun under scripts/with-emulator.sh.
-#
-#   scripts/run-adbc-validation.sh                # gate and guards (CI)
-#   scripts/run-adbc-validation.sh --full         # every case, isolated; expect failures
-#   scripts/run-adbc-validation.sh --check-drift  # build and stale guard only, no database
-#   SPANNER_EMULATOR_HOST=localhost:9010 scripts/run-adbc-validation.sh
-#   SPANNER_GCP_DATABASE=proj.inst.db scripts/run-adbc-validation.sh
+#   scripts/run-adbc-validation.sh                # EXCLUDED cases must fail and no others
+#   scripts/run-adbc-validation.sh --check-drift  # build, and check EXCLUDED without a database
 #
 # Sanitizers:
 #   ADBC_VALIDATION_SANITIZE=address,undefined    # C++ harness and libraries
-#   ADBC_VALIDATION_SANITIZE=address ADBC_VALIDATION_RUST_SANITIZE=address
-#                                                 # also the cdylib (nightly, clang)
-#
-# The default run checks the EXCLUDED list below (see adbc-validation/README.md):
-#   gate: every other case passes or skips, including new upstream cases;
-#   expected-failure guard: no excluded case passes;
-#   stale guard: every excluded case still exists upstream.
+#   ADBC_VALIDATION_RUST_SANITIZE=address         # also the driver; needs clang and rust-src
 set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
-REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-cd "$REPO_ROOT"
-
-SANITIZE="${ADBC_VALIDATION_SANITIZE:-}"
-RUST_SANITIZE="${ADBC_VALIDATION_RUST_SANITIZE:-}"
-
-# -Zbuild-std needs an explicit --target, placing the cdylib in target/<triple>/debug/.
-RUST_TARGET="$(rustc -vV | sed -n 's/host: //p')"
-
-# Rust ASan uses compiler-rt; GCC's libasan in the same process aborts at startup.
-if [ -n "$RUST_SANITIZE" ]; then
-  export CC="${CC:-clang}"
-  export CXX="${CXX:-clang++}"
+if [ "$#" -gt 0 ] && [ "$*" != --check-drift ]; then
+  echo "usage: $0 [--check-drift]" >&2
+  exit 2
 fi
-
-# Separate build trees keep sanitizer modes and compilers from sharing a CMake cache.
-build_suffix=""
-[ -n "$SANITIZE" ] && build_suffix="-san"
-[ -n "$RUST_SANITIZE" ] && build_suffix="-rustsan"
-BUILD_DIR="${ADBC_VALIDATION_BUILD_DIR:-$REPO_ROOT/.adbc-validation-build$build_suffix}"
-
-# Disable leak checks for the driver's process-lifetime runtime and connection pools.
-# Keep ASan memory errors and UBSan reports fatal, including during gtest discovery.
-if [ -n "$SANITIZE" ] || [ -n "$RUST_SANITIZE" ]; then
-  export ASAN_OPTIONS="detect_leaks=0:abort_on_error=1:${ASAN_OPTIONS:-}"
-  export UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1:${UBSAN_OPTIONS:-}"
-fi
-
-FULL=0
-CHECK_DRIFT_ONLY=0
-for arg in "$@"; do
-  case "$arg" in
-    --full) FULL=1 ;;
-    --check-drift) CHECK_DRIFT_ONLY=1 ;;
-    *)
-      echo "!! unknown argument: $arg" >&2
-      echo "usage: $0 [--full | --check-drift]" >&2
-      exit 2
-      ;;
-  esac
-done
 
 # Prefer adapting dialect-specific SQL in SpannerQuirks::RewriteSql to excluding a case.
 EXCLUDED=(
   # Duration and Interval have no supported column mapping; the emulator also
   # rejects INTERVAL columns. UInt64 cannot fit losslessly in INT64, and the
   # suite cannot express a NUMERIC/Decimal128 round-trip for this case.
-  'SpannerStatementTest.SqlIngestDuration'
-  'SpannerStatementTest.SqlIngestInterval'
-  'SpannerStatementTest.SqlIngestUInt64'
+  SpannerStatementTest.SqlIngestDuration
+  SpannerStatementTest.SqlIngestInterval
+  SpannerStatementTest.SqlIngestUInt64
 )
+excluded="$(IFS=:; echo "${EXCLUDED[*]}")"
 
-# A leading '-' excludes these cases from gtest; without it, only these cases run.
-EXCLUDED_FILTER="$(IFS=:; printf '%s' "${EXCLUDED[*]}")"
+sanitize="${ADBC_VALIDATION_SANITIZE:-}"
+rust_sanitize="${ADBC_VALIDATION_RUST_SANITIZE:-}"
+# Leaks aren't checked, because the driver's runtime lives as long as the process.
+export ASAN_OPTIONS="detect_leaks=0:${ASAN_OPTIONS:-}"
+export UBSAN_OPTIONS="print_stacktrace=1:${UBSAN_OPTIONS:-}"
 
-# The test-only canary writes past a C++-allocated buffer from Rust; ASan must report it.
-run_rust_asan_canary() {
-  local lib="$REPO_ROOT/target/$RUST_TARGET/debug/libspanner_adbc.so"
-  local src="$REPO_ROOT/adbc-validation/asan_canary.cc"
-  local bin="$BUILD_DIR/asan_canary"
-  mkdir -p "$BUILD_DIR"
-
-  echo ">> ASan canary: compiling the cross-boundary tripwire (${CXX:-clang++} -fsanitize=address)"
-  # Match the CMake harness's warning flags.
-  "${CXX:-clang++}" -std=c++17 -g -O0 -fsanitize=address -fno-omit-frame-pointer \
-    -Wall -Wextra -Wpedantic -Wshadow -Wconversion -Wsign-conversion -Werror \
-    "$src" -o "$bin" -ldl
-
-  echo ">> ASan canary: running it against $lib (expecting a heap-buffer-overflow)"
-  # Capture the expected abort so set -e does not stop the report check.
-  local out rc=0
-  out="$("$bin" "$lib" 2>&1)" || rc=$?
-
-  if [ "$rc" -ne 0 ] && [[ $out == *AddressSanitizer:\ heap-buffer-overflow* ]]; then
-    echo ">> ASan canary OK: instrumented cdylib reported heap-buffer-overflow (exit $rc)"
-    return 0
+if [ -n "$rust_sanitize" ]; then
+  # Rust uses compiler-rt's sanitizer runtime, so C++ has to as well.
+  export CC="${CC:-clang}" CXX="${CXX:-clang++}"
+  target="$(rustc --print host-tuple)"
+  RUSTC_BOOTSTRAP=1 RUSTFLAGS="-Zsanitizer=$rust_sanitize --cfg asan_canary ${RUSTFLAGS:-}" \
+    cargo build -Zbuild-std --target "$target"
+  library="$PWD/target/$target/debug/libspanner_adbc.so"
+  # The suite would also pass, proving nothing, if ASan didn't see what Rust does.
+  "$CXX" -std=c++17 -fsanitize=address adbc-validation/asan_canary.cc -o target/asan_canary -ldl
+  report="$(target/asan_canary "$library" 2>&1)" || true
+  if [[ $report != *'AddressSanitizer: heap-buffer-overflow'* ]]; then
+    echo "$report"
+    echo "ASan missed the canary's overflow" >&2
+    exit 1
   fi
-
-  echo "!! ASan canary failed: expected a heap-buffer-overflow report from the Rust cdylib" >&2
-  echo "!! canary exit=$rc; full output follows:" >&2
-  printf '%s\n' "$out" | sed 's/^/     /' >&2
-  return 1
-}
-
-build_harness() {
-  if [ -n "$RUST_SANITIZE" ]; then
-    echo ">> building the spanner-adbc cdylib with -Zsanitizer=$RUST_SANITIZE (nightly, -Zbuild-std, --target $RUST_TARGET, --cfg asan_canary)"
-    RUSTFLAGS="-Zsanitizer=$RUST_SANITIZE --cfg asan_canary ${RUSTFLAGS:-}" \
-      cargo +nightly build -Zbuild-std --target "$RUST_TARGET"
-    run_rust_asan_canary
-  else
-    echo ">> building the spanner-adbc cdylib"
-    cargo build
-  fi
-
-  echo ">> building the ADBC validation harness (fetches arrow-adbc + googletest)"
-  [ -n "$SANITIZE" ] && echo ">> sanitizers: -fsanitize=$SANITIZE (C++ side${CC:+, CC=$CC CXX=$CXX})"
-  [ -n "$RUST_SANITIZE" ] && echo ">> cdylib is ASan-instrumented (Rust -Zsanitizer=$RUST_SANITIZE); C++ side shares its compiler-rt runtime"
-  cmake -S "$REPO_ROOT/adbc-validation" -B "$BUILD_DIR" \
-    -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-    -DSPANNER_VALIDATION_SANITIZE="$SANITIZE" >/dev/null
-  cmake --build "$BUILD_DIR" --target spanner_validation -j"$(nproc 2>/dev/null || echo 2)"
-}
-
-# Parse `Suite.\n  Case\n ...` from `--gtest_list_tests` into fully-qualified
-# Suite.Case names (one per line). Lists only; connects to no database.
-list_available_cases() {
-  "$BUILD_DIR/spanner_validation" --gtest_list_tests | awk '
-    /^[A-Za-z]/          { suite = $1; next }
-    /^[[:space:]]/ && NF { print suite $1 }
-  '
-}
-
-# Detect excluded tests renamed or removed upstream. Test enumeration needs no database.
-run_stale_guard() {
-  echo ">> stale guard: every EXCLUDED entry must still exist upstream"
-  local bin="$BUILD_DIR/spanner_validation"
-  if [ ! -x "$bin" ]; then
-    echo "!! $bin not found; build the harness first" >&2
-    return 1
-  fi
-
-  local -a available=()
-  local inventory
-  inventory="$(list_available_cases)" || return $?
-  if [ -z "$inventory" ]; then
-    echo "!! could not enumerate any test cases from $bin --gtest_list_tests" >&2
-    return 1
-  fi
-  mapfile -t available <<<"$inventory"
-
-  local -A avail=()
-  local t
-  for t in "${available[@]}"; do avail["$t"]=1; done
-
-  local -a stale=()
-  local e
-  for e in "${EXCLUDED[@]}"; do
-    [ -n "${avail[$e]:-}" ] || stale+=("$e")
-  done
-
-  if [ "${#stale[@]}" -ne 0 ]; then
-    echo "!! ${#stale[@]} EXCLUDED entr(y/ies) no longer exposed by the harness" >&2
-    echo "   (renamed or removed upstream after an ARROW_ADBC_TAG bump?):" >&2
-    printf '     %s\n' "${stale[@]}" >&2
-    return 1
-  fi
-
-  echo ">> stale guard OK: all ${#EXCLUDED[@]} EXCLUDED entries still present upstream"
-  return 0
-}
-
-# Run all non-excluded tests, including new upstream cases.
-run_gate() {
-  echo ">> gate: running every non-EXCLUDED case (must all pass or self-skip)"
-  "$BUILD_DIR/spanner_validation" --gtest_filter="-$EXCLUDED_FILTER"
-}
-
-# Unexpected passes must be removed from EXCLUDED so the normal run enforces them.
-run_xfail_guard() {
-  echo ">> expected-failure guard: no EXCLUDED case may actually pass"
-  local bin="$BUILD_DIR/spanner_validation"
-  local xml="$BUILD_DIR/excluded-results.xml"
-  local log="$BUILD_DIR/excluded-results.log"
-  rm -f "$xml"
-
-  local rc=0
-  "$bin" --gtest_filter="$EXCLUDED_FILTER" --gtest_output="xml:$xml" >"$log" 2>&1 || rc=$?
-  if ! python3 "$REPO_ROOT/scripts/check-adbc-exclusions.py" "$xml" "$rc" "${EXCLUDED[@]}"; then
-    cat "$log" >&2
-    return 1
-  fi
-
-  echo ">> expected-failure guard OK: all ${#EXCLUDED[@]} EXCLUDED cases still fail or skip"
-  return 0
-}
-
-# --check-drift needs no database, so handle it before starting an emulator.
-if [ "$CHECK_DRIFT_ONLY" -eq 1 ]; then
-  build_harness
-  run_stale_guard
-  exit $?
-fi
-
-# No target configured: run under a throwaway emulator, then re-enter this script.
-if [ -z "${SPANNER_EMULATOR_HOST:-}" ] && [ -z "${SPANNER_OMNI_ENDPOINT:-}" ] && [ -z "${SPANNER_GCP_DATABASE:-}" ]; then
-  exec "$REPO_ROOT/scripts/with-emulator.sh" "$REPO_ROOT/scripts/run-adbc-validation.sh" "$@"
-fi
-
-build_harness
-
-# Run the stale guard before creating the database; --full is exploratory and skips it.
-if [ "$FULL" -eq 0 ]; then
-  run_stale_guard
-fi
-
-source "$REPO_ROOT/scripts/validation-target.sh"
-
-if [ -n "$RUST_SANITIZE" ]; then
-  export ADBC_SPANNER_LIBRARY="$REPO_ROOT/target/$RUST_TARGET/debug/libspanner_adbc.so"
 else
-  export ADBC_SPANNER_LIBRARY="$REPO_ROOT/target/debug/libspanner_adbc.so"
-  [ -f "$ADBC_SPANNER_LIBRARY" ] || ADBC_SPANNER_LIBRARY="$REPO_ROOT/target/debug/libspanner_adbc.dylib"
+  cargo build
+  library="$PWD/target/debug/libspanner_adbc.so"
+  [ -f "$library" ] || library="$PWD/target/debug/libspanner_adbc.dylib"
 fi
 
-echo ">> ADBC_SPANNER_LIBRARY=$ADBC_SPANNER_LIBRARY"
-echo ">> ADBC_SPANNER_URI=$ADBC_SPANNER_URI"
+# One build tree per mode, because CMake's cache keeps the first compiler and flags.
+build_dir="${ADBC_VALIDATION_BUILD_DIR:-.adbc-validation-build${sanitize:+-san}${rust_sanitize:+-rust}}"
+cmake -S adbc-validation -B "$build_dir" -DCMAKE_BUILD_TYPE=Release \
+  -DSPANNER_VALIDATION_SANITIZE="$sanitize"
+cmake --build "$build_dir" --target spanner_validation -j "$(getconf _NPROCESSORS_ONLN)"
+suite="$build_dir/spanner_validation"
 
-if [ "$FULL" -eq 1 ]; then
-  echo ">> running the FULL validation suite (expect Spanner-specific failures/skips)"
-  # Isolate each case so an abort cannot prevent the remaining cases from running.
-  ctest --test-dir "$BUILD_DIR" --output-on-failure || true
-else
-  run_gate
-  run_xfail_guard
+# A case renamed upstream would otherwise stay in the list unnoticed.
+if [ "$("$suite" --gtest_list_tests --gtest_filter="$excluded" | grep -c '^  ')" != "${#EXCLUDED[@]}" ]; then
+  echo "EXCLUDED names a case that the suite doesn't have" >&2
+  exit 1
+fi
+if [ "${1:-}" = --check-drift ]; then
+  exit
+fi
+
+source scripts/backend.sh
+select_database
+export ADBC_SPANNER_LIBRARY="$library"
+
+"$suite" --gtest_filter="-$excluded"
+
+# A case that passes or skips doesn't need its exclusion. A crash leaves out this summary line.
+results="$("$suite" --gtest_filter="$excluded" 2>&1)" || true
+if [[ $results != *"[  FAILED  ] ${#EXCLUDED[@]} test"* ]]; then
+  echo "$results"
+  echo "an EXCLUDED case passed, skipped or crashed instead of failing" >&2
+  exit 1
 fi
