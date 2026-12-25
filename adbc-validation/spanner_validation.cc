@@ -34,7 +34,12 @@ class SpannerQuirks : public adbc_validation::DriverQuirks {
   AdbcStatusCode DropTable(struct AdbcConnection* connection, const std::string& name,
                            const std::string& schema,
                            struct AdbcError* error) const override {
-    return Execute(connection, "DROP TABLE IF EXISTS " + Quote(name, schema), error);
+    // Without IF EXISTS, which takes Omni as long as a real change when there is no such table.
+    const AdbcStatusCode status =
+        Execute(connection, "DROP TABLE " + Quote(name, schema), error);
+    if (status != ADBC_STATUS_NOT_FOUND) return status;
+    error->release(error);
+    return ADBC_STATUS_OK;
   }
 
   AdbcStatusCode EnsureDbSchema(struct AdbcConnection* connection,
