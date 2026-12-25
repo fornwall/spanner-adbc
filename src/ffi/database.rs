@@ -30,25 +30,25 @@ impl FfiHandle for AdbcDatabase {
 fn shared_driver() -> Result<SpannerDriver> {
     static RUNTIME: AtomicPtr<SharedRuntime> = AtomicPtr::new(std::ptr::null_mut());
 
-    loop {
-        let current = RUNTIME.load(Ordering::Acquire);
-        // A runtime is never freed once it is in the static.
-        if let Some(runtime) = unsafe { current.as_ref() }
-            && !runtime.forked()
-        {
-            return Ok(SpannerDriver {
-                runtime: runtime.clone(),
-            });
+    let current = RUNTIME.load(Ordering::Acquire);
+    // A runtime is never freed once it is in the static.
+    let runtime = match unsafe { current.as_ref() } {
+        Some(runtime) if !runtime.forked() => runtime,
+        _ => {
+            let new = Box::into_raw(Box::new(new_runtime()?));
+            match RUNTIME.compare_exchange(current, new, Ordering::Release, Ordering::Acquire) {
+                Ok(_) => unsafe { &*new },
+                // Another thread of this process was first.
+                Err(first) => {
+                    drop(unsafe { Box::from_raw(new) });
+                    unsafe { &*first }
+                }
+            }
         }
-        let new = Box::into_raw(Box::new(new_runtime()?));
-        if RUNTIME
-            .compare_exchange(current, new, Ordering::Release, Ordering::Relaxed)
-            .is_err()
-        {
-            // Another thread was first.
-            drop(unsafe { Box::from_raw(new) });
-        }
-    }
+    };
+    Ok(SpannerDriver {
+        runtime: runtime.clone(),
+    })
 }
 
 /// # Safety
