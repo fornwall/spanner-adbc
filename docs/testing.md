@@ -76,7 +76,7 @@ In a Python 3.11+ virtual environment, build the driver, copy it into the packag
 ```sh
 cargo build
 cp target/debug/libspanner_adbc.so python/spanner_adbc/
-python -m pip install ./python pyarrow pandas polars duckdb pytest google-cloud-spanner
+python -m pip install ./python pyarrow pandas polars pytest setuptools google-cloud-spanner
 scripts/with-emulator.sh python -m pytest python/tests -v
 ```
 

@@ -9,8 +9,6 @@ from pathlib import Path
 
 import pytest
 
-pytest.importorskip("setuptools")
-
 SOURCE = Path(__file__).resolve().parents[1]
 
 
