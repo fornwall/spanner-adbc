@@ -24,15 +24,18 @@ fn serve_rows(
     let row_type = v1::StructType {
         fields: vec![column],
     };
-    let mut metadata = Some(v1::ResultSetMetadata {
-        row_type: Some(row_type),
+    let metadata = v1::PartialResultSet {
+        metadata: Some(v1::ResultSetMetadata {
+            row_type: Some(row_type),
+            ..Default::default()
+        }),
         ..Default::default()
-    });
-    let (tx, rx) = mpsc::channel(rows.len());
+    };
+    let (tx, rx) = mpsc::channel(rows.len() + 1);
+    tx.try_send(Ok(metadata)).unwrap();
     for row in rows {
         let kind = Some(prost_types::value::Kind::StringValue(row));
         let message = v1::PartialResultSet {
-            metadata: metadata.take(),
             values: vec![prost_types::Value { kind }],
             // The client holds rows back until a resume token covers them.
             resume_token: b"token".to_vec(),
@@ -107,9 +110,9 @@ fn cancelling_discards_a_prefetched_batch() {
         cancel.clone(),
         Arc::new(Schema::empty()),
         None,
-        ReadySource,
+        Some(ReadySource),
     );
-    while reader.chunks.as_ref().unwrap().is_empty() {
+    while reader.rest.as_ref().unwrap().0.is_empty() {
         std::thread::yield_now();
     }
     cancel.signal();
@@ -132,14 +135,44 @@ fn pulling_a_batch_yields_between_rows_that_are_ready() {
         .single_use()
         .build();
     crate::runtime::new_runtime().unwrap().block_on(async {
-        let mut rs = transaction.execute_query("SELECT c FROM T").await.unwrap();
+        let rs = transaction.execute_query("SELECT c FROM T").await.unwrap();
         let schema = build_schema(rs.metadata(), TimestampPrecision::default()).unwrap();
         // Lets all rows arrive; if some haven't, waiting for them looks like a yield.
         tokio::time::sleep(Duration::from_millis(200)).await;
+        let mut rs = Some(rs);
         let mut pull = std::pin::pin!(pull_batch(&mut rs, &schema, 3));
         assert!(futures_util::poll!(&mut pull).is_pending());
         assert_eq!(pull.await.unwrap().unwrap().unwrap().num_rows(), 3);
     });
+}
+
+/// Most results are small, and a task would take a fifth of the CPU time of a query for one row.
+#[test]
+fn a_result_that_ends_in_the_first_batch_starts_no_task() {
+    let runtime = crate::runtime::new_runtime().unwrap();
+    for (rows, batches) in [&[] as &[usize], &[1], &[2], &[2, 1]]
+        .into_iter()
+        .enumerate()
+    {
+        let (server, stream) = serve_rows(vec!["row".to_string(); rows]);
+        drop(stream);
+        let database = crate::mock_server::emulator_database(&server.endpoint);
+        let connected = database.connect(std::time::Instant::now()).unwrap();
+        let transaction = connected.client.single_use().build();
+        let mut reader = runtime
+            .block_on(async {
+                let rs = transaction.execute_query("SELECT c FROM T").await.unwrap();
+                let cancel = CancelSignal::new();
+                let precision = TimestampPrecision::default();
+                stream_query(runtime.clone(), cancel, rs, 2, precision, None, None).await
+            })
+            .unwrap();
+        // After a full batch, only the next pull finds that nothing is left.
+        assert_eq!(reader.rest.is_some(), rows >= 2);
+        let sizes: Vec<usize> = reader.by_ref().map(|b| b.unwrap().num_rows()).collect();
+        assert_eq!(sizes, batches);
+        assert!(reader.next().is_none());
+    }
 }
 
 struct PanickingSource;
@@ -159,7 +192,7 @@ fn background_fetch_panic_is_an_error_not_end_of_stream() {
         CancelSignal::new(),
         Arc::new(Schema::empty()),
         None,
-        PanickingSource,
+        Some(PanickingSource),
     );
     let error = reader
         .next()
@@ -194,7 +227,7 @@ fn a_forked_child_leaves_the_prefetch_task_alone() {
         CancelSignal::new(),
         Arc::new(Schema::empty()),
         None,
-        PendingSource(sender),
+        Some(PendingSource(sender)),
     ));
     let outcome = stopped.recv_timeout(Duration::from_millis(200));
     assert_eq!(outcome, Err(std::sync::mpsc::RecvTimeoutError::Timeout));

@@ -1,8 +1,8 @@
 //! Streaming Arrow readers over Spanner result sets.
 //!
-//! Executing a query pulls the first batch, because Spanner sends the column metadata with it, and
-//! a background task prefetches the rest. Rows are converted as they arrive, so only Arrow data
-//! waits for the caller.
+//! Executing a query pulls the first batch, because Spanner sends the column metadata with it. If
+//! there is more, a background task prefetches it. Rows are converted as they arrive, so only Arrow
+//! data waits for the caller.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,11 +12,12 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, Schema, SchemaRef};
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement as SpannerSql;
+use tokio::task::JoinHandle;
 
 use crate::conversion::{BatchBuilder, TimestampPrecision, build_schema};
 use crate::error::{err, from_spanner};
 use crate::runtime::{
-    CancelSignal, ChunkSource, SharedRuntime, block_on_cancellable, spawn_prefetch,
+    CancelSignal, ChunkReceiver, ChunkSource, SharedRuntime, block_on_cancellable, spawn_prefetch,
 };
 use crate::staleness::Snapshot;
 use crate::timeout::with_timeout;
@@ -28,25 +29,29 @@ const CHUNK_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 /// stopped, and waiting for rows that have already arrived doesn't suspend it.
 const YIELD_BYTES: usize = 1024 * 1024;
 
-/// Pull up to `max` rows into a batch, stopping early at the end of the result or once
-/// [`CHUNK_BYTE_BUDGET`] is reached. `None` if no rows are left.
+/// Pull up to `max` rows into a batch, stopping early at the end of the result, which sets `rs` to
+/// `None`, or once [`CHUNK_BYTE_BUDGET`] is reached. `None` if no rows are left.
 ///
 /// The outer error is a failed fetch and the inner one a value that can't be converted, which
 /// `execute` leaves for the reader to report.
 async fn pull_batch(
-    rs: &mut ResultSet,
+    rs: &mut Option<ResultSet>,
     schema: &SchemaRef,
     max: usize,
 ) -> Result<Option<Result<RecordBatch>>> {
     let mut batch = BatchBuilder::new(schema.clone());
     let mut yields = 0;
     // Checked before each row, so an oversized one still forms a batch.
-    while batch.rows() < max && batch.bytes() < CHUNK_BYTE_BUDGET {
+    while let Some(result_set) = rs
+        && batch.rows() < max
+        && batch.bytes() < CHUNK_BYTE_BUDGET
+    {
         if batch.bytes() / YIELD_BYTES > yields {
             yields += 1;
             tokio::task::yield_now().await;
         }
-        let Some(row) = rs.next().await else {
+        let Some(row) = result_set.next().await else {
+            *rs = None;
             break;
         };
         if let Err(error) = batch.push(row.map_err(from_spanner)?.raw_values()) {
@@ -59,12 +64,12 @@ async fn pull_batch(
 /// Stream a [`ResultSet`] as Arrow batches.
 ///
 /// The first batch is pulled here, under the caller's query deadline. A background task prefetches
-/// the rest, each fetch bounded by `fetch_timeout`. `fallback_schema` is used when the result
-/// carries no columns.
+/// the rest, if any, each fetch bounded by `fetch_timeout`. `fallback_schema` is used when the
+/// result carries no columns.
 pub(crate) async fn stream_query(
     runtime: SharedRuntime,
     cancel: CancelSignal,
-    mut rs: ResultSet,
+    rs: ResultSet,
     batch_size: usize,
     precision: TimestampPrecision,
     fetch_timeout: Option<Duration>,
@@ -74,14 +79,15 @@ pub(crate) async fn stream_query(
         Some(schema) if rs.metadata().column_names().is_empty() => schema,
         _ => build_schema(rs.metadata(), precision)?,
     };
-    let first = pull_batch(&mut rs, &schema, batch_size).await?;
-    let source = ResultSetChunks {
+    let mut result_set = Some(rs);
+    let first = pull_batch(&mut result_set, &schema, batch_size).await?;
+    let source = result_set.map(|rs| ResultSetChunks {
         result_set: Some(rs),
         bound: None,
         schema: schema.clone(),
         batch_size,
         fetch_timeout,
-    };
+    });
     Ok(SpannerBatchReader::new(
         runtime, cancel, schema, first, source,
     ))
@@ -98,41 +104,42 @@ pub(crate) struct SpannerBatchReader {
     schema: SchemaRef,
     /// The batch pulled up front.
     first: Option<Result<RecordBatch>>,
-    /// `None` once the stream has ended, failed or been cancelled.
-    chunks: Option<crate::runtime::ChunkReceiver<RecordBatch>>,
-    task: tokio::task::JoinHandle<()>,
+    /// The prefetched batches and the task behind them. `None` if the first batch was the whole
+    /// result, and once the stream has ended, failed or been cancelled.
+    rest: Option<(ChunkReceiver<RecordBatch>, JoinHandle<()>)>,
 }
 
 impl SpannerBatchReader {
-    /// Start prefetching the rest of `source`.
+    /// Start prefetching the rest of the result from `source`, if there is any.
     fn new<S: ChunkSource<Chunk = RecordBatch>>(
         runtime: SharedRuntime,
         cancel: CancelSignal,
         schema: SchemaRef,
         first: Option<Result<RecordBatch>>,
-        source: S,
+        source: Option<S>,
     ) -> Self {
-        let (chunks, task) = spawn_prefetch(&runtime, cancel.clone(), source);
+        let rest = source.map(|source| spawn_prefetch(&runtime, cancel.clone(), source));
         Self {
             runtime,
             cancel,
             schema,
             first,
-            chunks: Some(chunks),
-            task,
+            rest,
         }
     }
 
     /// Stop prefetching.
     fn stop(&mut self) {
-        let chunks = self.chunks.take();
+        let Some((chunks, task)) = self.rest.take() else {
+            return;
+        };
         if self.runtime.forked() {
             // A thread that only exists in the parent may hold the locks needed to stop the task.
             std::mem::forget(chunks);
         } else {
             // Dropping the receiver would stop the task only at its next send; abort also cancels
             // an in-flight fetch.
-            self.task.abort();
+            task.abort();
         }
     }
 }
@@ -153,15 +160,17 @@ impl Iterator for SpannerBatchReader {
     type Item = std::result::Result<RecordBatch, ArrowError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let rx = self.chunks.as_mut()?;
         let first = self.first.take();
-        let task = &mut self.task;
+        let rest = self.rest.as_mut();
+        if first.is_none() && rest.is_none() {
+            return None;
+        }
         // Check cancellation before yielding any rows, including the batch pulled by execute().
         let batch = block_on_cancellable(&self.runtime, &self.cancel, async {
-            if first.is_some() {
+            let (None, Some((chunks, task))) = (&first, rest) else {
                 return first.transpose();
-            }
-            let batch = rx.recv().await;
+            };
+            let batch = chunks.recv().await;
             if batch.is_none() {
                 // A task panic also closes the channel. Check completion before reporting EOF
                 // so a failed background fetch cannot silently truncate a result.
@@ -214,10 +223,7 @@ pub(crate) async fn stream_bound_query(
         Some(rs) => build_schema(rs.metadata(), precision)?,
         None => Arc::new(Schema::empty()),
     };
-    let first = match result_set.as_mut() {
-        Some(rs) => pull_batch(rs, &schema, batch_size).await?,
-        None => None,
-    };
+    let first = pull_batch(&mut result_set, &schema, batch_size).await?;
     let source = ResultSetChunks {
         result_set,
         bound: Some((snapshot, statements)),
@@ -226,7 +232,11 @@ pub(crate) async fn stream_bound_query(
         fetch_timeout,
     };
     Ok(SpannerBatchReader::new(
-        runtime, cancel, schema, first, source,
+        runtime,
+        cancel,
+        schema,
+        first,
+        Some(source),
     ))
 }
 
@@ -247,11 +257,10 @@ impl ResultSetChunks {
     /// empty result yields no empty batch. `None` once all are drained.
     async fn pull(&mut self) -> Result<Option<RecordBatch>> {
         loop {
-            if let Some(rs) = self.result_set.as_mut() {
-                if let Some(batch) = pull_batch(rs, &self.schema, self.batch_size).await? {
-                    return batch.map(Some);
-                }
-                self.result_set = None;
+            if let Some(batch) =
+                pull_batch(&mut self.result_set, &self.schema, self.batch_size).await?
+            {
+                return batch.map(Some);
             }
             let Some((snapshot, statements)) = self.bound.as_mut() else {
                 return Ok(None);
