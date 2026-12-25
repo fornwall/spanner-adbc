@@ -1666,10 +1666,10 @@ fn bulk_ingest_edge_cases() {
     drop_tables(connection, &["AdbcEdge"]);
 }
 
-/// A zero-batch `bind_stream` supplies a schema for bulk ingest but no parameter rows. It must
-/// leave the parameter buffer empty so subsequent DML and queries execute without bound rows.
+/// A stream without batches binds zero rows: DML and queries run zero times, and bulk ingest still
+/// has its schema.
 #[test]
-fn bulk_ingest_empty_stream_does_not_hijack_other_paths() {
+fn a_stream_without_batches_binds_zero_rows() {
     const BOUND_QUERY: &str = "SELECT Id FROM AdbcEmptyHijack WHERE Id = @p";
 
     let Some(mut fx) = fixture() else { return };
@@ -1694,8 +1694,8 @@ fn bulk_ingest_empty_stream_does_not_hijack_other_paths() {
     delete_after_empty
         .set_sql_query("DELETE FROM AdbcEmptyHijack WHERE Id IN (2, 3)")
         .unwrap();
-    assert_eq!(delete_after_empty.execute_update().unwrap(), Some(2));
-    assert_eq!(count_rows(connection, "AdbcEmptyHijack"), 1);
+    assert_eq!(delete_after_empty.execute_update().unwrap(), Some(0));
+    assert_eq!(count_rows(connection, "AdbcEmptyHijack"), 3);
 
     let mut select_after_empty = connection.new_statement().unwrap();
     select_after_empty
@@ -1704,7 +1704,7 @@ fn bulk_ingest_empty_stream_does_not_hijack_other_paths() {
     select_after_empty
         .set_sql_query("SELECT Id FROM AdbcEmptyHijack")
         .unwrap();
-    assert_eq!(row_count(&fetch(&mut select_after_empty)), 1);
+    assert_eq!(row_count(&fetch(&mut select_after_empty)), 0);
 
     // A bound query with an empty result yields no batches.
     let mut empty_bound_query = prepare(connection, BOUND_QUERY);

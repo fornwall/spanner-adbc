@@ -48,8 +48,8 @@ was under way may still be applied.
 
 Parameters use the GoogleSQL `@name` syntax; there are no `?` placeholders. The first bound column
 goes to the first distinct parameter in the SQL, and so on. With `adbc.statement.bind_by_name=true`,
-columns go to the parameters with their names instead, ignoring case. Several rows run the statement
-once per row. Each execution consumes the bound data.
+columns go to the parameters with their names instead, ignoring case. The statement runs once per
+bound row, so binding zero rows runs nothing. Each execution consumes the bound data.
 
 ### Bound types
 

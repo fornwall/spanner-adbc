@@ -107,8 +107,7 @@ impl SpannerStatement {
     /// An ingest that fits in one chunk is atomic. Larger ones commit chunk by chunk, so a failure
     /// leaves earlier chunks committed; the error reports how many rows.
     pub(super) fn run_ingest(&self, table: &str) -> Result<Option<i64>> {
-        // An empty bound stream still provides a schema, enough to create the table.
-        let Some(schema) = &self.bound_schema else {
+        let Some(schema) = self.bound.first().map(RecordBatch::schema_ref) else {
             return Err(invalid_state("cannot ingest: no data has been bound"));
         };
         if self.config.is_read_only() {
@@ -133,7 +132,7 @@ impl SpannerStatement {
         }
         // No insert reports a missing table or column at execution when there are no rows, or
         // when the inserts are buffered until commit.
-        if self.bound_rows() == 0 || !lock_txn(&self.txn).autocommit() {
+        if self.bound_rows() == Some(0) || !lock_txn(&self.txn).autocommit() {
             self.check_append_target(table, schema)?;
         }
         self.run_ingest_mutations(table)

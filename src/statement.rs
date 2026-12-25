@@ -58,11 +58,9 @@ pub struct SpannerStatement {
     config: SharedConfig,
     txn: SharedTxn,
     sql: Option<String>,
-    /// Parameter rows or bulk-ingest data from `bind` or `bind_stream`.
+    /// Parameter rows or bulk-ingest data from `bind` or `bind_stream`, kept until an execution
+    /// consumes it. Empty only if nothing is bound: zero rows are a batch without rows.
     bound: Vec<RecordBatch>,
-    /// Schema of the bound data. A stream with no batches still has one, which bulk ingest can
-    /// use, but it leaves `bound` empty so it isn't mistaken for bound parameters.
-    bound_schema: Option<SchemaRef>,
     target_table: Option<String>,
     /// Named schema of the ingest target; `None` or empty selects the default schema.
     target_db_schema: Option<String>,
@@ -100,7 +98,6 @@ impl SpannerStatement {
             txn,
             sql: None,
             bound: Vec::new(),
-            bound_schema: None,
             target_table: None,
             target_db_schema: None,
             target_catalog: None,
@@ -153,15 +150,9 @@ impl SpannerStatement {
             .apply_to_statement(self.sql_builder(sql))
     }
 
-    fn bound_rows(&self) -> usize {
-        self.bound.iter().map(RecordBatch::num_rows).sum()
-    }
-
-    /// Discard bound data once an execution consumes it, so a reused handle can't re-apply stale
-    /// rows. `set_sql_query` and the ingest setters keep it, since binding may come first.
-    fn clear_bound(&mut self) {
-        self.bound.clear();
-        self.bound_schema = None;
+    /// The number of bound rows, or `None` if nothing is bound. Binding zero rows runs nothing.
+    fn bound_rows(&self) -> Option<usize> {
+        (!self.bound.is_empty()).then(|| self.bound.iter().map(RecordBatch::num_rows).sum())
     }
 
     /// Return the result schema of `sql` from a `QueryMode::Plan` probe, which scans no rows.
@@ -214,14 +205,11 @@ impl SpannerStatement {
     /// staleness.
     fn execute_query_reader(&self, sql: &str) -> Result<ResultReader> {
         self.ensure_query_allowed()?;
-        let bound_rows = self.bound_rows();
-        if bound_rows > 1 {
-            return self.execute_multi_row_query(sql);
-        }
-        if bound_rows == 0 && !self.bound.is_empty() {
-            // `executemany` with no parameter rows runs nothing, but the reader still has the
-            // query's schema.
-            return Ok(batch_reader(Vec::new(), self.plan_query_schema(sql)?));
+        match self.bound_rows() {
+            // The reader still has the query's schema.
+            Some(0) => return Ok(batch_reader(Vec::new(), self.plan_query_schema(sql)?)),
+            Some(2..) => return self.execute_multi_row_query(sql),
+            None | Some(1) => {}
         }
         // Bind before taking the manual read transaction: a bind error after it would leave the
         // transaction installed but unbegun, fixing the manual transaction's kind to queries.
@@ -330,7 +318,7 @@ impl SpannerStatement {
             Some(table) => self.run_ingest(table).map(|count| (empty_reader(), count)),
             None => self.run_sql(self.sql()?),
         };
-        self.clear_bound();
+        self.bound.clear();
         result
     }
 
@@ -348,20 +336,6 @@ impl SpannerStatement {
         Ok(builder.build())
     }
 
-    /// Partitioned execution has no per-row fan-out, and descriptors can't be attributed to rows,
-    /// so reject several bound rows instead of silently using the first.
-    fn check_single_bound_row(&self) -> Result<()> {
-        let rows = self.bound_rows();
-        if rows > 1 {
-            return Err(invalid_argument(format!(
-                "execute_partitions supports at most one bound parameter row, but {rows} rows \
-                 are bound: partitioned execution has no per-row fan-out; bind a single row per \
-                 execute_partitions call"
-            )));
-        }
-        Ok(())
-    }
-
     /// Body of `execute_partitions`, split out so the caller clears bound data however it ends.
     fn run_partition_query(&self, sql: &str) -> Result<PartitionedResult> {
         check_query_only(
@@ -373,7 +347,24 @@ impl SpannerStatement {
         // Partitioned reads never use a manual transaction's snapshot, but they would still miss
         // its buffered writes.
         self.ensure_query_allowed()?;
-        self.check_single_bound_row()?;
+        match self.bound_rows() {
+            Some(0) => {
+                return Ok(PartitionedResult {
+                    partitions: Vec::new(),
+                    schema: (*self.plan_query_schema(sql)?).clone(),
+                    rows_affected: -1,
+                });
+            }
+            // There is no per-row fan-out, and descriptors can't be attributed to rows.
+            Some(rows @ 2..) => {
+                return Err(invalid_argument(format!(
+                    "execute_partitions supports at most one bound parameter row, but {rows} rows \
+                     are bound: partitioned execution has no per-row fan-out; bind a single row \
+                     per execute_partitions call"
+                )));
+            }
+            None | Some(1) => {}
+        }
         // Each partition carries its session, transaction id and token, so it serializes into a
         // self-contained descriptor. The multiplexed session lives as long as the
         // `DatabaseClient`, so descriptors outlive this statement.
@@ -507,7 +498,7 @@ impl SpannerStatement {
     /// Data may be bound before the ingest target is set, so a missing destination is only
     /// detectable at execution. The error names both remedies instead of just the missing query.
     fn check_bound_has_destination(&self) -> Result<()> {
-        if self.sql.is_none() && self.target_table.is_none() && self.bound_schema.is_some() {
+        if self.sql.is_none() && self.target_table.is_none() && !self.bound.is_empty() {
             return Err(invalid_state(
                 "data has been bound but no SQL query or bulk-ingest target is set; call \
                  set_sql_query or set the adbc.ingest.target_table option before executing",
@@ -662,14 +653,11 @@ impl Optionable for SpannerStatement {
 
 impl Statement for SpannerStatement {
     fn bind(&mut self, batch: RecordBatch) -> Result<()> {
-        self.bound_schema = Some(batch.schema());
         self.bound = vec![batch];
         Ok(())
     }
 
     fn bind_stream(&mut self, reader: Box<dyn RecordBatchReader + Send>) -> Result<()> {
-        // A stream with no batches still declares a schema, which is enough for an ingest to
-        // create the table and commit zero rows.
         let schema = reader.schema();
         let mut batches = Vec::new();
         for (index, batch) in reader.enumerate() {
@@ -690,7 +678,9 @@ impl Statement for SpannerStatement {
             }
             batches.push(batch);
         }
-        self.bound_schema = Some(schema);
+        if batches.is_empty() {
+            batches.push(RecordBatch::new_empty(schema));
+        }
         self.bound = batches;
         Ok(())
     }
@@ -733,7 +723,7 @@ impl Statement for SpannerStatement {
         self.cancel.begin_operation();
         let sql = self.sql()?;
         let result = self.run_partition_query(sql);
-        self.clear_bound();
+        self.bound.clear();
         result
     }
 

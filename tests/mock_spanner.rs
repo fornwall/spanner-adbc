@@ -2840,27 +2840,39 @@ fn batch_write_honors_retry_attempt_limit() {
     }
 }
 
+/// A stream without batches binds zero rows, so nothing runs: a query is only planned, for its
+/// schema. Executing also consumes the stream's schema, which a later ingest must not use.
 #[test]
-fn query_consumes_empty_stream_ingest_schema() {
-    let (server, _) = query_server(&["row"]);
+fn a_stream_without_batches_binds_zero_rows() {
+    let (server, requests) = query_server(&["row"]);
     let mut connection = server.connect();
-    for discard in [false, true] {
-        let mut statement = connection.new_statement().unwrap();
+    let mut bound = |sql: &str| {
+        let mut statement = prepare(&mut connection, sql);
+        let schema = ingest_batch(0).schema();
+        let batches = std::iter::empty::<Result<RecordBatch, ArrowError>>();
         statement
-            .bind_stream(Box::new(RecordBatchIterator::new(
-                std::iter::empty::<Result<RecordBatch, ArrowError>>(),
-                ingest_batch(0).schema(),
-            )))
+            .bind_stream(Box::new(RecordBatchIterator::new(batches, schema)))
             .unwrap();
-        statement.set_sql_query(SELECT).unwrap();
-        if discard {
-            assert_eq!(statement.execute_update().unwrap(), None);
-        } else {
-            assert_eq!(row_count(&fetch(&mut statement)), 1);
-        }
-        target_mock_table(&mut statement);
-        let error = statement.execute_update().unwrap_err();
-        assert_eq!(error.status, AdbcStatus::InvalidState, "{error}");
-        assert!(error.message.contains("no data has been bound"), "{error}");
-    }
+        statement
+    };
+
+    // The mock serves no DML, so sending any would fail.
+    assert_eq!(bound(INSERT).execute_update().unwrap(), Some(0));
+    let mut statement = bound(SELECT);
+    assert_eq!(row_count(&fetch(&mut statement)), 0);
+    let partitioned = bound(SELECT).execute_partitions().unwrap();
+    assert!(partitioned.partitions.is_empty());
+    assert_eq!(partitioned.schema.field(0).name(), "c");
+    let modes: Vec<_> = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|r| r.query_mode)
+        .collect();
+    assert_eq!(modes, [v1::execute_sql_request::QueryMode::Plan as i32; 2]);
+
+    target_mock_table(&mut statement);
+    let error = statement.execute_update().unwrap_err();
+    assert_eq!(error.status, AdbcStatus::InvalidState, "{error}");
+    assert!(error.message.contains("no data has been bound"), "{error}");
 }
