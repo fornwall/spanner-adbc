@@ -147,10 +147,8 @@ unsafe fn details<'a>(error: *const AdbcError) -> Option<&'a ErrorDetails> {
 /// `error` must be null or point to a valid `AdbcError`.
 // Guard-exempt: reads only, with a saturating conversion.
 pub(crate) unsafe extern "C" fn error_get_detail_count(error: *const AdbcError) -> c_int {
-    let Some(details) = (unsafe { details(error) }) else {
-        return 0;
-    };
-    c_int::try_from(details.len()).unwrap_or(c_int::MAX)
+    let count = unsafe { details(error) }.map_or(0, Vec::len);
+    c_int::try_from(count).unwrap_or(c_int::MAX)
 }
 
 /// # Safety
@@ -160,24 +158,19 @@ pub(crate) unsafe extern "C" fn error_get_detail(
     error: *const AdbcError,
     index: c_int,
 ) -> AdbcErrorDetail {
-    let empty = AdbcErrorDetail {
-        key: std::ptr::null(),
-        value: std::ptr::null(),
-        value_length: 0,
-    };
-    let Some(details) = (unsafe { details(error) }) else {
-        return empty;
-    };
-    let Ok(index) = usize::try_from(index) else {
-        return empty;
-    };
-    let Some((key, value)) = details.get(index) else {
-        return empty;
-    };
-    AdbcErrorDetail {
-        key: key.as_ptr(),
-        value: value.as_ptr(),
-        value_length: value.len(),
+    let detail =
+        unsafe { details(error) }.and_then(|details| details.get(usize::try_from(index).ok()?));
+    match detail {
+        Some((key, value)) => AdbcErrorDetail {
+            key: key.as_ptr(),
+            value: value.as_ptr(),
+            value_length: value.len(),
+        },
+        None => AdbcErrorDetail {
+            key: std::ptr::null(),
+            value: std::ptr::null(),
+            value_length: 0,
+        },
     }
 }
 
