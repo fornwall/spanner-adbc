@@ -30,170 +30,99 @@ pub(crate) fn is_dml(sql: &str) -> bool {
 /// `RETURN` is not reserved, so in `CASE WHEN c THEN return END` it may be a column; `THEN` only
 /// counts outside `CASE ... END`. An unbalanced `END` saturates the depth at zero.
 pub(crate) fn is_dml_returning(sql: &str) -> bool {
-    let mut previous_was_then = false;
+    let mut after_then = false;
     let mut case_depth = 0usize;
-    let mut lexemes = significant_lexemes(sql);
-    while let Some(lexeme) = lexemes.next() {
-        let Lexeme::Word(word) = lexeme else {
-            previous_was_then = false;
-            // After `.` or `@` a reserved word is a name, as in `t.case` and `@end`.
-            if matches!(lexeme, Lexeme::Other('.' | '@')) {
-                lexemes.next_if(|next| matches!(next, Lexeme::Word(_)));
-            }
-            continue;
-        };
-        if previous_was_then && case_depth == 0 && word.eq_ignore_ascii_case("RETURN") {
+    let mut tokens = lex(sql).peekable();
+    while let Some(token) = tokens.next() {
+        let is = |keyword| token.eq_ignore_ascii_case(keyword);
+        if after_then && case_depth == 0 && is("RETURN") {
             return true;
         }
-        previous_was_then = word.eq_ignore_ascii_case("THEN");
-        if word.eq_ignore_ascii_case("CASE") {
+        after_then = is("THEN");
+        if is("CASE") {
             case_depth += 1;
-        } else if word.eq_ignore_ascii_case("END") {
+        } else if is("END") {
             case_depth = case_depth.saturating_sub(1);
-        } else if word.starts_with(|c: char| c.is_ascii_digit()) {
+        } else if token == "." || token == "@" {
+            // Here a reserved word is a name, as in `t.case` and `@end`.
+            tokens.next_if(|next| next.starts_with(is_ident_char));
+        } else if token.starts_with(|c: char| c.is_ascii_digit()) {
             // The point in `1.` does not make a name of the next word.
-            lexemes.next_if_eq(&Lexeme::Other('.'));
+            tokens.next_if_eq(&".");
         }
     }
     false
 }
 
-/// A GoogleSQL token. Tokens partition the input with no gaps or overlaps.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Lexeme<'a> {
-    /// A run of `[A-Za-z0-9_]`: a keyword, identifier or number.
-    Word(&'a str),
-    /// A literal or quoted identifier, delimiters included.
-    Quoted(&'a str),
-    /// A line comment up to its line break, or a block comment. Unterminated comments run to end
-    /// of input.
-    Comment(&'a str),
-    /// Any other single character.
-    Other(char),
-}
-
-/// Tokenize `sql`. A literal prefix (`r`, `b`, `rb`, `br`) lexes as a separate [`Lexeme::Word`]
-/// because it does not change where the literal ends.
+/// Split `sql` into GoogleSQL tokens: words (runs of `[A-Za-z0-9_]`), literals and quoted
+/// identifiers with their delimiters, and other single characters. Whitespace and comments are
+/// skipped. An unterminated literal or comment runs to the end of input.
+///
+/// A literal prefix (`r`, `b`, `rb`, `br`) is a token of its own because it does not change where
+/// the literal ends. So are `@`, `{` and a parameter name: Spanner accepts `@ {HINT=1} UPDATE ...`
+/// and `@/*c*/p`.
 fn lex(sql: &str) -> Lexer<'_> {
-    Lexer {
-        input: sql,
-        chars: sql.chars().peekable(),
-        pos: 0,
-    }
+    Lexer { rest: sql }
 }
 
 struct Lexer<'a> {
-    input: &'a str,
-    chars: std::iter::Peekable<std::str::Chars<'a>>,
-    /// Byte offset of the next character in `input`.
-    pos: usize,
+    /// The input after the last token.
+    rest: &'a str,
 }
 
-impl Lexer<'_> {
-    fn bump(&mut self) -> Option<char> {
-        let c = self.chars.next()?;
-        self.pos += c.len_utf8();
-        Some(c)
-    }
+impl<'a> Iterator for Lexer<'a> {
+    type Item = &'a str;
 
-    fn bump_if(&mut self, c: char) -> bool {
-        let matched = self.chars.peek() == Some(&c);
-        if matched {
-            self.bump();
-        }
-        matched
+    fn next(&mut self) -> Option<&'a str> {
+        let sql = skip_whitespace_and_comments(self.rest);
+        let first = sql.chars().next()?;
+        let end = match first {
+            '\'' | '"' | '`' => quoted_end(sql, first),
+            _ if is_ident_char(first) => sql.find(|c| !is_ident_char(c)),
+            _ => Some(first.len_utf8()),
+        };
+        let (token, rest) = sql.split_at(end.unwrap_or(sql.len()));
+        self.rest = rest;
+        Some(token)
     }
+}
 
-    fn bump_while(&mut self, accept: fn(char) -> bool) {
-        while self.chars.peek().is_some_and(|&c| accept(c)) {
-            self.bump();
-        }
+fn skip_whitespace_and_comments(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        sql = if sql.starts_with('#') || sql.starts_with("--") {
+            // GoogleSQL ends a line comment at `\r` as well as `\n`.
+            sql.split_once(['\n', '\r']).map_or("", |(_, rest)| rest)
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            comment.split_once("*/").map_or("", |(_, rest)| rest)
+        } else {
+            return sql;
+        };
     }
+}
 
-    /// Raw literals still escape quotes with backslashes, so `r'x\'; DROP TABLE t'` is one string.
-    /// Scanning past invalid newlines can hide a statement boundary but cannot introduce one.
-    fn consume_quoted(&mut self, quote: char) {
-        // A second quote closes an empty literal unless a third opens a triple-quoted one.
-        let triple = quote != '`' && self.bump_if(quote);
-        if triple && !self.bump_if(quote) {
-            return;
+/// Where the literal or quoted identifier that starts `sql` ends, or `None` if it is unterminated.
+///
+/// Raw literals still escape quotes with backslashes, so `r'x\'; DROP TABLE t'` is one string.
+/// Scanning past invalid newlines can hide a statement boundary but cannot introduce one.
+fn quoted_end(sql: &str, quote: char) -> Option<usize> {
+    let delimiter = match sql.get(..3) {
+        Some(triple @ ("'''" | "\"\"\"")) => triple,
+        _ => &sql[..1],
+    };
+    let mut end = delimiter.len();
+    loop {
+        end += sql[end..].find(quote)?;
+        let backslashes = sql[..end].bytes().rev().take_while(|&b| b == b'\\');
+        if backslashes.count() % 2 == 0 && sql[end..].starts_with(delimiter) {
+            return Some(end + delimiter.len());
         }
-        let mut closing_run = 0;
-        while let Some(ch) = self.bump() {
-            if ch == '\\' {
-                self.bump();
-                closing_run = 0;
-            } else if ch != quote {
-                closing_run = 0;
-            } else {
-                closing_run += 1;
-                if !triple || closing_run == 3 {
-                    return;
-                }
-            }
-        }
+        end += 1;
     }
 }
 
 fn is_ident_char(c: char) -> bool {
     c == '_' || c.is_ascii_alphanumeric()
-}
-
-/// GoogleSQL ends a line comment at `\r` as well as `\n`.
-fn is_not_line_break(c: char) -> bool {
-    c != '\n' && c != '\r'
-}
-
-impl<'a> Iterator for Lexer<'a> {
-    type Item = Lexeme<'a>;
-
-    fn next(&mut self) -> Option<Lexeme<'a>> {
-        let start = self.pos;
-        let c = self.bump()?;
-        let lexeme = match c {
-            '\'' | '"' | '`' => {
-                self.consume_quoted(c);
-                Lexeme::Quoted(&self.input[start..self.pos])
-            }
-            '#' => {
-                self.bump_while(is_not_line_break);
-                Lexeme::Comment(&self.input[start..self.pos])
-            }
-            '-' if self.bump_if('-') => {
-                self.bump_while(is_not_line_break);
-                Lexeme::Comment(&self.input[start..self.pos])
-            }
-            '/' if self.bump_if('*') => {
-                let mut prev = '\0';
-                while let Some(ch) = self.bump() {
-                    if prev == '*' && ch == '/' {
-                        break;
-                    }
-                    prev = ch;
-                }
-                Lexeme::Comment(&self.input[start..self.pos])
-            }
-            _ if is_ident_char(c) => {
-                self.bump_while(is_ident_char);
-                Lexeme::Word(&self.input[start..self.pos])
-            }
-            _ => Lexeme::Other(c),
-        };
-        Some(lexeme)
-    }
-}
-
-/// Lexemes other than comments and whitespace, with one lexeme of lookahead.
-///
-/// GoogleSQL lexes `@`, `{` and a parameter name as separate tokens, so Spanner accepts
-/// `@ {HINT=1} UPDATE ...` and `@/*c*/p`.
-fn significant_lexemes(sql: &str) -> std::iter::Peekable<impl Iterator<Item = Lexeme<'_>>> {
-    lex(sql)
-        .filter(|lexeme| {
-            !matches!(lexeme, Lexeme::Comment(_))
-                && !matches!(lexeme, Lexeme::Other(c) if c.is_whitespace())
-        })
-        .peekable()
 }
 
 /// Borrow trimmed statements separated by `;` outside literals, identifiers and comments.
@@ -203,18 +132,16 @@ pub(crate) fn split_statements(sql: &str) -> Vec<&str> {
     let mut lexer = lex(sql);
     let mut start = 0;
     let mut has_statement = false;
-    while let Some(lexeme) = lexer.next() {
-        match lexeme {
-            Lexeme::Other(';') => {
-                if has_statement {
-                    statements.push(sql[start..lexer.pos - 1].trim());
-                }
-                start = lexer.pos;
-                has_statement = false;
+    while let Some(token) = lexer.next() {
+        if token == ";" {
+            let end = sql.len() - lexer.rest.len();
+            if has_statement {
+                statements.push(sql[start..end - 1].trim());
             }
-            Lexeme::Comment(_) => {}
-            Lexeme::Other(c) if c.is_whitespace() => {}
-            _ => has_statement = true,
+            start = end;
+            has_statement = false;
+        } else {
+            has_statement = true;
         }
     }
     if has_statement {
@@ -232,33 +159,19 @@ pub(crate) fn strip_trailing_terminators(sql: &str) -> &str {
     }
 }
 
-/// The first keyword, skipping empty statements, comments and `@{...}` hints. A quoted `}` does
-/// not close a hint, and an unterminated hint consumes the rest. Leading punctuation or quoted
-/// text yields `None`. Returns the word's leading ASCII letters in their original case, so
-/// `CREATE2` routes as `CREATE`.
-pub(crate) fn first_keyword(sql: &str) -> Option<&str> {
-    let mut lexemes = significant_lexemes(sql);
-    while let Some(lexeme) = lexemes.next() {
-        match lexeme {
-            Lexeme::Comment(_) | Lexeme::Other(';') => {}
-            // A statement hint. `significant_lexemes` dropped anything between `@` and `{`.
-            Lexeme::Other('@') if lexemes.peek() == Some(&Lexeme::Other('{')) => {
-                for hint_lexeme in lexemes.by_ref() {
-                    if hint_lexeme == Lexeme::Other('}') {
-                        break;
-                    }
-                }
+/// The first token after empty statements, comments and `@{...}` hints. A quoted `}` does not close
+/// a hint, and an unterminated hint consumes the rest.
+fn first_keyword(sql: &str) -> Option<&str> {
+    let mut tokens = lex(sql).peekable();
+    loop {
+        match tokens.next()? {
+            ";" => {}
+            "@" if tokens.peek() == Some(&"{") => {
+                tokens.find(|token| *token == "}");
             }
-            Lexeme::Word(word) => {
-                let end = word
-                    .find(|c: char| !c.is_ascii_alphabetic())
-                    .unwrap_or(word.len());
-                return (end > 0).then(|| &word[..end]);
-            }
-            Lexeme::Quoted(_) | Lexeme::Other(_) => return None,
+            token => return Some(token),
         }
     }
-    None
 }
 
 /// Distinct `@name` parameters in order of first appearance, which binding and
@@ -273,43 +186,21 @@ pub(crate) fn first_keyword(sql: &str) -> Option<&str> {
 pub(crate) fn named_parameters(sql: &str) -> Vec<String> {
     let mut params: Vec<String> = Vec::new();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut lexemes = significant_lexemes(sql);
-    while let Some(lexeme) = lexemes.next() {
-        if lexeme != Lexeme::Other('@') {
-            continue;
-        }
-        // `.copied()` releases the peek borrow so the matched arm can advance `lexemes`.
-        let name = match lexemes.peek().copied() {
-            // `@@var` or `@{...}`: skip the second marker. A hint body is scanned normally.
-            Some(Lexeme::Other('@')) | Some(Lexeme::Other('{')) => {
-                lexemes.next();
-                continue;
-            }
+    let mut tokens = lex(sql);
+    while tokens.any(|token| token == "@") {
+        // For `@@var` this is the second `@`, which must not start a parameter.
+        let Some(token) = tokens.next() else { break };
+        let name = match token.strip_prefix('`') {
+            Some(quoted) => quoted
+                .strip_suffix('`')
+                .filter(|name| !name.is_empty() && !name.contains('\\')),
             // A word may start with a digit, but `@1` is not a parameter.
-            Some(Lexeme::Word(name))
-                if name.starts_with(|ch: char| ch == '_' || ch.is_ascii_alphabetic()) =>
-            {
-                lexemes.next();
-                name
-            }
-            // An unterminated quoted name lacks a closing backtick and may end mid-character, so
-            // use `strip_suffix` instead of slicing.
-            Some(Lexeme::Quoted(quoted)) => {
-                lexemes.next();
-                let Some(inner) = quoted
-                    .strip_prefix('`')
-                    .and_then(|rest| rest.strip_suffix('`'))
-                else {
-                    continue;
-                };
-                if inner.is_empty() || inner.contains('\\') {
-                    continue;
-                }
-                inner
-            }
-            _ => continue,
+            None => Some(token)
+                .filter(|word| word.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic())),
         };
-        if seen.insert(name.to_ascii_lowercase()) {
+        if let Some(name) = name
+            && seen.insert(name.to_ascii_lowercase())
+        {
             params.push(name.to_string());
         }
     }
@@ -319,7 +210,7 @@ pub(crate) fn named_parameters(sql: &str) -> Vec<String> {
 /// Whether `sql` has a `?` outside literals, quoted identifiers and comments: a positional
 /// placeholder from another SQL dialect, which GoogleSQL doesn't accept.
 pub(crate) fn has_positional_placeholder(sql: &str) -> bool {
-    lex(sql).any(|lexeme| lexeme == Lexeme::Other('?'))
+    lex(sql).any(|token| token == "?")
 }
 
 /// Backtick-quote a Spanner identifier, rejecting empty names and unsafe characters.

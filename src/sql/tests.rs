@@ -54,6 +54,10 @@ fn classifies_ddl_and_dml_by_first_keyword() {
         ("WITH x AS (SELECT 1) SELECT * FROM x", false, false),
         ("(SELECT 1)", false, false),
         ("GRAPH g MATCH (n) RETURN n.id", false, false),
+        ("`update` t", false, false),
+        ("update_t", false, false),
+        ("@@update", false, false),
+        ("/* unterminated UPDATE t", false, false),
         ("", false, false),
     ] {
         assert_eq!((is_ddl(sql), is_dml(sql)), (ddl, dml), "{sql}");
@@ -68,52 +72,20 @@ fn classifies_statements_behind_statement_hints() {
         "/* c */ @{A=1} INSERT INTO t (id) VALUES (1)",
         "@{A=1} -- c\n UPDATE t SET c = 1 WHERE true",
         // A quoted `}` does not close the hint.
-        "@{A='}'} DELETE FROM t WHERE true",
+        "@{A=1} @{B='}'} DELETE FROM t WHERE true",
+        // Spanner accepts whitespace or a comment between `@` and `{`. Missing the keyword would
+        // send the DML to a read-only transaction, which rejects it.
+        "@\n{A=1} UPDATE t SET c = 1 WHERE true",
+        "@/* c */{A=1} UPDATE t SET c = 1 WHERE true",
     ] {
         assert!(is_dml(sql), "should classify as DML: {sql}");
         assert!(!is_ddl(sql), "should not classify as DDL: {sql}");
     }
-    assert!(is_ddl("@{A=1} CREATE TABLE t (id INT64) PRIMARY KEY (id)"));
+    assert!(is_ddl("@ {A=1} CREATE TABLE t (id INT64) PRIMARY KEY (id)"));
     let hinted_query = "@{JOIN_METHOD=HASH_JOIN} SELECT * FROM t";
     assert!(!is_dml(hinted_query) && !is_ddl(hinted_query));
     // An unterminated hint swallows the rest.
     assert!(!is_dml("@{oops UPDATE t SET c = 1"));
-}
-
-#[test]
-fn first_keyword_edge_cases() {
-    assert_eq!(first_keyword("select 1"), Some("select"));
-    assert_eq!(first_keyword("-- c\n# h\n/* b */ Update t"), Some("Update"));
-    assert_eq!(
-        first_keyword("@{A=1} @{B='}'} DELETE FROM t"),
-        Some("DELETE")
-    );
-    for sql in [
-        "",
-        "  \n\t",
-        "; -- only\n ; /* comments */ ;",
-        "/* unterminated",
-    ] {
-        assert_eq!(first_keyword(sql), None, "no keyword in {sql:?}");
-    }
-    assert_eq!(first_keyword("`select` 1"), None);
-    assert_eq!(first_keyword("'select'"), None);
-    // Only the leading ASCII letters count.
-    assert_eq!(first_keyword("select_into x"), Some("select"));
-    assert_eq!(first_keyword("_select 1"), None);
-    assert_eq!(first_keyword("9select 1"), None);
-    assert_eq!(first_keyword("@p"), None);
-    assert_eq!(first_keyword("@ p"), None);
-    assert_eq!(first_keyword("@@seed UPDATE t"), None);
-    // Spanner accepts whitespace or a comment between `@` and `{`. Missing the keyword would
-    // send hinted DML to a read-only transaction, which rejects it.
-    assert_eq!(first_keyword("@ {A=1} SELECT 1"), Some("SELECT"));
-    assert_eq!(first_keyword("@\n{A=1} SELECT 1"), Some("SELECT"));
-    assert_eq!(first_keyword("@/* c */{A=1} SELECT 1"), Some("SELECT"));
-    assert!(is_dml(
-        "@ {PDML_MAX_PARALLELISM=8} UPDATE t SET n = 1 WHERE true"
-    ));
-    assert!(is_ddl("@ {A=1} CREATE TABLE t (id INT64) PRIMARY KEY (id)"));
 }
 
 #[test]
@@ -219,48 +191,22 @@ fn then_return_ignores_reserved_words_used_as_names() {
 }
 
 #[test]
-fn lexer_partitions_input_byte_for_byte() {
-    for sql in [
-        r#"SELECT r'''a\''' /* c */ FROM `t` -- x
-               WHERE s = "y;z" # h
-               @{HINT=1} AND @p = @@v"#,
-        "",
-        "-- only a comment, unterminated",
-        "/* unterminated block",
-        "r'unterminated raw",
+fn lexes_words_literals_and_symbols() {
+    for (sql, tokens) in [
+        (
+            "a_1+`b c` -- d\n.2é",
+            &["a_1", "+", "`b c`", ".", "2", "é"][..],
+        ),
+        ("/**/x/* y */ /*/z*/ # w", &["x"]),
+        (r"r'x\' y", &["r", r"'x\' y"]),
+        (r"r'x\\' y", &["r", r"'x\\'", "y"]),
+        (r"'😀\é' `é`", &[r"'😀\é'", "`é`"]),
+        // Unterminated literals and comments run to the end of input.
+        ("a 'b ; c", &["a", "'b ; c"]),
+        ("a /* b ; c", &["a"]),
     ] {
-        let rebuilt: String = lex(sql)
-            .map(|lexeme| match lexeme {
-                Lexeme::Word(s) | Lexeme::Quoted(s) | Lexeme::Comment(s) => s.to_string(),
-                Lexeme::Other(c) => c.to_string(),
-            })
-            .collect();
-        assert_eq!(rebuilt, sql, "lexer did not partition {sql:?} exactly");
+        assert_eq!(lex(sql).collect::<Vec<_>>(), tokens, "{sql:?}");
     }
-    assert_eq!(
-        lex(r"a 'b' -- c").collect::<Vec<_>>(),
-        vec![
-            Lexeme::Word("a"),
-            Lexeme::Other(' '),
-            Lexeme::Quoted("'b'"),
-            Lexeme::Other(' '),
-            Lexeme::Comment("-- c"),
-        ]
-    );
-    // `\'` is an escaped quote even behind a raw prefix.
-    assert_eq!(
-        lex(r"r'x\' y").collect::<Vec<_>>(),
-        vec![Lexeme::Word("r"), Lexeme::Quoted(r"'x\' y")]
-    );
-    assert_eq!(
-        lex(r"r'x\\' y").collect::<Vec<_>>(),
-        vec![
-            Lexeme::Word("r"),
-            Lexeme::Quoted(r"'x\\'"),
-            Lexeme::Other(' '),
-            Lexeme::Word("y"),
-        ]
-    );
 }
 
 #[test]
