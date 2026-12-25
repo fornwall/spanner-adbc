@@ -200,7 +200,7 @@ fn ingest_mode_parses_both_spellings_and_rejects_unknown() {
         assert_eq!(String::from(mode), canonical);
     }
     let error = ingest_mode_option(&key, OptionValue::String("upsert".into())).unwrap_err();
-    assert_eq!(error.status, Status::NotImplemented);
+    assert_eq!(error.status, Status::InvalidArguments);
     assert!(error.message.contains("ingest mode \"upsert\""), "{error}");
     let error = ingest_mode_option(&key, OptionValue::Int(1)).unwrap_err();
     assert_eq!(error.status, Status::InvalidArguments);

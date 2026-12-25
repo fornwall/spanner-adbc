@@ -15,8 +15,8 @@ use crate::bind;
 use crate::connection::{TxnKind, lock_txn, write_mutations_txn};
 use crate::conversion::TimestampPrecision;
 use crate::error::{
-    annotate, commit_outcome_unknown, err, from_spanner, from_status_parts, invalid_state,
-    is_mutation_limit_exceeded, unsupported,
+    annotate, commit_outcome_unknown, err, from_spanner, from_status_parts, invalid_argument,
+    invalid_state, is_mutation_limit_exceeded, unsupported,
 };
 use crate::metadata::{query_single_use, table_columns_query};
 
@@ -403,7 +403,7 @@ pub(super) fn ingest_mode_option(key: &OptionStatement, value: OptionValue) -> R
         ADBC_INGEST_OPTION_MODE_CREATE | "create" => Ok(IngestMode::Create),
         ADBC_INGEST_OPTION_MODE_CREATE_APPEND | "create_append" => Ok(IngestMode::CreateAppend),
         ADBC_INGEST_OPTION_MODE_REPLACE | "replace" => Ok(IngestMode::Replace),
-        other => Err(unsupported(format!(
+        other => Err(invalid_argument(format!(
             "ingest mode {other:?} is not supported; use {ADBC_INGEST_OPTION_MODE_CREATE}, \
              {ADBC_INGEST_OPTION_MODE_APPEND}, {ADBC_INGEST_OPTION_MODE_CREATE_APPEND} or \
              {ADBC_INGEST_OPTION_MODE_REPLACE}"
