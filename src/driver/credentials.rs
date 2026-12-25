@@ -163,10 +163,7 @@ pub(super) async fn first_token(
     loop {
         match credentials.headers(Extensions::new()).await {
             Err(error) if error.is_transient() => *failure = Some(io_cause(&error)),
-            Err(error) => {
-                *failure = None;
-                return Err(crate::error::from_credentials(&error));
-            }
+            Err(error) => return Err(crate::error::from_credentials(&error)),
             Ok(_) => {
                 *failure = None;
                 return Ok(());
