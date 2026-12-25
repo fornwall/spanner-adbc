@@ -1,16 +1,20 @@
 //! The [`OPTION_READ_STALENESS`](crate::OPTION_READ_STALENESS) read bound for read-only queries,
 //! mapped to the client's [`TimestampBound`]. Unset means a strong read.
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use adbc_core::error::Result;
+use adbc_core::error::{Result, Status};
 use google_cloud_spanner::client::DatabaseClient;
+use google_cloud_spanner::result::ResultSet;
+use google_cloud_spanner::statement::Statement as SpannerSql;
 use google_cloud_spanner::transaction::{
     MultiUseReadOnlyTransaction, SingleUseReadOnlyTransaction, TimestampBound,
 };
 use google_cloud_wkt::Timestamp;
+use tokio::sync::Mutex;
 
-use crate::error::{from_spanner, invalid_argument};
+use crate::error::{err, from_spanner, invalid_argument};
 use crate::options::RawParsed;
 
 /// Build a single-use read-only transaction; `None` means a strong read.
@@ -40,6 +44,46 @@ pub(crate) async fn multi_use(
     .build()
     .await
     .map_err(from_spanner)
+}
+
+/// The read timestamp of a snapshot, or `None` until its first query has it from Spanner.
+pub(crate) type SharedTimestamp = Arc<Mutex<Option<Timestamp>>>;
+
+/// Runs several queries on one snapshot.
+///
+/// They don't share a transaction, because the client keeps that on one HTTP/2 connection, where a
+/// few large results that nobody is reading block all others.
+#[derive(Debug)]
+pub(crate) struct Snapshot {
+    pub(crate) client: DatabaseClient,
+    /// Where the first query begins the snapshot.
+    pub(crate) bound: Option<TimestampBound>,
+    pub(crate) read_timestamp: SharedTimestamp,
+}
+
+impl Snapshot {
+    /// Run `statement` on the snapshot. Other queries wait while the first one begins it. If that
+    /// one fails or is cancelled, the next one begins it instead.
+    pub(crate) async fn execute_query(&self, statement: SpannerSql) -> Result<ResultSet> {
+        let mut shared = self.read_timestamp.lock().await;
+        if let Some(read_timestamp) = *shared {
+            drop(shared);
+            let bound = TimestampBound::read_timestamp(read_timestamp);
+            return single_use(&self.client, Some(bound))
+                .execute_query(statement)
+                .await
+                .map_err(from_spanner);
+        }
+        let transaction = multi_use(&self.client, self.bound.clone()).await?;
+        let result_set = transaction
+            .execute_query(statement)
+            .await
+            .map_err(from_spanner)?;
+        // Without one, every query would silently begin a snapshot of its own.
+        let missing = || err("Spanner returned no read timestamp", Status::Internal);
+        *shared = Some(transaction.read_timestamp().ok_or_else(missing)?);
+        Ok(result_set)
+    }
 }
 
 /// A parsed read bound, for single-use reads and for transactions that begin explicitly or

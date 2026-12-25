@@ -5,15 +5,15 @@ use std::sync::{Arc, Mutex};
 use adbc_core::error::Result;
 use google_cloud_spanner::mutation::Mutation;
 use google_cloud_spanner::statement::Statement as SpannerSql;
-use google_cloud_spanner::transaction::MultiUseReadOnlyTransaction;
 
 use crate::error::invalid_state;
+use crate::staleness::SharedTimestamp;
 
 /// What a manual transaction holds, fixed by its first statement. DDL has no kind: it runs
 /// immediately and leaves the transaction alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TxnKind {
-    /// Queries sharing one multi-use read-only transaction.
+    /// Queries on one snapshot.
     Read,
     /// DML and bulk-ingest mutations, applied atomically on commit.
     Dml,
@@ -55,19 +55,22 @@ pub(super) struct Writes {
 pub(super) enum ManualTxn {
     /// No statement has fixed the kind yet.
     Unset,
-    /// Shared by every query in the transaction. The `Arc` lets a statement execute on it without
-    /// holding the [`SharedTxn`] lock; dropping it ends the transaction.
-    Read(Arc<MultiUseReadOnlyTransaction>),
+    /// Shared by every query in the transaction, which each hold a clone while they start.
+    Read(SharedTimestamp),
     /// Never empty. The `Arc` lets a commit apply the writes without copying them or holding the
     /// [`SharedTxn`] lock.
     Dml(Arc<Writes>),
 }
 
 impl ManualTxn {
-    fn kind(&self) -> Option<TxnKind> {
+    fn kind(&mut self) -> Option<TxnKind> {
         match self {
             ManualTxn::Unset => None,
-            ManualTxn::Read(_) => Some(TxnKind::Read),
+            // `get_mut` fails while a query is starting. If every query so far has failed, there is
+            // no timestamp and the kind is still open.
+            ManualTxn::Read(shared) => Arc::get_mut(shared)
+                .is_none_or(|read_timestamp| read_timestamp.get_mut().is_some())
+                .then_some(TxnKind::Read),
             ManualTxn::Dml(_) => Some(TxnKind::Dml),
         }
     }
@@ -95,10 +98,10 @@ impl TxnState {
 
     /// Fail with `InvalidState` if a manual transaction already holds work of the other kind.
     ///
-    /// The buffer methods and [`Self::start_read_txn`] call this under the [`SharedTxn`] lock,
-    /// which keeps the kinds exclusive under concurrent statements. Read paths also call it up
-    /// front so a mixed-kind query fails before doing any work.
-    pub(crate) fn check_kind_allowed(&self, attempted: TxnKind) -> Result<()> {
+    /// [`Self::buffer`] and [`Self::read_timestamp`] call this under the [`SharedTxn`] lock, which
+    /// keeps the kinds exclusive under concurrent statements. Read paths also call it up front so
+    /// a mixed-kind query fails before doing any work.
+    pub(crate) fn check_kind_allowed(&mut self, attempted: TxnKind) -> Result<()> {
         if self.autocommit {
             return Ok(());
         }
@@ -118,46 +121,19 @@ impl TxnState {
         )))
     }
 
-    /// The shared read-only transaction, if one is active.
-    pub(crate) fn read_txn(&self) -> Option<Arc<MultiUseReadOnlyTransaction>> {
-        match &self.txn {
-            ManualTxn::Read(txn) => Some(txn.clone()),
-            _ => None,
+    /// The read timestamp that a query shares with the others of its transaction, or `None` in
+    /// autocommit mode.
+    pub(crate) fn read_timestamp(&mut self) -> Result<Option<SharedTimestamp>> {
+        if self.autocommit {
+            return Ok(None);
         }
-    }
-
-    /// Install `txn` as the shared read-only transaction and return the effective one. If a
-    /// concurrent statement installed one first, `txn` is dropped; with inline begin it has issued
-    /// no RPC yet.
-    ///
-    /// The caller built `txn` outside the lock, so check the kind again: a concurrent statement
-    /// may have buffered DML in the meantime.
-    pub(crate) fn start_read_txn(
-        &mut self,
-        txn: Arc<MultiUseReadOnlyTransaction>,
-    ) -> Result<Arc<MultiUseReadOnlyTransaction>> {
         self.check_kind_allowed(TxnKind::Read)?;
-        match &self.txn {
-            ManualTxn::Read(existing) => Ok(existing.clone()),
-            _ => {
-                self.txn = ManualTxn::Read(txn.clone());
-                Ok(txn)
-            }
+        if let ManualTxn::Read(shared) = &self.txn {
+            return Ok(Some(shared.clone()));
         }
-    }
-
-    /// Forget the shared read-only transaction if it is still `txn` and never began. With an
-    /// inline begin, the client marks a transaction whose first query failed as permanently
-    /// failed, so every later query would fail until commit or rollback. Nothing began, so no
-    /// snapshot is lost and the next query starts a fresh transaction.
-    pub(crate) fn discard_unbegun_read_txn(&mut self, txn: &Arc<MultiUseReadOnlyTransaction>) {
-        // Spanner returns the read timestamp when the transaction begins.
-        if txn.read_timestamp().is_some() {
-            return;
-        }
-        if matches!(&self.txn, ManualTxn::Read(current) if Arc::ptr_eq(current, txn)) {
-            self.txn = ManualTxn::Unset;
-        }
+        let shared = SharedTimestamp::default();
+        self.txn = ManualTxn::Read(shared.clone());
+        Ok(Some(shared))
     }
 
     /// Buffer DML and bulk-ingest mutations, which count as DML, for the next commit.

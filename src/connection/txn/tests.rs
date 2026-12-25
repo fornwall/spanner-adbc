@@ -20,7 +20,7 @@ fn manual() -> TxnState {
 
 #[test]
 fn autocommit_allows_every_kind() {
-    let st = TxnState::new();
+    let mut st = TxnState::new();
     for kind in [TxnKind::Read, TxnKind::Dml] {
         st.check_kind_allowed(kind)
             .expect("autocommit allows every kind");
@@ -110,7 +110,7 @@ fn lock_txn_recovers_a_poisoned_mutex() {
     );
 
     // The guard sees the DML the poisoner buffered.
-    let guard = lock_txn(&shared);
+    let mut guard = lock_txn(&shared);
     guard
         .check_kind_allowed(TxnKind::Dml)
         .expect("the recovered DML transaction is still consistent and usable");

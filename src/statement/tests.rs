@@ -728,6 +728,7 @@ mod manual_txn {
     use spanner_grpc_mock::MockSpanner;
     use spanner_grpc_mock::google::spanner::v1;
 
+    use crate::connection::lock_txn;
     use crate::{SpannerConnection, SpannerStatement};
 
     type Selectors = Arc<Mutex<Vec<(String, Option<v1::transaction_selector::Selector>)>>>;
@@ -764,6 +765,12 @@ mod manual_txn {
         }
     }
 
+    /// Nanoseconds, so that a later read shows any loss of precision.
+    const READ_TIMESTAMP: prost_types::Timestamp = prost_types::Timestamp {
+        seconds: 1_800_000_000,
+        nanos: 123_456_789,
+    };
+
     fn result(inline_begin: bool, txn_id: &[u8]) -> v1::PartialResultSet {
         v1::PartialResultSet {
             metadata: Some(v1::ResultSetMetadata {
@@ -779,10 +786,7 @@ mod manual_txn {
                 // Spanner returns the read timestamp of a read-only transaction it begins.
                 transaction: inline_begin.then(|| v1::Transaction {
                     id: txn_id.to_vec(),
-                    read_timestamp: Some(prost_types::Timestamp {
-                        seconds: 1_800_000_000,
-                        nanos: 0,
-                    }),
+                    read_timestamp: Some(READ_TIMESTAMP),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -1072,10 +1076,22 @@ mod manual_txn {
         assert!(server.recorded.commits.lock().unwrap().is_empty());
     }
 
-    /// A failed first query begins nothing, so it must not poison the manual transaction: with
-    /// an inline begin the client marks the unstarted transaction permanently failed.
+    /// The single-use read at the timestamp that [`result`] returns with a transaction.
+    fn read_at_the_snapshot() -> v1::transaction_selector::Selector {
+        use v1::transaction_options::{Mode, ReadOnly, read_only::TimestampBound};
+        v1::transaction_selector::Selector::SingleUse(v1::TransactionOptions {
+            mode: Some(Mode::ReadOnly(ReadOnly {
+                timestamp_bound: Some(TimestampBound::ReadTimestamp(READ_TIMESTAMP)),
+                ..Default::default()
+            })),
+            ..Default::default()
+        })
+    }
+
+    /// A failed first query begins nothing, so the next one begins the snapshot. Later queries read
+    /// at its timestamp, also after another failed query.
     #[test]
-    fn failed_first_query_does_not_poison_the_manual_read_transaction() {
+    fn queries_share_the_snapshot_that_the_first_successful_one_begins() {
         let server = start();
         let mut connection = manual(&server);
 
@@ -1099,10 +1115,107 @@ mod manual_txn {
             );
         }
         for (sql, selector) in &selectors[2..] {
+            assert_eq!(selector, &Some(read_at_the_snapshot()), "{sql}");
+        }
+    }
+
+    /// While the first query begins the snapshot, other queries wait and DML is refused. If the
+    /// first one fails, is cancelled or times out, the next one begins the snapshot.
+    #[test]
+    fn a_waiting_query_takes_over_from_a_first_one_that_ends_early() {
+        let (arrived, held) = std::sync::mpsc::channel();
+        let mut mock = MockSpanner::new();
+        mock.expect_execute_streaming_sql()
+            .returning(move |request| {
+                let (answer, response) = tokio::sync::mpsc::channel(1);
+                if request.into_inner().sql == "SELECT first" {
+                    arrived.send(answer).unwrap();
+                } else {
+                    answer.try_send(Ok(result(true, b"ro-1"))).unwrap();
+                }
+                Ok(tonic::Response::new(response))
+            });
+        let server = crate::mock_server::MockServer::serve(mock);
+        let mut connection = server.connect();
+        connection
+            .set_option(OptionConnection::AutoCommit, "false".into())
+            .unwrap();
+
+        for expected in [Status::InvalidArguments, Status::Cancelled, Status::Timeout] {
+            let mut first = sql_statement(&mut connection, "SELECT first");
+            if expected == Status::Timeout {
+                let timeout = OptionStatement::Other(crate::OPTION_RPC_TIMEOUT_QUERY.into());
+                first.set_option(timeout, "0.5".into()).unwrap();
+            }
+            let cancel = first.get_cancel_handle();
+            let txn = first.txn.clone();
+            let mut second = sql_statement(&mut connection, "SELECT second");
+            std::thread::scope(|scope| {
+                let first = scope.spawn(move || first.execute().err().unwrap().status);
+                let answer = held.recv().unwrap();
+                let mut dml = sql_statement(&mut connection, "DELETE FROM t WHERE TRUE");
+                let refused = dml.execute_update().unwrap_err().status;
+                assert_eq!(refused, Status::InvalidState);
+                let second = scope.spawn(move || second.execute().unwrap().count());
+                // Shared by the transaction, this test and both queries once the second one waits.
+                let shared = lock_txn(&txn).read_timestamp().unwrap().unwrap();
+                while Arc::strong_count(&shared) < 4 && !first.is_finished() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                match expected {
+                    Status::InvalidArguments => {
+                        let error = tonic::Status::invalid_argument("mock: no column first");
+                        answer.blocking_send(Err(error)).unwrap();
+                    }
+                    Status::Cancelled => cancel.try_cancel().unwrap(),
+                    _ => {}
+                }
+                assert_eq!(first.join().unwrap(), expected);
+                assert_eq!(second.join().unwrap(), 1, "after {expected:?}");
+            });
+            connection.rollback().unwrap();
+        }
+    }
+
+    /// Unread results fill the flow-control window of their HTTP/2 connection, and the client keeps
+    /// each transaction on one connection. If the queries shared one, the fourth result would never
+    /// arrive.
+    #[test]
+    fn large_unread_results_do_not_block_the_next_query() {
+        const ROWS: usize = 8;
+        let mut mock = MockSpanner::new();
+        mock.expect_execute_streaming_sql().returning(|request| {
+            let selector = request.into_inner().transaction.and_then(|t| t.selector);
+            let begins = matches!(selector, Some(v1::transaction_selector::Selector::Begin(_)));
+            let mut message = result(begins, b"ro-1");
+            let row = "x".repeat(1024 * 1024);
+            message.values[0].kind = Some(prost_types::value::Kind::StringValue(row));
+            // The client holds rows back until a resume token covers them.
+            message.resume_token = b"token".to_vec();
+            let (tx, rx) = tokio::sync::mpsc::channel(ROWS);
+            for row in 1..=ROWS {
+                message.last = row == ROWS;
+                tx.try_send(Ok(message.clone())).unwrap();
+                message.metadata = None;
+            }
+            Ok(tonic::Response::new(rx))
+        });
+        let server = crate::mock_server::MockServer::serve(mock);
+        let mut connection = server.connect();
+        connection
+            .set_option(OptionConnection::AutoCommit, "false".into())
+            .unwrap();
+        let readers = [(); 4].map(|()| {
+            let mut statement = sql_statement(&mut connection, "SELECT c FROM t");
+            statement
+                .set_option(crate::OPTION_ROWS_PER_BATCH.into(), 1_i64.into())
+                .unwrap();
+            statement.execute().unwrap()
+        });
+        for reader in readers {
             assert_eq!(
-                selector,
-                &Some(v1::transaction_selector::Selector::Id(b"ro-1".to_vec())),
-                "{sql}: later queries share the transaction the first successful query began"
+                reader.map(|batch| batch.unwrap().num_rows()).sum::<usize>(),
+                ROWS
             );
         }
     }
@@ -1154,7 +1267,7 @@ mod manual_txn {
     /// A query bound to several rows runs each row's statement in the manual transaction's
     /// snapshot, and a failed first statement leaves it unbegun, as for a single query.
     #[test]
-    fn multi_row_query_shares_the_manual_read_transaction() {
+    fn multi_row_query_shares_the_manual_snapshot() {
         use v1::transaction_selector::Selector;
 
         let server = start();
@@ -1180,7 +1293,7 @@ mod manual_txn {
             selectors[..],
             [Some(Selector::Begin(_)), Some(Selector::Begin(_)), _]
         ));
-        assert_eq!(selectors[2], &Some(Selector::Id(b"ro-1".to_vec())));
+        assert_eq!(selectors[2], &Some(read_at_the_snapshot()));
     }
 
     /// ADBC requires `NotFound` for an append into a missing table and `AlreadyExists` for a
@@ -1267,10 +1380,9 @@ mod manual_txn {
         assert_eq!(result.unwrap_err().status, Status::Cancelled);
     }
 
-    /// A query whose parameter fails to bind runs nothing, so it must not fix the manual
-    /// transaction's kind to queries.
+    /// A query that begins no snapshot must not fix the manual transaction's kind to queries.
     #[test]
-    fn bind_failure_does_not_fix_the_manual_transaction_kind() {
+    fn a_failed_first_query_does_not_fix_the_manual_transaction_kind() {
         let server = start();
         let mut connection = manual(&server);
         let mut statement = sql_statement(&mut connection, "SELECT c FROM t WHERE c = @p");
@@ -1288,6 +1400,12 @@ mod manual_txn {
         );
         connection.commit().unwrap();
         assert!(server.selectors.lock().unwrap().is_empty());
+
+        let mut statement = sql_statement(&mut connection, "SELECT c FROM Stuck");
+        let timeout = OptionStatement::Other(crate::OPTION_RPC_TIMEOUT_QUERY.into());
+        statement.set_option(timeout, "0.1".into()).unwrap();
+        assert_eq!(statement.execute().err().unwrap().status, Status::Timeout);
+        update(&mut connection, "UPDATE t SET c = 'x' WHERE TRUE");
     }
 
     /// An `ABORTED` commit reruns the whole transaction: the batch DML and the buffered

@@ -12,13 +12,13 @@ use arrow_array::{RecordBatch, RecordBatchReader};
 use arrow_schema::{ArrowError, Schema, SchemaRef};
 use google_cloud_spanner::result::ResultSet;
 use google_cloud_spanner::statement::Statement as SpannerSql;
-use google_cloud_spanner::transaction::MultiUseReadOnlyTransaction;
 
 use crate::conversion::{BatchBuilder, TimestampPrecision, build_schema};
 use crate::error::{err, from_spanner};
 use crate::runtime::{
     CancelSignal, ChunkSource, SharedRuntime, block_on_cancellable, spawn_prefetch,
 };
+use crate::staleness::Snapshot;
 use crate::timeout::with_timeout;
 
 /// Approximate cap on the decoded size of the rows in a batch, alongside the row-count cap.
@@ -191,29 +191,22 @@ impl RecordBatchReader for SpannerBatchReader {
 /// A bound query's per-row statements.
 type Statements = Box<dyn Iterator<Item = Result<SpannerSql>> + Send>;
 
-/// Stream the results of a bound query's per-row statements as one reader, executing them all in
-/// `transaction` so every row sees the same snapshot.
+/// Stream the results of a bound query's per-row statements as one reader, executing them all on
+/// `snapshot`.
 ///
 /// The first statement runs here to settle the schema, which all statements share since they run
-/// the same SQL. The prefetch task owns `transaction` (the connection's snapshot in a manual
-/// transaction, a dedicated one in autocommit) and keeps it alive while pulling batches. Read-only
-/// transactions need no commit, so dropping it is enough.
+/// the same SQL.
 pub(crate) async fn stream_bound_query(
     runtime: SharedRuntime,
     cancel: CancelSignal,
-    transaction: Arc<MultiUseReadOnlyTransaction>,
+    snapshot: Snapshot,
     mut statements: Statements,
     batch_size: usize,
     precision: TimestampPrecision,
     fetch_timeout: Option<Duration>,
 ) -> Result<SpannerBatchReader> {
     let mut result_set = match statements.next() {
-        Some(statement) => Some(
-            transaction
-                .execute_query(statement?)
-                .await
-                .map_err(from_spanner)?,
-        ),
+        Some(statement) => Some(snapshot.execute_query(statement?).await?),
         // No bound rows: an empty reader.
         None => None,
     };
@@ -227,7 +220,7 @@ pub(crate) async fn stream_bound_query(
     };
     let source = ResultSetChunks {
         result_set,
-        bound: Some((transaction, statements)),
+        bound: Some((snapshot, statements)),
         schema: schema.clone(),
         batch_size,
         fetch_timeout,
@@ -242,8 +235,8 @@ pub(crate) async fn stream_bound_query(
 struct ResultSetChunks {
     /// The result set currently being drained.
     result_set: Option<ResultSet>,
-    /// A bound query's transaction and the statements it has yet to run.
-    bound: Option<(Arc<MultiUseReadOnlyTransaction>, Statements)>,
+    /// A bound query's snapshot and the statements it has yet to run.
+    bound: Option<(Snapshot, Statements)>,
     schema: SchemaRef,
     batch_size: usize,
     fetch_timeout: Option<Duration>,
@@ -260,14 +253,13 @@ impl ResultSetChunks {
                 }
                 self.result_set = None;
             }
-            let Some((transaction, statements)) = self.bound.as_mut() else {
+            let Some((snapshot, statements)) = self.bound.as_mut() else {
                 return Ok(None);
             };
             let Some(statement) = statements.next() else {
                 return Ok(None);
             };
-            let rs = transaction.execute_query(statement?).await;
-            self.result_set = Some(rs.map_err(from_spanner)?);
+            self.result_set = Some(snapshot.execute_query(statement?).await?);
         }
     }
 }

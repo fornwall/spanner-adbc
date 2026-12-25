@@ -50,8 +50,8 @@ pub(crate) use txn::{SharedTxn, TxnKind, TxnState, lock_txn};
 /// or DML, decided by its first statement; work of the other kind fails with
 /// [`Status::InvalidState`] until [`Connection::commit`] or [`Connection::rollback`]:
 ///
-/// - Queries share one multi-use read-only transaction: a consistent snapshot pinned at the first
-///   query's `spanner.read.staleness` bound. Commit and rollback just drop it.
+/// - Queries read one consistent snapshot, pinned at the first query's `spanner.read.staleness`
+///   bound. Commit and rollback just drop it.
 /// - DML and bulk-ingest mutations are buffered and applied atomically in one read/write
 ///   transaction on commit, because the Spanner client exposes read/write transactions only
 ///   through a closure-based runner. A transaction that buffered only mutations commits through

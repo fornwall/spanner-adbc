@@ -23,7 +23,7 @@ use google_cloud_spanner::client::DatabaseClient;
 use google_cloud_spanner::model::PartitionOptions;
 use google_cloud_spanner::model::execute_sql_request::QueryMode;
 use google_cloud_spanner::statement::{Statement as SpannerSql, StatementBuilder};
-use google_cloud_spanner::transaction::{MultiUseReadOnlyTransaction, ReadWriteTransaction};
+use google_cloud_spanner::transaction::ReadWriteTransaction;
 
 use crate::bind;
 use crate::connection::{SharedTxn, TxnKind, lock_txn, runner_builder};
@@ -37,7 +37,8 @@ use crate::options::{
     SharedConfig, bool_option, bool_option_unsettable, impl_typed_option_getters,
 };
 use crate::reader::{stream_bound_query, stream_query};
-use crate::runtime::{CancelSlot, SharedRuntime, SlotCancelHandle, block_on_cancellable};
+use crate::runtime::{CancelSlot, SharedRuntime, SlotCancelHandle};
+use crate::staleness::{SharedTimestamp, Snapshot};
 
 /// Default for [`OPTION_ROWS_PER_BATCH`](crate::OPTION_ROWS_PER_BATCH). Also used by
 /// `Connection::read_partition`, which has no per-statement batch size.
@@ -166,8 +167,8 @@ impl SpannerStatement {
         Ok(self.block_on_query(probe)?.schema())
     }
 
-    /// Run a query once per bound row, streaming the concatenated results. All rows share one
-    /// multi-use read-only transaction, so they read the same snapshot.
+    /// Run a query once per bound row, streaming the concatenated results. All rows read the same
+    /// snapshot.
     fn execute_multi_row_query(&self, sql: &str) -> Result<ResultReader> {
         let statements = bound_statements(
             sql,
@@ -175,32 +176,23 @@ impl SpannerStatement {
             &self.bound,
             self.bind_by_name,
         )?;
-        let bound = self.config.read_staleness.multi_use_timestamp_bound();
-        let manual_txn = self.manual_read_transaction()?;
-        let reader = self
-            .block_on_query(async {
-                let transaction = match &manual_txn {
-                    Some(txn) => txn.clone(),
-                    None => Arc::new(crate::staleness::multi_use(&self.client, bound).await?),
-                };
-                stream_bound_query(
-                    self.runtime.clone(),
-                    self.cancel.current(),
-                    transaction,
-                    statements,
-                    self.rows_per_batch,
-                    self.config.timestamp_precision,
-                    self.config.timeouts.fetch_timeout(),
-                )
-                .await
-            })
-            .inspect_err(|error| self.discard_unbegun_read_txn(manual_txn.as_ref(), error))?;
+        // In autocommit mode the query has a snapshot of its own.
+        let read_timestamp = lock_txn(&self.txn).read_timestamp()?.unwrap_or_default();
+        let reader = self.block_on_query(stream_bound_query(
+            self.runtime.clone(),
+            self.cancel.current(),
+            self.snapshot(read_timestamp),
+            statements,
+            self.rows_per_batch,
+            self.config.timestamp_precision,
+            self.config.timeouts.fetch_timeout(),
+        ))?;
         Ok(Box::new(reader))
     }
 
     /// Run `sql` as a read-only query and return a streaming reader.
     ///
-    /// In a manual transaction the query uses the transaction's shared snapshot. Otherwise a single
+    /// In a manual transaction the query reads the transaction's snapshot. Otherwise a single
     /// statement uses a single-use transaction, which unlike a multi-use one supports bounded
     /// staleness.
     fn execute_query_reader(&self, sql: &str) -> Result<ResultReader> {
@@ -211,54 +203,46 @@ impl SpannerStatement {
             Some(2..) => return self.execute_multi_row_query(sql),
             None | Some(1) => {}
         }
-        // Bind before taking the manual read transaction: a bind error after it would leave the
-        // transaction installed but unbegun, fixing the manual transaction's kind to queries.
         let statement = self.build_query_statement(sql, false)?;
-        let bound = self.config.read_staleness.timestamp_bound();
-        let manual_txn = self.manual_read_transaction()?;
+        let read_timestamp = lock_txn(&self.txn).read_timestamp()?;
         // `stream_query` pulls the first batch, within the query timeout; a background task pulls
         // the rest, each within the fetch timeout.
-        let reader = self
-            .block_on_query(async {
-                let result_set = match &manual_txn {
-                    Some(txn) => txn.execute_query(statement).await,
-                    None => {
-                        crate::staleness::single_use(&self.client, bound)
-                            .execute_query(statement)
-                            .await
-                    }
+        let reader = self.block_on_query(async {
+            let result_set = match read_timestamp {
+                Some(read_timestamp) => {
+                    self.snapshot(read_timestamp)
+                        .execute_query(statement)
+                        .await?
                 }
-                .map_err(from_spanner)?;
-                stream_query(
-                    self.runtime.clone(),
-                    self.cancel.current(),
-                    result_set,
-                    self.rows_per_batch,
-                    self.config.timestamp_precision,
-                    self.config.timeouts.fetch_timeout(),
-                    None,
-                )
-                .await
-            })
-            .inspect_err(|error| self.discard_unbegun_read_txn(manual_txn.as_ref(), error))?;
+                None => {
+                    let bound = self.config.read_staleness.timestamp_bound();
+                    crate::staleness::single_use(&self.client, bound)
+                        .execute_query(statement)
+                        .await
+                        .map_err(from_spanner)?
+                }
+            };
+            stream_query(
+                self.runtime.clone(),
+                self.cancel.current(),
+                result_set,
+                self.rows_per_batch,
+                self.config.timestamp_precision,
+                self.config.timeouts.fetch_timeout(),
+                None,
+            )
+            .await
+        })?;
         Ok(Box::new(reader))
     }
 
-    /// After a failed query, forget the manual read transaction it used if that never began.
-    ///
-    /// A driver cancel or timeout drops the query instead, and the client then keeps an unbegun
-    /// transaction usable, so leave it in place: a concurrent query may be beginning it.
-    fn discard_unbegun_read_txn(
-        &self,
-        txn: Option<&Arc<MultiUseReadOnlyTransaction>>,
-        error: &Error,
-    ) {
-        let dropped =
-            error.vendor_code == 0 && matches!(error.status, Status::Cancelled | Status::Timeout);
-        if let Some(txn) = txn
-            && !dropped
-        {
-            lock_txn(&self.txn).discard_unbegun_read_txn(txn);
+    /// The snapshot at `read_timestamp`, for queries of this statement. The first query of a manual
+    /// transaction begins it at this statement's read bound, and later ones ignore theirs.
+    fn snapshot(&self, read_timestamp: SharedTimestamp) -> Snapshot {
+        Snapshot {
+            client: self.client.clone(),
+            bound: self.config.read_staleness.multi_use_timestamp_bound(),
+            read_timestamp,
         }
     }
 
@@ -512,35 +496,6 @@ impl SpannerStatement {
     /// `SELECT COUNT(*)` would report the old count).
     fn ensure_query_allowed(&self) -> Result<()> {
         lock_txn(&self.txn).check_kind_allowed(TxnKind::Read)
-    }
-
-    /// The shared read-only transaction of a manual transaction, or `None` in autocommit mode.
-    ///
-    /// The first query of a manual transaction creates it at this statement's read bound, fixing
-    /// the transaction's kind to queries; later queries reuse it and their staleness settings are
-    /// ignored. Building issues no RPC (the begin is inlined into the first query), so a failed
-    /// query never leaves a transaction begun; the caller then discards the unbegun transaction.
-    fn manual_read_transaction(&self) -> Result<Option<Arc<MultiUseReadOnlyTransaction>>> {
-        {
-            let st = lock_txn(&self.txn);
-            if st.autocommit() {
-                return Ok(None);
-            }
-            if let Some(txn) = st.read_txn() {
-                return Ok(Some(txn));
-            }
-        }
-        let bound = self.config.read_staleness.multi_use_timestamp_bound();
-        let build = crate::staleness::multi_use(&self.client, bound);
-        let built = block_on_cancellable(&self.runtime, &self.cancel.current(), build)?;
-        let mut st = lock_txn(&self.txn);
-        if st.autocommit() {
-            // Autocommit was enabled while building; the unused transaction issued no RPC.
-            return Ok(None);
-        }
-        // While the lock was released, a concurrent statement may have fixed the kind to DML
-        // (rejected here) or installed its own read transaction (returned instead).
-        st.start_read_txn(Arc::new(built)).map(Some)
     }
 }
 

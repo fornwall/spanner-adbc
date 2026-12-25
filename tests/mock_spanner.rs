@@ -813,15 +813,21 @@ fn read_bound(options: &v1::TransactionOptions) -> TimestampBound {
     }
 }
 
-/// The read bound of the transaction that the first query began and the others joined.
+/// The read bound of the transaction that the first query began. The others joined it or read at
+/// its timestamp.
 #[track_caller]
 fn shared_bound(queries: Vec<v1::ExecuteSqlRequest>) -> TimestampBound {
     let selectors = queries.into_iter().map(|q| q.transaction.unwrap().selector);
     let mut selectors: Vec<_> = selectors.map(Option::unwrap).collect();
     let first = selectors.remove(0);
     assert!(!selectors.is_empty());
+    let begun = transaction();
+    let read_timestamp = TimestampBound::ReadTimestamp(begun.read_timestamp.unwrap());
     for selector in selectors {
-        assert_eq!(selector, Selector::Id(b"begun".to_vec()));
+        match selector {
+            Selector::SingleUse(options) => assert_eq!(read_bound(&options), read_timestamp),
+            selector => assert_eq!(selector, Selector::Id(begun.id.clone())),
+        }
     }
     match &first {
         Selector::Begin(options) => read_bound(options),
