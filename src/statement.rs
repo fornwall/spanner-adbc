@@ -210,12 +210,10 @@ impl SpannerStatement {
 
     /// Run `sql` as a read-only query and return a streaming reader.
     ///
-    /// Trailing `;` terminators are stripped: Spanner's query API rejects them, but clients often
-    /// append one. In a manual transaction the query uses the transaction's shared snapshot.
-    /// Otherwise a single statement uses a single-use transaction, which unlike a multi-use one
-    /// supports bounded staleness.
+    /// In a manual transaction the query uses the transaction's shared snapshot. Otherwise a single
+    /// statement uses a single-use transaction, which unlike a multi-use one supports bounded
+    /// staleness.
     fn execute_query_reader(&self, sql: &str) -> Result<ResultReader> {
-        let sql = crate::sql::strip_trailing_terminators(sql);
         self.ensure_query_allowed()?;
         let bound_rows = self.bound_rows();
         if bound_rows > 1 {
@@ -325,7 +323,10 @@ impl SpannerStatement {
         if crate::sql::is_dml(sql) {
             return self.run_dml(sql, &statements);
         }
-        Ok((self.execute_query_reader(sql)?, None))
+        // Spanner's query API rejects the trailing `;` that clients often append, so run the split
+        // statement. SQL without one is left for Spanner to reject.
+        let query = statements.first().unwrap_or(&sql);
+        Ok((self.execute_query_reader(query)?, None))
     }
 
     /// [`Statement::execute`], plus the affected-row count of the DML or bulk ingest it ran, as
